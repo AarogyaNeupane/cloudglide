@@ -4,6 +4,8 @@ import CoreGraphics
 import CoreImage
 import CoreMedia
 import CoreVideo
+import Metal
+import Carbon
 @preconcurrency import ScreenCaptureKit
 import ImageIO
 import UniformTypeIdentifiers
@@ -31,49 +33,28 @@ public enum ScreenCaptureError: Error, LocalizedError, Sendable {
 }
 
 private struct FocusStamp: Sendable, Equatable {
-    let pid: pid_t
-    let bundleID: String
+    let app: StreamFocusStamp
     let windowNumber: CGWindowID?
 
+    var pid: pid_t { app.pid }
+    var bundleID: String { app.bundleID }
+
     static func current(excluding excludedWindowIDs: Set<CGWindowID>) -> FocusStamp {
-        let app = NSWorkspace.shared.frontmostApplication
-        let pid = app?.processIdentifier ?? 0
-        let bundleID = app?.bundleIdentifier ?? ""
-        guard pid > 0 else {
-            return FocusStamp(pid: 0, bundleID: "", windowNumber: nil)
-        }
+        let app = ActiveFocusTracker.syncFromWorkspace()
         return FocusStamp(
-            pid: pid,
-            bundleID: bundleID,
-            windowNumber: topWindowNumber(for: pid, excluding: excludedWindowIDs)
+            app: app,
+            windowNumber: AccessibilityService.topWindowNumber(for: app.pid, excluding: excludedWindowIDs)
         )
     }
+}
 
-    private static func topWindowNumber(for pid: pid_t, excluding excludedWindowIDs: Set<CGWindowID>) -> CGWindowID? {
-        guard let infoList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return nil
-        }
-        for info in infoList {
-            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  ownerPID == pid else {
-                continue
-            }
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            guard layer == 0 else { continue }
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            guard alpha > 0.01 else { continue }
-            guard let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  number != 0,
-                  !excludedWindowIDs.contains(number) else {
-                continue
-            }
-            return number
-        }
-        return nil
-    }
+/// Dispatch sources are thread-safe, but the Swift 6.0 SDK lacks a Sendable conformance.
+private final class MemoryPressureMonitor: @unchecked Sendable {
+    let source = DispatchSource.makeMemoryPressureSource(
+        eventMask: [.warning, .critical], queue: DispatchQueue.global(qos: .utility)
+    )
+
+    deinit { source.cancel() }
 }
 
 private struct SendablePixelBuffer: @unchecked Sendable {
@@ -99,38 +80,24 @@ private struct BufferedStreamSample: Sendable {
     let display: DisplayDescriptor
     let pixelWidth: Int
     let pixelHeight: Int
-    let focus: FocusStamp
+    let focus: StreamFocusStamp
     let pixelBuffer: SendablePixelBuffer
 }
 
 private final class StreamSampleStore: Sendable {
     private struct State: Sendable {
         var activeGeneration: UInt64?
-        var excludedWindowIDs: Set<CGWindowID> = []
         var sample: BufferedStreamSample?
         var lastInvalidatedMs: Double = 0
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
-    func activate(generation: UInt64, excludedWindowIDs: Set<CGWindowID>) {
+    func activate(generation: UInt64) {
         let displaced = lock.withLock { state -> BufferedStreamSample? in
             let old = state.sample
             state.activeGeneration = generation
-            state.excludedWindowIDs = excludedWindowIDs
             state.sample = nil
-            return old
-        }
-        _ = displaced
-    }
-
-    func updateExcludedWindowIDs(_ ids: Set<CGWindowID>) {
-        let nowMs = MonotonicClock.nowMs()
-        let displaced = lock.withLock { state -> BufferedStreamSample? in
-            let old = state.sample
-            state.excludedWindowIDs = ids
-            state.sample = nil
-            state.lastInvalidatedMs = max(state.lastInvalidatedMs, nowMs)
             return old
         }
         _ = displaced
@@ -182,13 +149,6 @@ private final class StreamSampleStore: Sendable {
             return old
         }
         _ = displaced
-    }
-
-    func activeExcludedWindowIDs(for generation: UInt64) -> Set<CGWindowID>? {
-        lock.withLock { state in
-            guard state.activeGeneration == generation else { return nil }
-            return state.excludedWindowIDs
-        }
     }
 
     func isActive(generation: UInt64) -> Bool {
@@ -251,7 +211,14 @@ private final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelega
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
-        guard let excludedWindowIDs = store.activeExcludedWindowIDs(for: generation) else { return }
+        guard store.isActive(generation: generation) else { return }
+        let focus = ActiveFocusTracker.fastFocus()
+        guard focus.pid > 0, !AccessibilityService.isForbiddenBundleID(focus.bundleID),
+              !IsSecureEventInputEnabled() else {
+            store.clearSample(for: generation)
+            AccessibilityService.snapshotCache.invalidate()
+            return
+        }
 
         guard let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let attachments = attachmentsArray.first,
@@ -295,11 +262,7 @@ private final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelega
             frameMs = arrivalMs
         }
         let capturedAt = arrivalDate.addingTimeInterval(-(arrivalMs - frameMs) / 1_000.0)
-        let focus = FocusStamp.current(excluding: excludedWindowIDs)
-        if AccessibilityService.sensitiveCaptureReason(bundleID: focus.bundleID, pid: focus.pid) != nil {
-            store.clearSample(for: generation)
-            return
-        }
+        guard focus.focusGeneration == ActiveFocusTracker.currentGeneration else { return }
 
         let sample = BufferedStreamSample(
             generation: generation,
@@ -333,8 +296,20 @@ private final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelega
 public actor ScreenCaptureService: ScreenCaptureProvider {
     private static let maxAllowedWidth: Int = 1440
     private static let maxLatestFrameAgeMs: Double = 250
-    private static let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private static let metalDevice = MTLCreateSystemDefaultDevice()
+    private static let ciContext: CIContext = {
+        let options: [CIContextOption: Any] = [.cacheIntermediates: false, .priorityRequestLow: false]
+        if let device = metalDevice {
+            return CIContext(mtlDevice: device, options: options)
+        }
+        return CIContext(options: options)
+    }()
+    package static let isUsingMetalCIContext = metalDevice != nil
 
+    private let pressureMonitor = MemoryPressureMonitor()
+    private let focusHook: UUID
+    private var lastConvertedLumaSignature: UInt64?
+    private var lastJPEGSourceMs: Double?
     private var lastConvertedFrame: ScreenFrame?
     private var lastConvertedFocus: FocusStamp?
     private let maxBufferSize: Int
@@ -364,9 +339,25 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
         self.maxBufferSize = maxBufferSize
         self.maxImageWidth = maxImageWidth
         self.jpegQuality = jpegQuality
+        focusHook = ActiveFocusTracker.addInvalidationHook { [weak sampleStore] in
+            sampleStore?.invalidateBufferedSample()
+        }
+        let source = pressureMonitor.source
+        source.setEventHandler { @Sendable [weak self] in
+            Task { await self?.handleMemoryPressure() }
+        }
+        source.activate()
+    }
+
+    private func handleMemoryPressure() {
+        invalidateCachedFrames()
+        cachedFilter = nil
+        Self.ciContext.clearCaches()
+        AccessibilityService.invalidateCaches()
     }
 
     deinit {
+        ActiveFocusTracker.removeInvalidationHook(focusHook)
         streamLifecycleTask?.cancel()
         sampleStore.deactivateAndClear()
         if let box = activeStream {
@@ -381,10 +372,7 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
         guard excludeWindowIDs != ids else { return }
         excludeWindowIDs = ids
         cachedFilter = nil
-        bufferEpoch &+= 1
-        lastConvertedFrame = nil
-        lastConvertedFocus = nil
-        sampleStore.updateExcludedWindowIDs(ids)
+        invalidateCachedFrames()
         if isContinuousCaptureRequested {
             restartContinuousStream()
         }
@@ -399,9 +387,7 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
         guard previousEffective != nextEffective || !streamMatches else { return }
 
         cachedFilter = nil
-        bufferEpoch &+= 1
-        lastConvertedFrame = nil
-        lastConvertedFocus = nil
+        clearConvertedFrame()
         sampleStore.deactivateAndClear()
         if isContinuousCaptureRequested {
             restartContinuousStream()
@@ -419,12 +405,10 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
     public func stopContinuousCapture() {
         isContinuousCaptureRequested = false
         streamGeneration &+= 1
-        bufferEpoch &+= 1
+        clearConvertedFrame()
         streamLifecycleTask?.cancel()
         streamLifecycleTask = nil
         sampleStore.deactivateAndClear()
-        lastConvertedFrame = nil
-        lastConvertedFocus = nil
         teardownActiveStream()
     }
 
@@ -481,9 +465,7 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
                let activeDisplay = activeStreamDisplay,
                activeDisplay != targetDescriptor {
                 sampleStore.deactivateAndClear()
-                bufferEpoch &+= 1
-                lastConvertedFrame = nil
-                lastConvertedFocus = nil
+                clearConvertedFrame()
                 restartContinuousStream()
             }
             let storeSnapshot = sampleStore.snapshot(for: streamGeneration)
@@ -496,11 +478,13 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
                    !AccessibilityService.isForbiddenBundleID(last.frontmostBundleID),
                    last.monotonicMs >= storeSnapshot.lastInvalidatedMs,
                    lastAgeMs >= 0 && lastAgeMs < Self.maxLatestFrameAgeMs,
+                   MonotonicClock.nowMs() - (lastJPEGSourceMs ?? last.monotonicMs) < Self.maxLatestFrameAgeMs,
                    last.display == targetDescriptor,
                    last.imageWidth == expectedDims.width,
                    last.imageHeight == expectedDims.height,
                    last.imageWidth <= Self.maxAllowedWidth,
-                   lastConvertedFocus == currentFocus {
+                   lastConvertedFocus == currentFocus,
+                   currentFocus.app.focusGeneration == ActiveFocusTracker.currentGeneration {
                     return last
                 }
             }
@@ -513,24 +497,27 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
 
                 if !displayMatches {
                     sampleStore.clearSample(for: streamGeneration)
-                    bufferEpoch &+= 1
-                    lastConvertedFrame = nil
-                    lastConvertedFocus = nil
+                    clearConvertedFrame()
                     if isContinuousCaptureRequested {
                         restartContinuousStream()
                     }
                 } else {
                     let sampleAgeMs = MonotonicClock.nowMs() - sample.monotonicMs
                     if sampleAgeMs >= 0 && sampleAgeMs < Self.maxLatestFrameAgeMs {
-                        if currentFocus == sample.focus {
-                            if let converted = try buildFrameFromSample(
+                        if sample.focus == currentFocus.app,
+                           sample.focus.focusGeneration == ActiveFocusTracker.currentGeneration {
+                            if let converted = try await buildFrameFromSample(
                                 sample,
+                                currentFocus: currentFocus,
+                                lastInvalidatedMs: storeSnapshot.lastInvalidatedMs,
                                 expectedWidth: expectedDims.width,
                                 expectedHeight: expectedDims.height
                             ) {
                                 let finalAgeMs = MonotonicClock.nowMs() - converted.monotonicMs
-                                if finalAgeMs >= 0 && finalAgeMs < Self.maxLatestFrameAgeMs {
-                                    storeConvertedFrame(converted, focus: sample.focus, epoch: bufferEpoch)
+                                if finalAgeMs >= 0 && finalAgeMs < Self.maxLatestFrameAgeMs,
+                                   sample.focus.focusGeneration == ActiveFocusTracker.currentGeneration,
+                                   sample.generation == streamGeneration,
+                                   sample.monotonicMs >= sampleStore.snapshot(for: streamGeneration).lastInvalidatedMs {
                                     return converted
                                 }
                             }
@@ -593,6 +580,10 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
     }
 
     public func captureFreshFrame() async throws -> ScreenFrame {
+        try await captureFreshFrame(retryFocusChange: true)
+    }
+
+    private func captureFreshFrame(retryFocusChange: Bool) async throws -> ScreenFrame {
         try Task.checkCancellation()
         guard CGPreflightScreenCaptureAccess() else {
             throw ScreenCaptureError.permissionDenied
@@ -651,15 +642,10 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
             throw ScreenCaptureError.encodingFailed
         }
 
-        var axResult = await axResultTask
+        let axResult = await axResultTask
         try Task.checkCancellation()
         let focusAfter = FocusStamp.current(excluding: excludeWindowIDs)
         try enforcePrivacyGuard(focus: focusAfter)
-
-        // If focus changed during the concurrent capture, re-read AX once so it strictly matches focusAfter.
-        if case .success(let snap) = axResult, snap.pid != focusAfter.pid {
-            axResult = AccessibilityService.captureFrontmostSnapshotGuarded()
-        }
 
         let axSnapshot: ActiveAppSnapshot
         switch axResult {
@@ -670,6 +656,13 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
             throw ScreenCaptureError.blockedForSensitiveContent(reason.errorMessage)
         }
 
+        // A new AX read alone cannot make pixels captured during an app switch safe.
+        guard startEpoch == bufferEpoch, preCaptureFocus == focusAfter,
+              axSnapshot.pid == focusAfter.pid, axSnapshot.bundleID == focusAfter.bundleID,
+              focusAfter.app.focusGeneration == ActiveFocusTracker.currentGeneration else {
+            if retryFocusChange { return try await captureFreshFrame(retryFocusChange: false) }
+            throw ScreenCaptureError.blockedForSensitiveContent("capture context changed during the screenshot.")
+        }
         sequence &+= 1
         let frame = ScreenFrame(
             sequence: sequence,
@@ -686,11 +679,7 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
             axSummary: axSnapshot.axSummary
         )
 
-        if preCaptureFocus == focusAfter,
-           axSnapshot.pid == focusAfter.pid,
-           axSnapshot.bundleID == focusAfter.bundleID {
-            storeConvertedFrame(frame, focus: focusAfter, epoch: startEpoch)
-        }
+        storeConvertedFrame(frame, focus: focusAfter, epoch: startEpoch)
         return frame
     }
 
@@ -772,7 +761,7 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
         }
         config.scalesToFit = true
         config.preservesAspectRatio = true
-        config.queueDepth = 3
+        config.queueDepth = 2
         config.minimumFrameInterval = CMTime(value: CMTimeValue(requestedIntervalMs), timescale: 1_000)
 
         let output = StreamOutputBridge(
@@ -794,7 +783,8 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
             return
         }
 
-        sampleStore.activate(generation: generation, excludedWindowIDs: excludeWindowIDs)
+        _ = ActiveFocusTracker.syncFromWorkspace()
+        sampleStore.activate(generation: generation)
         do {
             try await stream.startCapture()
         } catch {
@@ -845,9 +835,7 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
     private func handleStreamDidStop(generation: UInt64) {
         guard streamGeneration == generation else { return }
         sampleStore.deactivate(ifGeneration: generation)
-        bufferEpoch &+= 1
-        lastConvertedFrame = nil
-        lastConvertedFocus = nil
+        clearConvertedFrame()
         if let box = activeStream, let output = activeStreamOutput {
             try? box.stream.removeStreamOutput(output, type: .screen)
         }
@@ -859,33 +847,59 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
 
     private func buildFrameFromSample(
         _ sample: BufferedStreamSample,
+        currentFocus: FocusStamp,
+        lastInvalidatedMs: Double,
         expectedWidth: Int,
         expectedHeight: Int
-    ) throws -> ScreenFrame? {
+    ) async throws -> ScreenFrame? {
         try Task.checkCancellation()
-        guard sampleStore.isActive(generation: sample.generation) else { return nil }
-        try enforcePrivacyGuard(focus: sample.focus)
+        guard sampleStore.isActive(generation: sample.generation),
+              sample.focus == currentFocus.app, sample.monotonicMs >= lastInvalidatedMs else { return nil }
 
-        guard let cgImage = Self.makeCGImage(from: sample.pixelBuffer.value) else {
-            return nil
-        }
-        guard cgImage.width == expectedWidth,
-              cgImage.height == expectedHeight,
-              cgImage.width > 0,
-              cgImage.height > 0,
-              cgImage.width <= Self.maxAllowedWidth else {
+        let epoch = bufferEpoch
+        let buffer = sample.pixelBuffer.value
+        let hash = Self.computeDHashAndSignature(from: buffer)
+        if hash == nil, CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA {
             return nil
         }
 
-        let dHash = Self.computeDHash(cgImage)
-        try Task.checkCancellation()
-        guard let jpegData = Self.encodeJPEG(cgImage, quality: jpegQuality) else {
-            throw ScreenCaptureError.encodingFailed
-        }
-        try Task.checkCancellation()
+        async let axResultTask = Task.detached(priority: .userInitiated) {
+            AccessibilityService.captureFrontmostSnapshotGuarded()
+        }.value
 
+        // Keep a local copy of the candidate across the suspension. Another capture may
+        // replace the actor's cache while the detached AX walk is running.
+        let candidate: ScreenFrame?
+        // Reusing a JPEG must not indefinitely renew the age of its actual pixels.
+        let sourceMs = lastJPEGSourceMs
+        if let hash, let last = lastConvertedFrame, let sourceMs,
+           sourceMs >= lastInvalidatedMs,
+           (0..<Self.maxLatestFrameAgeMs).contains(sample.monotonicMs - sourceMs),
+           last.perceptualHash == hash.dHash,
+           lastConvertedLumaSignature == hash.lumaSignature,
+           lastConvertedFocus == currentFocus, last.display == sample.display,
+           last.imageWidth == expectedWidth, last.imageHeight == expectedHeight,
+           !AccessibilityService.isForbiddenBundleID(last.frontmostBundleID),
+           last.monotonicMs >= lastInvalidatedMs, !last.jpegData.isEmpty,
+           (0..<Self.maxLatestFrameAgeMs).contains(sample.monotonicMs - last.monotonicMs) {
+            candidate = last
+        } else {
+            candidate = nil
+        }
+
+        func encodeSample() -> (data: Data?, dHash: UInt64)? {
+            guard let image = Self.makeCGImage(from: buffer),
+                  image.width == expectedWidth, image.height == expectedHeight,
+                  image.width > 0, image.height > 0, image.width <= Self.maxAllowedWidth else { return nil }
+            let dHash = hash?.dHash ?? Self.computeDHash(image)
+            return (Self.encodeJPEG(image, quality: jpegQuality), dHash)
+        }
+
+        // Process a privacy failure even when the encoder also failed.
+        var encoded = candidate == nil ? encodeSample() : nil
+        var jpegSourceMs = sample.monotonicMs
         let axSnapshot: ActiveAppSnapshot
-        switch AccessibilityService.captureFrontmostSnapshotGuarded() {
+        switch await axResultTask {
         case .success(let snapshot):
             axSnapshot = snapshot
         case .failure(let reason):
@@ -893,40 +907,57 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
             throw ScreenCaptureError.blockedForSensitiveContent(reason.errorMessage)
         }
         try Task.checkCancellation()
+        if let candidate, let sourceMs {
+            if candidate.windowTitle == axSnapshot.windowTitle && candidate.axSummary == axSnapshot.axSummary {
+                encoded = (candidate.jpegData, candidate.perceptualHash)
+                jpegSourceMs = sourceMs
+            } else {
+                encoded = encodeSample()
+            }
+        }
+        guard let encoded else { return nil }
+        guard let jpegData = encoded.data else { throw ScreenCaptureError.encodingFailed }
+        try Task.checkCancellation()
 
         let focusAfter = FocusStamp.current(excluding: excludeWindowIDs)
         try enforcePrivacyGuard(focus: focusAfter)
-
-        guard focusAfter == sample.focus,
-              axSnapshot.pid == sample.focus.pid,
-              axSnapshot.bundleID == sample.focus.bundleID,
-              isContinuousCaptureRequested,
-              sample.generation == streamGeneration,
-              sampleStore.isActive(generation: sample.generation) else {
-            return nil
-        }
+        guard focusAfter == currentFocus,
+              axSnapshot.pid == focusAfter.pid, axSnapshot.bundleID == focusAfter.bundleID,
+              sample.focus.focusGeneration == ActiveFocusTracker.currentGeneration,
+              epoch == bufferEpoch, isContinuousCaptureRequested,
+              sample.generation == streamGeneration, sampleStore.isActive(generation: sample.generation),
+              sample.monotonicMs >= sampleStore.snapshot(for: sample.generation).lastInvalidatedMs,
+              (0..<Self.maxLatestFrameAgeMs).contains(MonotonicClock.nowMs() - jpegSourceMs) else { return nil }
 
         sequence &+= 1
-        return ScreenFrame(
+        let frame = ScreenFrame(
             sequence: sequence,
             capturedAt: sample.capturedAt,
             monotonicMs: sample.monotonicMs,
             display: sample.display,
-            imageWidth: cgImage.width,
-            imageHeight: cgImage.height,
+            imageWidth: expectedWidth,
+            imageHeight: expectedHeight,
             jpegData: jpegData,
-            perceptualHash: dHash,
+            perceptualHash: encoded.dHash,
             frontmostApp: axSnapshot.appName,
             frontmostBundleID: axSnapshot.bundleID,
             windowTitle: axSnapshot.windowTitle,
             axSummary: axSnapshot.axSummary
         )
+        storeConvertedFrame(frame, focus: focusAfter, epoch: epoch, lumaSignature: hash?.lumaSignature, jpegSourceMs: jpegSourceMs)
+        return frame
     }
 
-    private func invalidateCachedFrames() {
+    private func clearConvertedFrame() {
         bufferEpoch &+= 1
         lastConvertedFrame = nil
         lastConvertedFocus = nil
+        lastConvertedLumaSignature = nil
+        lastJPEGSourceMs = nil
+    }
+
+    private func invalidateCachedFrames() {
+        clearConvertedFrame()
         sampleStore.invalidateBufferedSample()
     }
 
@@ -943,10 +974,15 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
         }
     }
 
-    private func storeConvertedFrame(_ frame: ScreenFrame, focus: FocusStamp, epoch: UInt64) {
-        guard epoch == bufferEpoch, maxBufferSize > 0 else { return }
+    private func storeConvertedFrame(
+        _ frame: ScreenFrame, focus: FocusStamp, epoch: UInt64, lumaSignature: UInt64? = nil, jpegSourceMs: Double? = nil
+    ) {
+        guard epoch == bufferEpoch, maxBufferSize > 0,
+              frame.monotonicMs >= (lastConvertedFrame?.monotonicMs ?? 0) else { return }
         lastConvertedFrame = frame
         lastConvertedFocus = focus
+        lastConvertedLumaSignature = lumaSignature
+        lastJPEGSourceMs = jpegSourceMs
     }
 
     private func effectiveDisplayID(for requested: UInt32?) -> UInt32 {
@@ -988,10 +1024,24 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
         return (outW, outH)
     }
 
-    private static func makeCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
+    package static func makeCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         guard width > 0, height > 0 else { return nil }
+        // Headless Core Image can return a non-nil but black image for BGRA buffers.
+        // On that path take an owned copy so the image survives unlocking the buffer.
+        if !isUsingMetalCIContext, CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA {
+            guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+            let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer), stride >= width * 4,
+                  let data = CFDataCreate(nil, base.assumingMemoryBound(to: UInt8.self), stride * height),
+                  let provider = CGDataProvider(data: data) else { return nil }
+            let format = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue))
+            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                           bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: format,
+                           provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        }
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         return ciContext.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: width, height: height))
     }
@@ -1007,21 +1057,61 @@ public actor ScreenCaptureService: ScreenCaptureProvider {
         return data as Data
     }
 
-    /// Downscales to 9x8 grayscale in a tiny stack buffer and computes a 64-bit dHash (<0.2 ms).
-    private static func computeDHash(_ image: CGImage) -> UInt64 {
+    package static func computeDHash(from pixelBuffer: CVPixelBuffer) -> UInt64? {
+        computeDHashAndSignature(from: pixelBuffer)?.dHash
+    }
+
+    /// Read only the 72 cell centres. FNV-1a distinguishes flat images with equal dHashes.
+    package static func computeDHashAndSignature(from pixelBuffer: CVPixelBuffer) -> (dHash: UInt64, lumaSignature: UInt64)? {
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetPlaneCount(pixelBuffer) == 0 else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0,
+              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer), stride >= width * 4 else { return nil }
+        var hash: UInt64 = 0
+        var signature: UInt64 = 0xcbf29ce484222325
+        // Explicit counters and fixed-width conversions keep the inner loop cheap even at -Onone.
+        var row = 0
+        while row < 8 {
+            let srcY = min(height - 1, ((row * 2 + 1) * height) / 16)
+            let rowPtr = base.advanced(by: srcY * stride).assumingMemoryBound(to: UInt8.self)
+            var previous: UInt8 = 0
+            var col = 0
+            while col < 9 {
+                let srcX = min(width - 1, ((col * 2 + 1) * width) / 18)
+                let pixel = rowPtr.advanced(by: srcX * 4)
+                let b = Int(truncatingIfNeeded: pixel[0])
+                let g = Int(truncatingIfNeeded: pixel[1])
+                let r = Int(truncatingIfNeeded: pixel[2])
+                let luma = UInt8(truncatingIfNeeded: (77 &* r &+ 150 &* g &+ 29 &* b) &>> 8)
+                signature = (signature ^ UInt64(truncatingIfNeeded: luma)) &* 0x100000001b3
+                if col > 0, previous < luma {
+                    hash |= 1 &<< (row * 8 + col - 1)
+                }
+                previous = luma
+                col += 1
+            }
+            row += 1
+        }
+        return (hash, signature)
+    }
+
+    /// Reference path for screenshots and unsupported stream formats.
+    package static func computeDHash(_ image: CGImage) -> UInt64 {
         var pixels = [UInt8](repeating: 0, count: 9 * 8)
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: 9,
-            height: 8,
-            bitsPerComponent: 8,
-            bytesPerRow: 9,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else { return 0 }
-        ctx.interpolationQuality = .low
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 9, height: 8))
+        pixels.withUnsafeMutableBytes { bytes in
+            guard let ctx = CGContext(
+                data: bytes.baseAddress, width: 9, height: 8, bitsPerComponent: 8, bytesPerRow: 9,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return }
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 9, height: 8))
+        }
         return FrameHash.dHash9x8(pixels)
     }
 }

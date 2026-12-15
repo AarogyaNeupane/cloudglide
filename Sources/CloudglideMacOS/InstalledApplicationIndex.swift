@@ -33,6 +33,10 @@ public actor InstalledApplicationIndex {
     private struct RefreshSnapshot: Sendable {
         let rootEntries: [RootEntry]
         let byName: [String: Set<Application>]
+        let byParenStrippedName: [String: Set<Application>]
+        let byTokenSubsequence: [String: Set<Application>]
+        let byBaseKeyPrefix: [String: Set<Application>]
+        let baseKeyByApp: [Application: String]
         let builtAt: ContinuousClock.Instant
     }
 
@@ -45,8 +49,27 @@ public actor InstalledApplicationIndex {
 
     private static let refreshTTL: Duration = .seconds(60)
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let tokenSeparator = "\u{1F}"
+    private static let prefixLengths = 4...32
     private static let excluded = Set(SafetyPolicy().forbiddenBundleIDs.map { $0.lowercased() })
         .union(["dev.cloudglide.desktop", Bundle.main.bundleIdentifier?.lowercased() ?? ""])
+
+    private static let spokenAliases: [String: String] = [
+        "vs code": "Visual Studio Code",
+        "vscode": "Visual Studio Code",
+        "code": "Visual Studio Code",
+        "te tres code": "T3 Code",
+        "t tres code": "T3 Code",
+        "t tres": "T3 Code",
+        "te tres": "T3 Code",
+        "t3code": "T3 Code",
+        "ajustes": "System Settings",
+        "configuracion": "System Settings",
+        "preferencias": "System Settings",
+        "settings": "System Settings",
+        "system preferences": "System Settings",
+        "chrome": "Google Chrome"
+    ]
 
     private static let appWrapperRegex = try! NSRegularExpression(
         pattern: #"^(?:(?:(?:la|el|mi|una?|the|my|an?|le|une|mon|ma|die|der|das|eine?|meine?)\s+|l['’]\s*))?(?:app|aplicaci[oó]n|application|anwendung|aplicativo|applicazione)(?:\s+(?:de|of)\s+|\s+d['’]\s*|\s+)"#,
@@ -63,6 +86,10 @@ public actor InstalledApplicationIndex {
     private var rootEntries: [RootEntry] = []
     private var lastBuild: ContinuousClock.Instant?
     private var byName: [String: Set<Application>] = [:]
+    private var byParenStrippedName: [String: Set<Application>] = [:]
+    private var byTokenSubsequence: [String: Set<Application>] = [:]
+    private var byBaseKeyPrefix: [String: Set<Application>] = [:]
+    private var baseKeyByApp: [Application: String] = [:]
     private var refreshGeneration: UInt64 = 0
     private var committedGeneration: UInt64 = 0
     private var inFlightRefresh: InFlightRefresh?
@@ -76,15 +103,25 @@ public actor InstalledApplicationIndex {
         try? await refresh()
     }
 
+    private static func isValidName(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 128
+            && name.rangeOfCharacter(from: .controlCharacters) == nil
+            && !name.contains(where: { "/\\:".contains($0) })
+            && !name.contains("..")
+    }
+
     public func resolve(_ spokenName: String) async throws -> Application? {
         try Task.checkCancellation()
-        guard !spokenName.isEmpty, spokenName.count <= 128,
-              spokenName.rangeOfCharacter(from: .controlCharacters) == nil,
-              !spokenName.contains(where: { "/\\:".contains($0) }),
-              !spokenName.contains("..") else { return nil }
+        guard Self.isValidName(spokenName) else { return nil }
         try await refresh()
         try Task.checkCancellation()
+        guard let matches = resolveLoaded(spokenName), matches.count == 1,
+              let match = matches.first, Self.isCurrent(match) else { return nil }
+        return match
+    }
 
+    /// Return the first exact candidate set, preserving the precedence of the complete title.
+    private func resolveLoaded(_ spokenName: String) -> Set<Application>? {
         let name = spokenName.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return nil }
 
@@ -103,28 +140,49 @@ public actor InstalledApplicationIndex {
         for query in candidates {
             let key = Self.key(query)
             guard !key.isEmpty, seenKeys.insert(key).inserted else { continue }
-            guard let matches = byName[key] else { continue }
-            guard matches.count == 1, let match = matches.first,
-                  Self.isCurrent(match) else { return nil }
-            return match
+            if let matches = byName[key] { return matches }
         }
         return nil
+    }
+
+    /// Only an empty result permits a broader search.
+    private enum CurrentMatch {
+        case none
+        case unique(Application)
+        case ambiguous
+
+        var application: Application? {
+            guard case .unique(let app) = self else { return nil }
+            return app
+        }
+    }
+
+    private static func currentMatch(
+        _ candidates: Set<Application>?,
+        where include: (Application) -> Bool = { _ in true }
+    ) throws -> CurrentMatch {
+        guard let candidates else { return .none }
+        var result = CurrentMatch.none
+        for app in candidates {
+            try Task.checkCancellation()
+            guard include(app), isCurrent(app) else { continue }
+            guard case .none = result else { return .ambiguous }
+            result = .unique(app)
+        }
+        return result
     }
 
     /// Broader, user-friendly resolution used when an AI model requests an app by common/spoken name
     /// (e.g. "T3 Code" -> "T3 Code (Nightly).app", "Chrome" -> "Google Chrome.app", "VS Code" -> "Visual Studio Code.app").
     /// Preserves strict forbidden-bundle and live on-disk identity checks.
     public func resolveFlexible(_ spokenName: String) async throws -> Application? {
-        if let exact = try await resolve(spokenName) {
-            return exact
-        }
         try Task.checkCancellation()
-        guard !spokenName.isEmpty, spokenName.count <= 128,
-              spokenName.rangeOfCharacter(from: .controlCharacters) == nil,
-              !spokenName.contains(where: { "/\\:".contains($0) }),
-              !spokenName.contains("..") else { return nil }
+        guard Self.isValidName(spokenName) else { return nil }
         try await refresh()
         try Task.checkCancellation()
+
+        let exact = try Self.currentMatch(resolveLoaded(spokenName))
+        guard case .none = exact else { return exact.application }
 
         var raw = spokenName.trimmingCharacters(in: .whitespacesAndNewlines)
         if let withoutWrapper = Self.stripPrefix(Self.appWrapperRegex, from: raw) {
@@ -135,96 +193,42 @@ public actor InstalledApplicationIndex {
         }
         // Normalize common Spanish/English spoken app abbreviations & phonetic STT forms
         let normalizedSpoken = Self.normalizeSpokenAppAliases(raw)
-        if normalizedSpoken != raw, let exactAlias = try await resolve(normalizedSpoken) {
-            return exactAlias
+        if normalizedSpoken != raw {
+            let alias = try Self.currentMatch(resolveLoaded(normalizedSpoken))
+            guard case .none = alias else { return alias.application }
         }
 
         let queryKey = Self.key(normalizedSpoken)
-        guard queryKey.count >= 2 else { return nil }
+        let queryLength = queryKey.count
+        guard queryLength >= 2 else { return nil }
 
-        // 1. Exact match after stripping parenthesized channel suffixes such as "(Nightly)", "(Beta)", "(Canary)"
-        var parenMatches = Set<Application>()
-        for (indexedKey, apps) in byName {
-            if let openParen = indexedKey.firstIndex(of: "("),
-               indexedKey.hasSuffix(")") {
-                let stripped = String(indexedKey[..<openParen])
-                if stripped == queryKey {
-                    for app in apps where Self.isCurrent(app) {
-                        parenMatches.insert(app)
-                    }
-                }
-            }
-        }
-        if parenMatches.count == 1, let only = parenMatches.first {
-            return only
-        }
+        let channel = try Self.currentMatch(byParenStrippedName[queryKey])
+        guard case .none = channel else { return channel.application }
 
-        // 2. Unique whole-word / token-sequence match against bundle filenames (e.g. "Chrome" -> "Google Chrome", "T3 Code" -> "T3 Code (Nightly)")
         let queryTokens = Self.normalizedTokens(normalizedSpoken)
         guard !queryTokens.isEmpty else { return nil }
+        let tokenKey = queryTokens.joined(separator: Self.tokenSeparator)
+        let token = try Self.currentMatch(byTokenSubsequence[tokenKey])
+        guard case .none = token else { return token.application }
 
-        var allApps = Set<Application>()
-        for apps in byName.values {
-            for app in apps { allApps.insert(app) }
+        guard queryLength >= Self.prefixLengths.lowerBound else { return nil }
+        let limit = Self.prefixLengths.upperBound
+        let prefix = queryLength <= limit ? queryKey : String(queryKey.prefix(limit))
+        let match = try Self.currentMatch(byBaseKeyPrefix[prefix]) { app in
+            queryLength <= limit || baseKeyByApp[app]?.hasPrefix(queryKey) == true
         }
-
-        var tokenMatches = Set<Application>()
-        var prefixMatches = Set<Application>()
-        for app in allApps {
-            let fileBase = app.url.deletingPathExtension().lastPathComponent
-            let baseTokens = Self.normalizedTokens(fileBase)
-            guard !baseTokens.isEmpty else { continue }
-            // Check contiguous token subsequence (e.g. ["t3", "code"] in ["t3", "code", "nightly"], or ["chrome"] in ["google", "chrome"])
-            if Self.containsContiguousTokens(baseTokens, subsequence: queryTokens) {
-                if Self.isCurrent(app) {
-                    tokenMatches.insert(app)
-                }
-            } else if queryKey.count >= 4 {
-                let baseKey = Self.key(fileBase)
-                if baseKey.hasPrefix(queryKey) && Self.isCurrent(app) {
-                    prefixMatches.insert(app)
-                }
-            }
-        }
-        if tokenMatches.count == 1, let only = tokenMatches.first {
-            return only
-        }
-        if tokenMatches.isEmpty, prefixMatches.count == 1, let only = prefixMatches.first {
-            return only
-        }
-        return nil
+        return match.application
     }
 
     private static func normalizeSpokenAppAliases(_ name: String) -> String {
         let lower = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: posixLocale)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        switch lower {
-        case "vs code", "vscode", "code":
-            return "Visual Studio Code"
-        case "te tres code", "t tres code", "t tres", "te tres", "t3code":
-            return "T3 Code"
-        case "ajustes", "configuracion", "preferencias", "settings", "system preferences":
-            return "System Settings"
-        case "chrome":
-            return "Google Chrome"
-        default:
-            return name
-        }
+        return spokenAliases[lower] ?? name
     }
 
     private static func normalizedTokens(_ text: String) -> [String] {
         let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: posixLocale)
         return folded.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-    }
-
-    private static func containsContiguousTokens(_ haystack: [String], subsequence needle: [String]) -> Bool {
-        guard !needle.isEmpty, needle.count <= haystack.count else { return false }
-        for start in 0...(haystack.count - needle.count) {
-            if Array(haystack[start..<(start + needle.count)]) == needle {
-                return true
-            }
-        }
-        return false
     }
 
     /// Re-read identity from disk instead of trusting Foundation's cached Bundle.
@@ -246,7 +250,26 @@ public actor InstalledApplicationIndex {
         return rest.isEmpty ? nil : rest
     }
 
+    package static func normalizedKey(_ name: String) -> String {
+        key(name)
+    }
+
     private static func key(_ name: String) -> String {
+        // On printable ASCII the POSIX fold only lowercases A-Z, and only space is discarded.
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(name.utf8.count)
+        for byte in name.utf8 {
+            switch byte {
+            case 0x20: continue
+            case 0x41...0x5A: bytes.append(byte + 0x20)
+            case 0x21...0x7E: bytes.append(byte)
+            default: return foldedKey(name)
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func foldedKey(_ name: String) -> String {
         let folded = name.folding(
             options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
             locale: posixLocale
@@ -524,8 +547,53 @@ public actor InstalledApplicationIndex {
                 merged[key, default: []].formUnion(apps)
             }
         }
+
+        var byParenStrippedName: [String: Set<Application>] = [:]
+        var byTokenSubsequence: [String: Set<Application>] = [:]
+        var byBaseKeyPrefix: [String: Set<Application>] = [:]
+        var baseKeyByApp: [Application: String] = [:]
+        for (indexedKey, apps) in merged {
+            try Task.checkCancellation()
+            if indexedKey.hasSuffix(")"), let openParen = indexedKey.firstIndex(of: "(") {
+                let stripped = String(indexedKey[..<openParen])
+                byParenStrippedName[stripped, default: []].formUnion(apps)
+            }
+
+            // Localized titles can name the same app. Index its filename only once.
+            for app in apps where baseKeyByApp[app] == nil {
+                try Task.checkCancellation()
+                let fileBase = app.url.deletingPathExtension().lastPathComponent
+                let baseKey = key(fileBase)
+                baseKeyByApp[app] = baseKey
+
+                let tokens = normalizedTokens(fileBase)
+                for start in tokens.indices {
+                    var sequence = ""
+                    for token in tokens[start...] {
+                        if !sequence.isEmpty { sequence += tokenSeparator }
+                        sequence += token
+                        byTokenSubsequence[sequence, default: []].insert(app)
+                    }
+                }
+
+                let longest = min(baseKey.count, prefixLengths.upperBound)
+                guard longest >= prefixLengths.lowerBound else { continue }
+                for length in prefixLengths.lowerBound...longest {
+                    let prefix = String(baseKey.prefix(length))
+                    byBaseKeyPrefix[prefix, default: []].insert(app)
+                }
+            }
+        }
         try Task.checkCancellation()
-        return RefreshSnapshot(rootEntries: nextEntries, byName: merged, builtAt: .now)
+        return RefreshSnapshot(
+            rootEntries: nextEntries,
+            byName: merged,
+            byParenStrippedName: byParenStrippedName,
+            byTokenSubsequence: byTokenSubsequence,
+            byBaseKeyPrefix: byBaseKeyPrefix,
+            baseKeyByApp: baseKeyByApp,
+            builtAt: .now
+        )
     }
 
     private func refresh() async throws {
@@ -588,6 +656,10 @@ public actor InstalledApplicationIndex {
         committedGeneration = generation
         rootEntries = snapshot.rootEntries
         byName = snapshot.byName
+        byParenStrippedName = snapshot.byParenStrippedName
+        byTokenSubsequence = snapshot.byTokenSubsequence
+        byBaseKeyPrefix = snapshot.byBaseKeyPrefix
+        baseKeyByApp = snapshot.baseKeyByApp
         lastBuild = snapshot.builtAt
     }
 }

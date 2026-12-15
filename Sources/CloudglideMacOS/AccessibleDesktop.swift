@@ -713,6 +713,7 @@ public enum AccessibleDesktop {
             AXInspector.captureShortcutSnapshot(app: app)
         }
         try Task.checkCancellation()
+        guard preSnapshot.hasSafetyContext else { return nil }
 
         // Never copy from, select inside, or mutate credential fields or embedded terminals.
         if preSnapshot.focusedIsCredential && (kind == .copy || kind == .selectAll || kind == .undo || kind == .redo || kind == .tabKey || kind == .shiftTabKey) {
@@ -954,6 +955,7 @@ public enum AccessibleDesktop {
             AXInspector.captureShortcutSnapshot(app: app)
         }
         try Task.checkCancellation()
+        guard preSnapshot.hasSafetyContext else { return nil }
         if preSnapshot.isPermissionDialog || preSnapshot.focusedIsCredential || preSnapshot.focusedIsTerminal {
             return nil
         }
@@ -1449,6 +1451,7 @@ private struct AXShortcutSnapshot: Sendable {
     let selectedTextNonEmpty: Bool
     let selectedChildCount: Int
     let selectedTabSignature: String
+    let hasSafetyContext: Bool
     let focusedIsCredential: Bool
     let focusedIsTerminal: Bool
     let isPermissionDialog: Bool
@@ -1461,8 +1464,28 @@ private enum AXInspector {
     private static let maxTraversalDepth = 12
     private static let maxChildrenPerNode = 72
     private static let maxTraversalDurationMs = 420.0
-    private static let axMessagingTimeoutSeconds: Float = 0.25
+    private static let axMessagingTimeoutSeconds: Float = 0.18
     private static let sheetsAttribute = "AXSheets"
+    private static let windowAttributes = [
+        kAXTitleAttribute, kAXRoleAttribute, kAXSubroleAttribute,
+        kAXPositionAttribute, kAXSizeAttribute, sheetsAttribute
+    ]
+    private static let sheetAttributes = [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute
+    ]
+    private static let controlAttributes = [
+        "AXHidden", kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXTitleAttribute,
+        kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute, "AXPlaceholderValue"
+    ]
+    // Keep the first eight fields in the order expected by collectContextLabels.
+    private static let contextAttributes = [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXRoleDescriptionAttribute, kAXTitleAttribute,
+        kAXDescriptionAttribute, kAXHelpAttribute, "AXPlaceholderValue", "AXIdentifier",
+        kAXTitleUIElementAttribute, "AXDOMClassList", kAXParentAttribute
+    ]
+    private static let focusedAttributes = contextAttributes + [
+        kAXPositionAttribute, kAXSizeAttribute, kAXValueAttribute, kAXSelectedTextRangeAttribute
+    ]
 
     private static let clickableRoles: Set<String> = [
         "AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton",
@@ -1499,17 +1522,16 @@ private enum AXInspector {
             return AXSearchResult(bestMatch: nil, isAmbiguous: false, windowRole: "", windowSubrole: "", dialogTexts: [])
         }
 
-        let windowTitle = copyString(rootWindow, kAXTitleAttribute) ?? ""
-        let windowRole = copyString(rootWindow, kAXRoleAttribute) ?? ""
-        let windowSubrole = copyString(rootWindow, kAXSubroleAttribute) ?? ""
-        let windowFrame = copyFrame(rootWindow)
+        let window = AXBatch(rootWindow, windowAttributes)
+        let windowTitle = window.string(0) ?? ""
 
         // If an attached sheet is active, inspect it as the active surface (including dialog text).
-        let activeSheetEl = activeSheet(of: rootWindow)
+        let activeSheetEl = window.elements(5).first ?? sheetChild(of: rootWindow)
+        let sheet = activeSheetEl.map { AXBatch($0, sheetAttributes) }
         let activeRoot = activeSheetEl ?? rootWindow
-        let activeRole = activeSheetEl.flatMap { copyString($0, kAXRoleAttribute) } ?? windowRole
-        let activeSubrole = activeSheetEl.flatMap { copyString($0, kAXSubroleAttribute) } ?? windowSubrole
-        let activeFrame = activeSheetEl.flatMap { copyFrame($0) } ?? windowFrame
+        let activeRole = sheet?.string(0) ?? window.string(1) ?? ""
+        let activeSubrole = sheet?.string(1) ?? window.string(2) ?? ""
+        let activeFrame = sheet?.frame(at: 2) ?? window.frame(at: 3)
 
         let queryFolded = DesktopRequest.fold(query)
         let queryTokens = DesktopRequest.tokens(query)
@@ -1540,12 +1562,13 @@ private enum AXInspector {
             let el = current.element
             let depth = current.depth
 
-            if copyBool(el, "AXHidden") == true { continue }
+            let node = AXBatch(el, controlAttributes)
+            if node.bool(0) == true { continue }
 
             if depth > 0 {
-                let role = copyString(el, kAXRoleAttribute) ?? ""
-                let title = copyString(el, kAXTitleAttribute) ?? ""
-                let shortVal = copyShortStringValue(el)
+                let role = node.string(1) ?? ""
+                let title = node.string(4) ?? ""
+                let shortVal = node.shortString(6)
 
                 // Collect short static texts early so dialog/permission detection works for alerts and sheets.
                 if role == "AXStaticText" && dialogTexts.count < 16 {
@@ -1555,11 +1578,11 @@ private enum AXInspector {
                     }
                 }
 
-                let enabled = copyBool(el, kAXEnabledAttribute) ?? true
+                let enabled = node.bool(3) ?? true
                 if enabled {
-                    let desc = copyString(el, kAXDescriptionAttribute) ?? ""
-                    let help = copyString(el, kAXHelpAttribute) ?? ""
-                    let placeholder = copyString(el, "AXPlaceholderValue") ?? ""
+                    let desc = node.string(5) ?? ""
+                    let help = node.string(7) ?? ""
+                    let placeholder = node.string(8) ?? ""
                     let roleClickable = clickableRoles.contains(role)
                     var cachedSupportsPress: Bool?
                     func resolveSupportsPress() -> Bool {
@@ -1573,7 +1596,7 @@ private enum AXInspector {
                     // Gather child text / titleUIElement only when needed for interactive controls.
                     var extraTexts: [String] = []
                     if title.isEmpty && desc.isEmpty {
-                        if let titleElText = copyTitleUIElementText(el), !titleElText.isEmpty {
+                        if let titleElText = titleText(of: copyElement(el, kAXTitleUIElementAttribute)), !titleElText.isEmpty {
                             extraTexts.append(titleElText)
                         }
                         if roleClickable || resolveSupportsPress() {
@@ -1595,7 +1618,7 @@ private enum AXInspector {
                     if baseScore > 0 {
                         let supportsPress = resolveSupportsPress()
                         let isDirectlyActionable = roleClickable || supportsPress
-                        let subrole = copyString(el, kAXSubroleAttribute) ?? ""
+                        let subrole = node.string(2) ?? ""
                         let totalScore = applyRoleHint(
                             baseScore: baseScore,
                             hint: hint,
@@ -1703,18 +1726,16 @@ private enum AXInspector {
         try Task.checkCancellation()
         let axApp = createAppElement(pid: expectedApp.pid)
         guard let rootWindow = focusedOrMainWindow(of: axApp) else { return nil }
-        let activeSheetEl = activeSheet(of: rootWindow)
+        let window = AXBatch(rootWindow, windowAttributes)
+        guard window.succeeded else { return nil }
+        let activeSheetEl = window.elements(5).first ?? sheetChild(of: rootWindow)
         let activeRoot = activeSheetEl ?? rootWindow
-
-        let windowTitle = copyString(rootWindow, kAXTitleAttribute) ?? ""
-        let windowRole = copyString(activeRoot, kAXRoleAttribute) ?? ""
-        let windowSubrole = copyString(activeRoot, kAXSubroleAttribute) ?? ""
-        let windowFrame: Rect2D?
-        if let sheet = activeSheetEl {
-            windowFrame = copyFrame(sheet) ?? copyFrame(rootWindow)
-        } else {
-            windowFrame = copyFrame(rootWindow)
-        }
+        let sheet = activeSheetEl.map { AXBatch($0, sheetAttributes) }
+        guard sheet?.succeeded != false else { return nil }
+        let windowTitle = window.string(0) ?? ""
+        let windowRole = (sheet == nil ? window.string(1) : sheet?.string(0)) ?? ""
+        let windowSubrole = (sheet == nil ? window.string(2) : sheet?.string(1)) ?? ""
+        let windowFrame = sheet?.frame(at: 2) ?? window.frame(at: 3)
 
         // Verify target element still belongs to expected PID and is alive/enabled/visible.
         let el = candidate.element.raw
@@ -1722,10 +1743,11 @@ private enum AXInspector {
         guard AXUIElementGetPid(el, &elPID) == .success, elPID == expectedApp.pid else {
             return nil
         }
-        guard copyBool(el, "AXHidden") != true else { return nil }
-        guard copyBool(el, kAXEnabledAttribute) != false else { return nil }
+        let target = AXBatch(el, controlAttributes + [kAXPositionAttribute, kAXSizeAttribute, kAXTitleUIElementAttribute])
+        guard target.bool(0) != true else { return nil }
+        guard target.bool(3) != false else { return nil }
 
-        guard let freshRole = copyString(el, kAXRoleAttribute), !freshRole.isEmpty else {
+        guard let freshRole = target.string(1), !freshRole.isEmpty else {
             return nil
         }
         if freshRole != candidate.role {
@@ -1733,7 +1755,7 @@ private enum AXInspector {
         }
 
         // Verify geometry did not disappear or jump unexpectedly.
-        guard let freshFrame = copyFrame(el),
+        guard let freshFrame = target.frame(at: 9),
               let freshPoint = visiblePointOnScreen(for: freshFrame, windowFrame: windowFrame, displays: displays) else {
             return nil
         }
@@ -1743,7 +1765,7 @@ private enum AXInspector {
         guard drift <= allowedDrift else { return nil }
 
         // Hit-test at real global coordinates via system-wide AX server.
-        let systemWide = AXUIElementCreateSystemWide()
+        let systemWide = createSystemWideElement()
         var hitRef: AXUIElement?
         var hitMatchesTarget = false
         var hitSameApp = false
@@ -1764,14 +1786,14 @@ private enum AXInspector {
             return nil
         }
 
-        let freshSubrole = copyString(el, kAXSubroleAttribute) ?? candidate.subrole
-        let freshTitle = copyString(el, kAXTitleAttribute) ?? ""
-        let freshDesc = copyString(el, kAXDescriptionAttribute) ?? ""
-        let freshHelp = copyString(el, kAXHelpAttribute) ?? ""
-        let freshPlaceholder = copyString(el, "AXPlaceholderValue") ?? ""
-        let freshVal = copyShortStringValue(el)
+        let freshSubrole = target.string(2) ?? candidate.subrole
+        let freshTitle = target.string(4) ?? ""
+        let freshDesc = target.string(5) ?? ""
+        let freshHelp = target.string(7) ?? ""
+        let freshPlaceholder = target.string(8) ?? ""
+        let freshVal = target.shortString(6)
         var freshExtra: [String] = []
-        if let titleElText = copyTitleUIElementText(el), !titleElText.isEmpty {
+        if let titleElText = titleText(of: target.element(11)), !titleElText.isEmpty {
             freshExtra.append(titleElText)
         }
         freshExtra.append(contentsOf: immediateStaticTexts(of: el, limit: 4))
@@ -1809,55 +1831,87 @@ private enum AXInspector {
 
     // MARK: - Post-Click Snapshot
 
+    private struct SnapshotContext {
+        let succeeded: Bool
+        let rootWindow: AXUIElement?
+        let activeRoot: AXUIElement?
+        let focused: AXUIElement?
+        let windowTitle: String
+        let activeRole: String
+        let activeSubrole: String
+        let windowCount: Int
+        let sheetCount: Int
+        let windowChildCount: Int
+
+        init(pid: pid_t) {
+            let app = AXBatch(createAppElement(pid: pid), [
+                kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXWindowsAttribute, kAXFocusedUIElementAttribute
+            ])
+            rootWindow = app.element(0) ?? app.element(1)
+            windowCount = app.elements(2).count
+            focused = app.element(3)
+            let window = rootWindow.map {
+                AXBatch($0, [kAXTitleAttribute, kAXRoleAttribute, kAXSubroleAttribute, sheetsAttribute, kAXChildrenAttribute])
+            }
+            let sheets = window?.elements(3) ?? []
+            let children = window?.elements(4) ?? []
+            let windowRead = app.succeeded && window?.succeeded != false
+            windowTitle = window?.string(0) ?? ""
+            sheetCount = sheets.count
+            windowChildCount = children.count
+            if let sheet = sheets.first ?? sheetChild(in: children) {
+                activeRoot = sheet
+                let attributes = AXBatch(sheet, [kAXRoleAttribute, kAXSubroleAttribute])
+                succeeded = windowRead && attributes.succeeded
+                activeRole = attributes.string(0) ?? ""
+                activeSubrole = attributes.string(1) ?? ""
+            } else {
+                succeeded = windowRead
+                activeRoot = rootWindow
+                activeRole = window?.string(1) ?? ""
+                activeSubrole = window?.string(2) ?? ""
+            }
+        }
+    }
+
     static func capturePostClickSnapshot(target: AXElementBox, app: FocusedAppInfo) -> AXPostClickSnapshot {
         let currentPID = frontmostPIDViaSystemWide() ?? app.pid
-        let axApp = createAppElement(pid: app.pid)
-        let rootWindow = focusedOrMainWindow(of: axApp)
-        let sheets = rootWindow.map { copyElementArray($0, sheetsAttribute) } ?? []
-        let rootChildren = rootWindow.map { copyElementArray($0, kAXChildrenAttribute) } ?? []
-        let activeRoot: AXUIElement?
-        if let sheet = sheets.first {
-            activeRoot = sheet
-        } else if let sheetChild = rootChildren.prefix(12).first(where: { (copyString($0, kAXRoleAttribute) ?? "") == "AXSheet" }) {
-            activeRoot = sheetChild
-        } else {
-            activeRoot = rootWindow
-        }
-        let windowTitle = rootWindow.flatMap { copyString($0, kAXTitleAttribute) } ?? ""
-        let windowCount = copyElementArray(axApp, kAXWindowsAttribute).count
-        let sheetCount = sheets.count
-        let windowChildCount = rootChildren.count
-        let focusedSig = focusedElementSignature(in: axApp)
-        let visibleTexts = activeRoot.map { collectObservableTexts(from: $0, limit: 16) } ?? []
+        let context = SnapshotContext(pid: app.pid)
+        let focusedSig = focusedElementSignature(context.focused)
+        let visibleTexts = context.activeRoot.map { collectObservableTexts(from: $0, limit: 16) } ?? []
 
         let el = target.raw
-        var roleRef: CFTypeRef?
-        let valid = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success
+        let attributes = AXBatch(el, [
+            kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
+            kAXSelectedAttribute, kAXExpandedAttribute, kAXFocusedAttribute, kAXEnabledAttribute,
+            kAXPositionAttribute, kAXSizeAttribute, kAXSubroleAttribute
+        ])
+        let valid = attributes[0] != nil
         let menuVisibility = captureMenuVisibility(
             target: valid ? el : nil,
-            activeRoot: activeRoot,
-            rootWindow: rootWindow
+            activeRoot: context.activeRoot,
+            rootWindow: context.rootWindow
         )
 
         return AXPostClickSnapshot(
             frontmostPID: currentPID,
-            windowTitle: windowTitle,
-            windowCount: windowCount,
-            sheetCount: sheetCount,
-            windowChildCount: windowChildCount,
+            windowTitle: context.windowTitle,
+            windowCount: context.windowCount,
+            sheetCount: context.sheetCount,
+            windowChildCount: context.windowChildCount,
             focusedSignature: focusedSig,
             visibleTexts: visibleTexts,
             targetMenuSignatures: menuVisibility.target,
             visibleMenuSignatures: menuVisibility.surface,
             targetValid: valid,
-            targetTitle: valid ? (copyString(el, kAXTitleAttribute) ?? "") : "",
-            targetDescription: valid ? (copyString(el, kAXDescriptionAttribute) ?? "") : "",
-            targetValue: valid ? copyShortStringValue(el) : "",
-            targetSelected: valid ? copyBool(el, kAXSelectedAttribute) : nil,
-            targetExpanded: valid ? copyBool(el, kAXExpandedAttribute) : nil,
-            targetFocused: valid ? copyBool(el, kAXFocusedAttribute) : nil,
-            targetEnabled: valid ? copyBool(el, kAXEnabledAttribute) : nil,
-            targetFrame: valid ? copyFrame(el) : nil
+            targetTitle: valid ? (attributes.string(1) ?? "") : "",
+            targetDescription: valid ? (attributes.string(2) ?? "") : "",
+            targetValue: valid ? attributes.shortString(3) : "",
+            targetSelected: valid ? attributes.bool(4) : nil,
+            targetExpanded: valid ? attributes.bool(5) : nil,
+            targetFocused: valid ? attributes.bool(6) : nil,
+            targetEnabled: valid ? attributes.bool(7) : nil,
+            targetFrame: valid ? attributes.frame(at: 8) : nil
         )
     }
 
@@ -1869,21 +1923,22 @@ private enum AXInspector {
 
         var elPID: pid_t = 0
         guard AXUIElementGetPid(focused, &elPID) == .success, elPID == app.pid else { return nil }
-        guard copyBool(focused, kAXEnabledAttribute) != false else { return nil }
+        let field = AXBatch(focused, focusedAttributes + [kAXEnabledAttribute, "AXEditable", kAXNumberOfCharactersAttribute])
+        guard field.bool(15) != false else { return nil }
 
-        let role = copyString(focused, kAXRoleAttribute) ?? ""
-        let subrole = copyString(focused, kAXSubroleAttribute) ?? ""
-        let value = copyString(focused, kAXValueAttribute) ?? ""
+        let role = field.string(0) ?? ""
+        let subrole = field.string(1) ?? ""
+        let value = field.string(13)
 
-        let labels = collectContextLabels(of: focused, ancestorDepth: 5)
-        let isCredential = DesktopRequest.isCredentialField(role: role, subrole: subrole, labels: labels, value: value)
+        guard let labels = collectContextLabels(from: field, ancestorDepth: 5) else { return nil }
+        let isCredential = DesktopRequest.isCredentialField(role: role, subrole: subrole, labels: labels, value: value ?? "")
         let isTerminal = DesktopRequest.isEmbeddedTerminalContext(labels: labels)
 
         var valueSettable: DarwinBoolean = false
         let canSetValue = AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &valueSettable) == .success && valueSettable.boolValue
         var rangeSettable: DarwinBoolean = false
         let canSetRange = AXUIElementIsAttributeSettable(focused, kAXSelectedTextRangeAttribute as CFString, &rangeSettable) == .success && rangeSettable.boolValue
-        let explicitEditable = copyBool(focused, "AXEditable") == true
+        let explicitEditable = field.bool(16) == true
 
         let isEditable = !isCredential && (
             textEntryRoles.contains(role) ||
@@ -1892,9 +1947,9 @@ private enum AXInspector {
             (canSetRange && (role == "AXWebArea" || role == "AXGroup" || role == "AXStaticText"))
         )
 
-        let charCount = copyInt(focused, kAXNumberOfCharactersAttribute)
-        let range = copySelectedRange(focused)
-        let center: Point2D? = copyFrame(focused).flatMap { frame in
+        let charCount = (field[17] as? NSNumber)?.intValue
+        let range = field.range(14)
+        let center: Point2D? = field.frame(at: 11).flatMap { frame in
             visiblePointOnScreen(for: frame, windowFrame: nil, displays: displays)
         }
 
@@ -1903,7 +1958,7 @@ private enum AXInspector {
             isEditable: isEditable,
             isCredential: isCredential,
             isTerminalContext: isTerminal,
-            preValue: copyString(focused, kAXValueAttribute),
+            preValue: value,
             preCharCount: charCount,
             preSelectionLocation: range?.location,
             preSelectionLength: range?.length,
@@ -1914,8 +1969,12 @@ private enum AXInspector {
     static func verifyTextTyped(expectedText: String, before: AXFocusedEditableInfo, app: FocusedAppInfo) -> Bool {
         let axApp = createAppElement(pid: app.pid)
         let target = copyElement(axApp, kAXFocusedUIElementAttribute) ?? before.element.raw
+        let field = AXBatch(target, [
+            kAXValueAttribute, kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute,
+            kAXRoleAttribute, kAXSubroleAttribute
+        ])
 
-        if let postValue = copyString(target, kAXValueAttribute) {
+        if let postValue = field.string(0) {
             if postValue != before.preValue &&
                 (postValue.contains(expectedText) || DesktopRequest.fold(postValue).contains(DesktopRequest.fold(expectedText))) {
                 return true
@@ -1924,12 +1983,12 @@ private enum AXInspector {
                 return true
             }
         }
-        if let postChars = copyInt(target, kAXNumberOfCharactersAttribute),
+        if let postChars = (field[1] as? NSNumber)?.intValue,
            let preChars = before.preCharCount,
            postChars > preChars {
             return true
         }
-        if let postRange = copySelectedRange(target),
+        if let postRange = field.range(2),
            let preLoc = before.preSelectionLocation,
            postRange.location > preLoc {
             return true
@@ -1942,7 +2001,7 @@ private enum AXInspector {
     static func findScrollContext(app: FocusedAppInfo, displays: [DisplayDescriptor]) async throws -> AXScrollTarget? {
         let axApp = createAppElement(pid: app.pid)
         guard let rootWindow = focusedOrMainWindow(of: axApp) else { return nil }
-        let activeRoot = activeSheet(of: rootWindow) ?? rootWindow
+        let activeRoot = copyElementArray(rootWindow, sheetsAttribute).first ?? sheetChild(of: rootWindow) ?? rootWindow
         guard let winFrame = copyFrame(activeRoot),
               let fallbackPoint = visiblePointOnScreen(for: winFrame, windowFrame: winFrame, displays: displays) else {
             return nil
@@ -1970,9 +2029,10 @@ private enum AXInspector {
             head += 1
             visited += 1
 
-            let role = copyString(el, kAXRoleAttribute) ?? ""
+            let scrollNode = AXBatch(el, [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute])
+            let role = scrollNode.string(0) ?? ""
             if role == "AXScrollArea" || role == "AXWebArea" {
-                if let frame = copyFrame(el),
+                if let frame = scrollNode.frame(at: 1),
                    let pt = visiblePointOnScreen(for: frame, windowFrame: winFrame, displays: displays) {
                     let area = frame.width * frame.height
                     if area > bestArea {
@@ -1991,7 +2051,7 @@ private enum AXInspector {
         }
 
         // Hit-test the scroll point to make sure we scroll the focused app and not an overlapping window.
-        let systemWide = AXUIElementCreateSystemWide()
+        let systemWide = createSystemWideElement()
         var hitRef: AXUIElement?
         if AXUIElementCopyElementAtPosition(systemWide, Float(bestPoint.x), Float(bestPoint.y), &hitRef) == .success,
            let hitEl = hitRef {
@@ -2002,8 +2062,9 @@ private enum AXInspector {
         }
 
         let scrollContainer = bestScrollEl ?? activeRoot
-        let vBar = copyElement(scrollContainer, kAXVerticalScrollBarAttribute)
-        let hBar = copyElement(scrollContainer, kAXHorizontalScrollBarAttribute)
+        let bars = AXBatch(scrollContainer, [kAXVerticalScrollBarAttribute, kAXHorizontalScrollBarAttribute])
+        let vBar = bars.element(0)
+        let hBar = bars.element(1)
         let preV = vBar.flatMap { copyDouble($0, kAXValueAttribute) }
         let preH = hBar.flatMap { copyDouble($0, kAXValueAttribute) }
         let sampled = sampleVisibleChildPositions(in: scrollContainer, limit: 4)
@@ -2059,51 +2120,43 @@ private enum AXInspector {
 
     static func captureShortcutSnapshot(app: FocusedAppInfo) -> AXShortcutSnapshot {
         let currentPID = frontmostPIDViaSystemWide() ?? app.pid
-        let axApp = createAppElement(pid: app.pid)
-        let rootWindow = focusedOrMainWindow(of: axApp)
-        let activeRoot = rootWindow.flatMap { activeSheet(of: $0) } ?? rootWindow
-        let windowTitle = rootWindow.flatMap { copyString($0, kAXTitleAttribute) } ?? ""
-        let windowRole = activeRoot.flatMap { copyString($0, kAXRoleAttribute) } ?? ""
-        let windowSubrole = activeRoot.flatMap { copyString($0, kAXSubroleAttribute) } ?? ""
-        let windowCount = copyElementArray(axApp, kAXWindowsAttribute).count
-        let sheetCount = rootWindow.map { copyElementArray($0, sheetsAttribute).count } ?? 0
-        let windowChildCount = rootWindow.map { copyElementArray($0, kAXChildrenAttribute).count } ?? 0
+        let context = SnapshotContext(pid: app.pid)
+        let focused = context.focused.map {
+            AXBatch($0, focusedAttributes + [kAXSelectedTextAttribute, kAXSelectedChildrenAttribute, kAXSelectedRowsAttribute])
+        }
+        let focusedRole = focused?.string(0) ?? ""
+        let focusedSubrole = focused?.string(1) ?? ""
+        let focusedFrame = focused?.frame(at: 11)
+        let focusedVal = focused?.string(13) ?? ""
+        let focusedSig = focused.map {
+            focusedElementSignature(role: focusedRole, title: $0.string(3) ?? $0.string(4) ?? "", frame: focusedFrame)
+        } ?? "none"
+        let range = focused?.range(14)
+        let selectedText = focused?.string(15) ?? ""
+        let selectedChildCount = focused.map { max($0.elements(16).count, $0.elements(17).count) } ?? 0
 
-        let focused = copyElement(axApp, kAXFocusedUIElementAttribute)
-        let focusedRole = focused.flatMap { copyString($0, kAXRoleAttribute) } ?? ""
-        let focusedSubrole = focused.flatMap { copyString($0, kAXSubroleAttribute) } ?? ""
-        let focusedFrame = focused.flatMap { copyFrame($0) }
-        let focusedVal = focused.flatMap { copyString($0, kAXValueAttribute) } ?? ""
-        let focusedSig = focusedElementSignature(in: axApp)
-
-        let range = focused.flatMap { copySelectedRange($0) }
-        let selectedText = focused.flatMap { copyString($0, kAXSelectedTextAttribute) } ?? ""
-        let selectedChildCount = focused.map {
-            max(copyElementArray($0, kAXSelectedChildrenAttribute).count, copyElementArray($0, kAXSelectedRowsAttribute).count)
-        } ?? 0
-
-        let selectedTabSig = rootWindow.flatMap { findSelectedTabSignature(in: $0) } ?? ""
-        let labels = focused.map { collectContextLabels(of: $0, ancestorDepth: 5) } ?? []
+        let selectedTabSig = context.rootWindow.flatMap { findSelectedTabSignature(in: $0) } ?? ""
+        let labels = collectContextLabels(from: focused, ancestorDepth: 5)
         let isCred = focused != nil && DesktopRequest.isCredentialField(
             role: focusedRole,
             subrole: focusedSubrole,
-            labels: labels,
+            labels: labels ?? [],
             value: focusedVal
         )
-        let isTerm = DesktopRequest.isEmbeddedTerminalContext(labels: labels)
-        let dialogTexts = activeRoot.map { collectQuickStaticTexts(from: $0, limit: 10) } ?? []
+        let isTerm = DesktopRequest.isEmbeddedTerminalContext(labels: labels ?? [])
+        let dialogTexts = context.activeRoot.map { collectQuickStaticTexts(from: $0, limit: 10) } ?? []
         let isPerm = DesktopRequest.isPermissionDialogContext(
-            windowRole: windowRole,
-            windowSubrole: windowSubrole,
-            contextTexts: [windowTitle] + dialogTexts
+            windowRole: context.activeRole,
+            windowSubrole: context.activeSubrole,
+            contextTexts: [context.windowTitle] + dialogTexts
         )
 
         return AXShortcutSnapshot(
             frontmostPID: currentPID,
-            windowTitle: windowTitle,
-            windowCount: windowCount,
-            sheetCount: sheetCount,
-            windowChildCount: windowChildCount,
+            windowTitle: context.windowTitle,
+            windowCount: context.windowCount,
+            sheetCount: context.sheetCount,
+            windowChildCount: context.windowChildCount,
             focusedSignature: focusedSig,
             focusedRole: focusedRole,
             focusedFrame: focusedFrame,
@@ -2114,6 +2167,7 @@ private enum AXInspector {
             selectedTextNonEmpty: !selectedText.isEmpty,
             selectedChildCount: selectedChildCount,
             selectedTabSignature: selectedTabSig,
+            hasSafetyContext: context.succeeded && labels != nil,
             focusedIsCredential: isCred,
             focusedIsTerminal: isTerm,
             isPermissionDialog: isPerm
@@ -2288,41 +2342,44 @@ private enum AXInspector {
         return el
     }
 
-    private static func focusedOrMainWindow(of axApp: AXUIElement) -> AXUIElement? {
-        copyElement(axApp, kAXFocusedWindowAttribute) ?? copyElement(axApp, kAXMainWindowAttribute)
+    private static func createSystemWideElement() -> AXUIElement {
+        let el = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(el, axMessagingTimeoutSeconds)
+        return el
     }
 
-    private static func activeSheet(of window: AXUIElement) -> AXUIElement? {
-        if let sheet = copyElementArray(window, sheetsAttribute).first {
-            return sheet
-        }
-        for child in copyElementArray(window, kAXChildrenAttribute).prefix(12) {
-            let role = copyString(child, kAXRoleAttribute) ?? ""
-            if role == "AXSheet" {
-                return child
-            }
-        }
-        return nil
+    private static func focusedOrMainWindow(of axApp: AXUIElement) -> AXUIElement? {
+        let windows = AXBatch(axApp, [kAXFocusedWindowAttribute, kAXMainWindowAttribute])
+        return windows.element(0) ?? windows.element(1)
+    }
+
+    private static func sheetChild(of window: AXUIElement) -> AXUIElement? {
+        sheetChild(in: copyElementArray(window, kAXChildrenAttribute))
+    }
+
+    private static func sheetChild(in children: [AXUIElement]) -> AXUIElement? {
+        children.prefix(12).first { copyString($0, kAXRoleAttribute) == "AXSheet" }
     }
 
     private static func findActionableAncestor(
         of element: AXUIElement,
         maxHops: Int
     ) -> (element: AXUIElement, role: String, subrole: String, supportsPress: Bool)? {
-        var current = element
+        var current = copyElement(element, kAXParentAttribute)
         for _ in 0..<maxHops {
-            guard let parent = copyElement(current, kAXParentAttribute) else { break }
-            let role = copyString(parent, kAXRoleAttribute) ?? ""
+            guard let parent = current else { break }
+            let attributes = AXBatch(parent, [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute])
+            let role = attributes.string(0) ?? ""
             if role == "AXWindow" || role == "AXApplication" || role == "AXScrollArea" {
                 break
             }
-            let subrole = copyString(parent, kAXSubroleAttribute) ?? ""
+            let subrole = attributes.string(1) ?? ""
             let actions = copyActions(parent)
             let supportsPress = actions.contains(kAXPressAction) || actions.contains(kAXConfirmAction)
             if clickableRoles.contains(role) || supportsPress {
                 return (parent, role, subrole, supportsPress)
             }
-            current = parent
+            current = attributes.element(2)
         }
         return nil
     }
@@ -2405,25 +2462,27 @@ private enum AXInspector {
         return nil
     }
 
-    private static func collectContextLabels(of element: AXUIElement, ancestorDepth: Int) -> [String] {
+    // An absent focus is normal. A failed batch must not pass as an empty set of safety labels.
+    private static func collectContextLabels(from focused: AXBatch?, ancestorDepth: Int) -> [String]? {
+        guard var current = focused else { return [] }
         var labels: [String] = []
-        var current: AXUIElement? = element
-        for _ in 0...ancestorDepth {
-            guard let el = current else { break }
-            for attr in [kAXRoleAttribute, kAXSubroleAttribute, kAXRoleDescriptionAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, "AXPlaceholderValue", "AXIdentifier"] {
-                if let s = copyString(el, attr), !s.isEmpty {
+        for depth in 0...ancestorDepth {
+            guard current.succeeded else { return nil }
+            for index in 0..<8 {
+                if let s = current.string(index), !s.isEmpty {
                     labels.append(s)
                 }
             }
-            if let titleElText = copyTitleUIElementText(el), !titleElText.isEmpty {
+            if let titleElText = titleText(of: current.element(8)), !titleElText.isEmpty {
                 labels.append(titleElText)
             }
-            if let domClasses = copyStringArray(el, "AXDOMClassList"), !domClasses.isEmpty {
+            if let domClasses = current[9] as? [String], !domClasses.isEmpty {
                 labels.append(domClasses.joined(separator: " "))
             }
-            let role = copyString(el, kAXRoleAttribute) ?? ""
-            if role == "AXWindow" || role == "AXApplication" { break }
-            current = copyElement(el, kAXParentAttribute)
+            let role = current.string(0) ?? ""
+            guard depth < ancestorDepth, role != "AXWindow", role != "AXApplication",
+                  let parent = current.element(10) else { break }
+            current = AXBatch(parent, contextAttributes)
         }
         return labels
     }
@@ -2441,11 +2500,12 @@ private enum AXInspector {
             let (el, depth) = queue[head]
             head += 1
             visited += 1
-            let role = copyString(el, kAXRoleAttribute) ?? ""
+            let attributes = AXBatch(el, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXSubroleAttribute])
+            let role = attributes.string(0) ?? ""
             if role == "AXStaticText" || role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" {
-                let val = copyShortStringValue(el)
-                let title = copyString(el, kAXTitleAttribute) ?? ""
-                let desc = copyString(el, kAXDescriptionAttribute) ?? ""
+                let val = attributes.shortString(1)
+                let title = attributes.string(2) ?? ""
+                let desc = attributes.string(3) ?? ""
                 let text = !val.isEmpty ? val : (!title.isEmpty ? title : desc)
                 if !text.isEmpty && text.count <= 120 {
                     texts.append(text)
@@ -2478,10 +2538,14 @@ private enum AXInspector {
             role: String,
             forceVisible: Bool
         ) -> (signature: String, isVisible: Bool) {
-            let hasFrame = copyFrame(element) != nil
-            let title = copyString(element, kAXTitleAttribute) ?? copyString(element, kAXDescriptionAttribute) ?? ""
+            let extras = role == "AXMenu" ? [kAXVisibleChildrenAttribute] : [kAXEnabledAttribute, "AXMenuItemMarkChar"]
+            let attributes = AXBatch(element, [
+                kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute, kAXDescriptionAttribute
+            ] + extras)
+            let hasFrame = attributes.frame(at: 0) != nil
+            let title = attributes.string(2) ?? attributes.string(3) ?? ""
             if role == "AXMenu" {
-                let visibleChildren = copyElementArray(element, kAXVisibleChildrenAttribute)
+                let visibleChildren = attributes.elements(4)
                 let allChildren = visibleChildren.isEmpty
                     ? copyElementArray(element, kAXChildrenAttribute)
                     : visibleChildren
@@ -2489,8 +2553,8 @@ private enum AXInspector {
                 let sig = "M|\(isVisible ? 1 : 0)|\(visibleChildren.count)|\(allChildren.count)|\(title.prefix(48))"
                 return (sig, isVisible)
             } else {
-                let enabled = copyBool(element, kAXEnabledAttribute) ?? true
-                let mark = copyString(element, "AXMenuItemMarkChar") ?? ""
+                let enabled = attributes.bool(4) ?? true
+                let mark = attributes.string(5) ?? ""
                 let isVisible = forceVisible || hasFrame
                 let sig = "I|\(isVisible ? 1 : 0)|\(enabled ? 1 : 0)|\(mark.prefix(4))|\(title.prefix(48))"
                 return (sig, isVisible)
@@ -2511,13 +2575,14 @@ private enum AXInspector {
                 queue.append((candidate, 0, fromShownMenu))
             }
 
-            if let shownMenu = copyElement(target, "AXShownMenuUIElement") {
+            let seeds = AXBatch(target, ["AXShownMenuUIElement", kAXVisibleChildrenAttribute, kAXChildrenAttribute])
+            if let shownMenu = seeds.element(0) {
                 seedTarget(shownMenu, fromShownMenu: true)
             }
-            for child in copyElementArray(target, kAXVisibleChildrenAttribute).prefix(24) {
+            for child in seeds.elements(1).prefix(24) {
                 seedTarget(child, fromShownMenu: false)
             }
-            for child in copyElementArray(target, kAXChildrenAttribute).prefix(24) {
+            for child in seeds.elements(2).prefix(24) {
                 seedTarget(child, fromShownMenu: false)
             }
 
@@ -2531,8 +2596,9 @@ private enum AXInspector {
                 head += 1
                 visited += 1
 
-                if copyBool(current.element, "AXHidden") == true { continue }
-                let role = copyString(current.element, kAXRoleAttribute) ?? ""
+                let node = AXBatch(current.element, ["AXHidden", kAXRoleAttribute])
+                if node.bool(0) == true { continue }
+                let role = node.string(1) ?? ""
 
                 if role == "AXMenu" || role == "AXMenuItem" {
                     let entry = menuSignature(
@@ -2585,12 +2651,11 @@ private enum AXInspector {
                 let el = current.element
                 let depth = current.depth
 
-                if depth > 0 {
-                    if let activeRoot, CFEqual(el, activeRoot) { continue }
-                    if copyBool(el, "AXHidden") == true { continue }
-                }
+                if depth > 0, let activeRoot, CFEqual(el, activeRoot) { continue }
+                let node = AXBatch(el, ["AXHidden", kAXRoleAttribute, "AXShownMenuUIElement"])
+                if depth > 0 && node.bool(0) == true { continue }
 
-                let role = copyString(el, kAXRoleAttribute) ?? ""
+                let role = node.string(1) ?? ""
                 if depth > 0 && (role == "AXMenu" || role == "AXMenuItem") {
                     let entry = menuSignature(
                         for: el,
@@ -2606,7 +2671,7 @@ private enum AXInspector {
 
                 var shownMenu: AXUIElement?
                 if (role == "AXMenuButton" || role == "AXPopUpButton"),
-                   let menu = copyElement(el, "AXShownMenuUIElement"),
+                   let menu = node.element(2),
                    surfaceQueue.count < 360 {
                     shownMenu = menu
                     surfaceQueue.append((menu, depth + 1, true))
@@ -2658,10 +2723,10 @@ private enum AXInspector {
             let (el, depth) = queue[head]
             head += 1
             visited += 1
-            let role = copyString(el, kAXRoleAttribute) ?? ""
-            if role == "AXStaticText" {
-                let val = copyShortStringValue(el)
-                let title = copyString(el, kAXTitleAttribute) ?? ""
+            let attributes = AXBatch(el, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXSubroleAttribute])
+            if attributes.string(0) == "AXStaticText" {
+                let val = attributes.shortString(1)
+                let title = attributes.string(2) ?? ""
                 let text = !val.isEmpty ? val : title
                 if !text.isEmpty && text.count <= 240 {
                     texts.append(text)
@@ -2678,12 +2743,12 @@ private enum AXInspector {
     private static func immediateStaticTexts(of element: AXUIElement, limit: Int) -> [String] {
         var out: [String] = []
         for child in copyElementArray(element, kAXChildrenAttribute).prefix(8) {
-            let role = copyString(child, kAXRoleAttribute) ?? ""
-            if role == "AXStaticText" {
-                let text = copyShortStringValue(child)
+            let attributes = AXBatch(child, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXSubroleAttribute])
+            if attributes.string(0) == "AXStaticText" {
+                let text = attributes.shortString(1)
                 if !text.isEmpty {
                     out.append(text)
-                } else if let t = copyString(child, kAXTitleAttribute), !t.isEmpty {
+                } else if let t = attributes.string(2), !t.isEmpty {
                     out.append(t)
                 }
             }
@@ -2702,8 +2767,9 @@ private enum AXInspector {
             head += 1
             visited += 1
             if depth > 0 {
-                let role = copyString(el, kAXRoleAttribute) ?? ""
-                if role != "AXScrollBar" && role != "AXValueIndicator", let frame = copyFrame(el) {
+                let attributes = AXBatch(el, [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute])
+                let role = attributes.string(0) ?? ""
+                if role != "AXScrollBar" && role != "AXValueIndicator", let frame = attributes.frame(at: 1) {
                     samples.append((AXElementBox(raw: el), Point2D(x: frame.x, y: frame.y)))
                 }
             }
@@ -2723,13 +2789,17 @@ private enum AXInspector {
             let (el, depth) = queue[head]
             head += 1
             visited += 1
-            let role = copyString(el, kAXRoleAttribute) ?? ""
-            if role == "AXTabGroup" {
-                for tab in copyElementArray(el, kAXTabsAttribute).prefix(32) {
-                    let selected = copyBool(tab, kAXSelectedAttribute) == true || copyInt(tab, kAXValueAttribute) == 1
+            let group = AXBatch(el, [kAXRoleAttribute, kAXTabsAttribute])
+            if group.string(0) == "AXTabGroup" {
+                for tab in group.elements(1).prefix(32) {
+                    let attributes = AXBatch(tab, [
+                        kAXSelectedAttribute, kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                        kAXPositionAttribute, kAXSizeAttribute
+                    ])
+                    let selected = attributes.bool(0) == true || (attributes[1] as? NSNumber)?.intValue == 1
                     if selected {
-                        let title = copyString(tab, kAXTitleAttribute) ?? copyString(tab, kAXDescriptionAttribute) ?? ""
-                        let frame = copyFrame(tab)
+                        let title = attributes.string(2) ?? attributes.string(3) ?? ""
+                        let frame = attributes.frame(at: 4)
                         return "\(title)|\(Int(frame?.x ?? 0))|\(Int(frame?.y ?? 0))"
                     }
                 }
@@ -2742,11 +2812,19 @@ private enum AXInspector {
         return nil
     }
 
-    private static func focusedElementSignature(in axApp: AXUIElement) -> String {
-        guard let focused = copyElement(axApp, kAXFocusedUIElementAttribute) else { return "none" }
-        let role = copyString(focused, kAXRoleAttribute) ?? ""
-        let title = copyString(focused, kAXTitleAttribute) ?? copyString(focused, kAXDescriptionAttribute) ?? ""
-        let frame = copyFrame(focused)
+    private static func focusedElementSignature(_ focused: AXUIElement?) -> String {
+        guard let focused else { return "none" }
+        let attributes = AXBatch(focused, [
+            kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXPositionAttribute, kAXSizeAttribute
+        ])
+        return focusedElementSignature(
+            role: attributes.string(0) ?? "",
+            title: attributes.string(1) ?? attributes.string(2) ?? "",
+            frame: attributes.frame(at: 3)
+        )
+    }
+
+    private static func focusedElementSignature(role: String, title: String, frame: Rect2D?) -> String {
         let fx = Int((frame?.x ?? -1).rounded())
         let fy = Int((frame?.y ?? -1).rounded())
         let fw = Int((frame?.width ?? -1).rounded())
@@ -2755,7 +2833,7 @@ private enum AXInspector {
     }
 
     private static func frontmostPIDViaSystemWide() -> pid_t? {
-        let system = AXUIElementCreateSystemWide()
+        let system = createSystemWideElement()
         guard let appEl = copyElement(system, kAXFocusedApplicationAttribute) else { return nil }
         var pid: pid_t = 0
         return AXUIElementGetPid(appEl, &pid) == .success ? pid : nil
@@ -2771,6 +2849,7 @@ private enum AXInspector {
 
     private static func copyElement(_ element: AXUIElement, _ attr: String) -> AXUIElement? {
         var ref: CFTypeRef?
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
         guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
               let ref,
               CFGetTypeID(ref) == AXUIElementGetTypeID() else {
@@ -2781,6 +2860,7 @@ private enum AXInspector {
 
     private static func copyElementArray(_ element: AXUIElement, _ attr: String) -> [AXUIElement] {
         var ref: CFTypeRef?
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
         guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
               let arr = ref as? [AXUIElement] else {
             return []
@@ -2790,6 +2870,7 @@ private enum AXInspector {
 
     private static func copyString(_ element: AXUIElement, _ attr: String) -> String? {
         var ref: CFTypeRef?
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
         guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
               let str = ref as? String else {
             return nil
@@ -2797,57 +2878,16 @@ private enum AXInspector {
         return str.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func copyStringArray(_ element: AXUIElement, _ attr: String) -> [String]? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
-              let arr = ref as? [String] else {
-            return nil
-        }
-        return arr
-    }
-
-    private static func copyShortStringValue(_ element: AXUIElement) -> String {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &ref) == .success,
-              let ref else {
-            return ""
-        }
-        if let str = ref as? String {
-            return String(str.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
-        }
-        if let num = ref as? NSNumber {
-            return num.stringValue
-        }
-        return ""
-    }
-
-    private static func copyTitleUIElementText(_ element: AXUIElement) -> String? {
-        guard let titleEl = copyElement(element, kAXTitleUIElementAttribute) else { return nil }
-        let val = copyShortStringValue(titleEl)
-        if !val.isEmpty { return val }
-        return copyString(titleEl, kAXTitleAttribute)
-    }
-
-    private static func copyBool(_ element: AXUIElement, _ attr: String) -> Bool? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
-              let num = ref as? NSNumber else {
-            return nil
-        }
-        return num.boolValue
-    }
-
-    private static func copyInt(_ element: AXUIElement, _ attr: String) -> Int? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
-              let num = ref as? NSNumber else {
-            return nil
-        }
-        return num.intValue
+    private static func titleText(of titleElement: AXUIElement?) -> String? {
+        guard let titleElement else { return nil }
+        let attributes = AXBatch(titleElement, [kAXValueAttribute, kAXTitleAttribute, kAXRoleAttribute, kAXSubroleAttribute])
+        let value = attributes.shortString(0)
+        return value.isEmpty ? attributes.string(1) : value
     }
 
     private static func copyDouble(_ element: AXUIElement, _ attr: String) -> Double? {
         var ref: CFTypeRef?
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
         guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
               let num = ref as? NSNumber else {
             return nil
@@ -2855,51 +2895,45 @@ private enum AXInspector {
         return num.doubleValue
     }
 
-    private static func copySelectedRange(_ element: AXUIElement) -> CFRange? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &ref) == .success,
-              let ref,
-              CFGetTypeID(ref) == AXValueGetTypeID() else {
-            return nil
-        }
-        let axVal = ref as! AXValue
-        guard AXValueGetType(axVal) == .cfRange else { return nil }
-        var range = CFRange(location: 0, length: 0)
-        guard AXValueGetValue(axVal, .cfRange, &range) else { return nil }
-        return range
-    }
-
     private static func copyFrame(_ element: AXUIElement) -> Rect2D? {
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posRef, let sizeRef,
-              CFGetTypeID(posRef) == AXValueGetTypeID(),
-              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
-            return nil
-        }
-        let posVal = posRef as! AXValue
-        let sizeVal = sizeRef as! AXValue
-        guard AXValueGetType(posVal) == .cgPoint, AXValueGetType(sizeVal) == .cgSize else {
-            return nil
-        }
-        var pt = CGPoint.zero
-        var sz = CGSize.zero
-        guard AXValueGetValue(posVal, .cgPoint, &pt), AXValueGetValue(sizeVal, .cgSize, &sz) else {
-            return nil
-        }
-        guard sz.width > 0, sz.height > 0 else { return nil }
-        return Rect2D(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
+        AXBatch(element, [kAXPositionAttribute, kAXSizeAttribute]).frame(at: 0)
     }
 
     private static func copyActions(_ element: AXUIElement) -> Set<String> {
         var namesRef: CFArray?
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
         guard AXUIElementCopyActionNames(element, &namesRef) == .success,
               let names = namesRef as? [String] else {
             return []
         }
         return Set(names)
+    }
+}
+
+private extension AXBatch {
+    func shortString(_ index: Int) -> String {
+        if let text = self[index] as? String {
+            return String(text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        }
+        return (self[index] as? NSNumber)?.stringValue ?? ""
+    }
+
+    func range(_ index: Int) -> CFRange? {
+        guard let ref = self[index], CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        let value = ref as! AXValue
+        guard AXValueGetType(value) == .cfRange else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(value, .cfRange, &range) else { return nil }
+        return range
+    }
+
+    /// Decode adjacent AXPosition and AXSize attributes.
+    func frame(at index: Int) -> Rect2D? {
+        guard let origin = point(index), let size = size(index + 1),
+              size.width > 0, size.height > 0,
+              Int(exactly: origin.x.rounded()) != nil, Int(exactly: origin.y.rounded()) != nil,
+              Int(exactly: size.width.rounded()) != nil, Int(exactly: size.height.rounded()) != nil else { return nil }
+        return Rect2D(x: Double(origin.x), y: Double(origin.y), width: Double(size.width), height: Double(size.height))
     }
 }
 
