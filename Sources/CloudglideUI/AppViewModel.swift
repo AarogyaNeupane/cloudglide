@@ -174,8 +174,13 @@ public final class CloudglideViewModel: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 self.refreshAccess()
-
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                let allGranted = self.permissions.screenRecording
+                    && self.permissions.accessibility
+                    && self.permissions.microphone == "authorized"
+                // Poll briskly only while onboarding/missing permissions; once all permissions
+                // are granted, rely on NSApplication.didBecomeActiveNotification + a quiet 30s check.
+                let intervalNs: UInt64 = allGranted ? 30_000_000_000 : 1_500_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
     }
@@ -250,8 +255,8 @@ public final class CloudglideViewModel: ObservableObject {
             .deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32
     }
 
-    // Keep local ScreenCaptureKit frames hot in RAM (zero cloud tokens) without burning tokens
-    // on periodic idle background model polling while the user is not speaking.
+    // Keep local ScreenCaptureKit frames hot in RAM (zero cloud tokens) at 5 FPS (200 ms,
+    // staying strictly within the 250 ms fresh-frame window while halving WindowServer/GPU work).
     private func startLiveVision() {
         guard live, isListening, sharing, !changingProvider, signingIn == nil, liveVisionTask == nil else { return }
         visionEpoch &+= 1
@@ -259,11 +264,12 @@ public final class CloudglideViewModel: ObservableObject {
         liveVisionTask = Task { [weak self, screenService] in
             await screenService.selectDisplay(Self.pointerDisplayID)
             guard !Task.isCancelled, self?.visionEpoch == epoch else { return }
-            await screenService.startContinuousCapture(intervalMs: 100)
+            await screenService.startContinuousCapture(intervalMs: 200)
             guard !Task.isCancelled, self?.visionEpoch == epoch else { return }
             while !Task.isCancelled, self?.visionEpoch == epoch {
-                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                if self?.turn == nil, let current = Self.pointerDisplayID {
+                let multiDisplay = NSScreen.screens.count > 1
+                do { try await Task.sleep(for: .milliseconds(multiDisplay ? 500 : 3_000)) } catch { return }
+                if multiDisplay, self?.turn == nil, let current = Self.pointerDisplayID {
                     await screenService.selectDisplay(current)
                 }
             }

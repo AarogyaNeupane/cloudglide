@@ -384,7 +384,7 @@ public struct SpeechVADEngine: Sendable {
     }
 
     private func computePitchPeriodicity(bandEnergy: Float) -> Float {
-        guard bandEnergy > 0.003, bandHistory.count >= Self.pitchMaxLag + Self.frameSamples else {
+        guard bandEnergy > 0.0055, bandHistory.count >= Self.pitchMaxLag + Self.frameSamples else {
             return 0
         }
         let n = bandHistory.count

@@ -87,11 +87,6 @@ struct ListeningForm: View, Animatable {
     @Environment(\.colorSchemeContrast) private var contrast
     @StateObject private var film = FilmState()
 
-    @MainActor private final class FilmState: ObservableObject {
-        @Published var renderer: FilmRenderer?
-        var laneOrigin: Double?
-    }
-
     nonisolated var animatableData: AnimatablePair<AnimatablePair<Double, Double>, AnimatablePair<Double, GlideSignal>> {
         get { .init(.init(unfolding, emphasis), .init(bloom, signal)) }
         set { unfolding = newValue.first.first; emphasis = newValue.first.second; bloom = newValue.second.first; signal = newValue.second.second }
@@ -99,35 +94,55 @@ struct ListeningForm: View, Animatable {
 
     var body: some View {
         let solid = opaque || contrast == .increased
-        let idle = unfolding == 0 && emphasis == 0 && bloom == 0
-        TimelineView(.animation(minimumInterval: idle ? 1/20 : nil, paused: reduced)) { tick in
-            let time = reduced ? 0 : tick.date.timeIntervalSinceReferenceDate
-            let phase = time.truncatingRemainder(dividingBy: 20 * .pi)
-            let orbit = 0.7 * time - 0.2 * cos(1.2 * phase)
-            // A complete constellation repeats every seventh of a revolution.
-            // Lock the nearest lane during a morph, including interrupted returns.
-            let nearest = (orbit / MarkFrame.spacing).rounded() * MarkFrame.spacing
-            let closed = bloom >= 1 || bloom <= 0
-            let rotation = reduced ? 0 : orbit - (closed ? nearest : film.laneOrigin ?? nearest)
-            let frame = MarkFrame(time: phase, unfolding: unfolding, signal: signal, emphasis: emphasis,
-                                  still: reduced, bloom: bloom, rotation: rotation)
-            Group {
-                if let renderer = film.renderer, !solid {
-                    FilmView(renderer: renderer, frame: frame)
-                } else {
+        let inputs = FilmInputs(unfolding: unfolding, signal: signal, emphasis: emphasis, bloom: bloom, reduced: reduced)
+        Group {
+            if let renderer = film.renderer, !solid {
+                FilmView(renderer: renderer, inputs: inputs, film: film)
+            } else {
+                TimelineView(.animation(minimumInterval: inputs.idle ? 1/20 : nil, paused: reduced)) { tick in
+                    let (frame, origin) = inputs.frame(at: tick.date, laneOrigin: film.laneOrigin)
                     frame.path().fill(.white)
                         .overlay(frame.path().stroke(Color(red: 0.19, green: 0.30, blue: 0.48),
                                                      lineWidth: bloom * (solid ? 1 : 0.65)))
+                        .onChange(of: origin, initial: true) { _, origin in
+                            if let origin { film.laneOrigin = origin }
+                        }
                 }
-            }
-            .onChange(of: closed ? nearest : nil, initial: true) { _, origin in
-                if let origin { film.laneOrigin = origin }
             }
         }
         .frame(width: MarkFrame.size.width, height: MarkFrame.size.height)
         .task { film.renderer = await FilmRenderer.shared.value }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+@MainActor private final class FilmState: ObservableObject {
+    @Published var renderer: FilmRenderer?
+    var laneOrigin: Double?
+}
+
+private struct FilmInputs {
+    let unfolding: Double
+    let signal: GlideSignal
+    let emphasis: Double
+    let bloom: Double
+    let reduced: Bool
+
+    var idle: Bool { unfolding == 0 && emphasis == 0 && bloom == 0 }
+
+    func frame(at date: Date, laneOrigin: Double?) -> (MarkFrame, Double?) {
+        let time = reduced ? 0 : date.timeIntervalSinceReferenceDate
+        let phase = time.truncatingRemainder(dividingBy: 20 * .pi)
+        let orbit = 0.7 * time - 0.2 * cos(1.2 * phase)
+        // A complete constellation repeats every seventh of a revolution.
+        // Lock the nearest lane during a morph, including interrupted returns.
+        let nearest = (orbit / MarkFrame.spacing).rounded() * MarkFrame.spacing
+        let closed = bloom >= 1 || bloom <= 0
+        let rotation = reduced ? 0 : orbit - (closed ? nearest : laneOrigin ?? nearest)
+        let frame = MarkFrame(time: phase, unfolding: unfolding, signal: signal, emphasis: emphasis,
+                              still: reduced, bloom: bloom, rotation: rotation)
+        return (frame, closed ? nearest : nil)
     }
 }
 
@@ -233,30 +248,87 @@ private final class FilmRenderer: Sendable {
 
 private struct FilmView: NSViewRepresentable {
     let renderer: FilmRenderer
-    let frame: MarkFrame
+    let inputs: FilmInputs
+    let film: FilmState
 
     func makeNSView(context: Context) -> Surface {
         let view = Surface(frame: CGRect(origin: .zero, size: MarkFrame.size), device: renderer.device)
         view.isPaused = true
-        view.enableSetNeedsDisplay = true
+        view.framebufferOnly = true
+        view.colorPixelFormat = .bgra8Unorm
+        view.autoResizeDrawable = true
         view.clearColor = MTLClearColorMake(0, 0, 0, 0)
         view.layer?.isOpaque = false
-        view.renderer = renderer
+        view.delegate = view
         return view
     }
 
     func updateNSView(_ view: Surface, context: Context) {
-        view.geometry = frame
-        view.needsDisplay = true
+        view.configuration = self
     }
 
-    final class Surface: MTKView {
-        var renderer: FilmRenderer?
-        var geometry: MarkFrame?
+    final class Surface: MTKView, MTKViewDelegate {
+        var configuration: FilmView? {
+            didSet { updatePlayback() }
+        }
+
         override var isOpaque: Bool { false }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        override func draw(_ dirtyRect: NSRect) {
-            if let geometry { renderer?.draw(geometry, in: self) }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if let window {
+                for name in Self.windowEvents {
+                    NotificationCenter.default.removeObserver(self, name: name, object: window)
+                }
+            }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        private static let windowEvents = [NSWindow.didChangeOcclusionStateNotification, NSWindow.didChangeScreenNotification]
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                for name in Self.windowEvents {
+                    NotificationCenter.default.addObserver(self, selector: #selector(windowChanged(_:)), name: name, object: window)
+                }
+            }
+            updatePlayback()
+        }
+
+        @objc private func windowChanged(_ notification: Notification) { updatePlayback() }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            isPaused = true
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            updatePlayback()
+        }
+
+        private func updatePlayback() {
+            guard let inputs = configuration?.inputs, let window, window.isVisible,
+                  window.occlusionState.contains(.visible), !isHiddenOrHasHiddenAncestor else {
+                isPaused = true
+                return
+            }
+            let rate = inputs.idle ? 20 : (window.screen?.maximumFramesPerSecond ?? 60)
+            if preferredFramesPerSecond != rate { preferredFramesPerSecond = rate }
+            if enableSetNeedsDisplay != inputs.reduced { enableSetNeedsDisplay = inputs.reduced }
+            if isPaused != inputs.reduced { isPaused = inputs.reduced }
+            if inputs.reduced { needsDisplay = true }
+        }
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+        func draw(in view: MTKView) {
+            guard let configuration else { return }
+            let film = configuration.film
+            let (frame, origin) = configuration.inputs.frame(at: Date(), laneOrigin: film.laneOrigin)
+            if let origin { film.laneOrigin = origin }
+            configuration.renderer.draw(frame, in: view)
         }
     }
 }
