@@ -8,6 +8,9 @@ public enum StreamingDecisionChunk: Sendable {
     case statusLabel(String)
 }
 
+/// Only locally authored, credential-free messages may bypass the generic model error.
+public protocol UserFacingProviderError: LocalizedError {}
+
 public protocol ModelProvider: Sendable {
     var capabilities: ProviderCapabilities { get }
     func healthCheck() async -> ProviderHealth
@@ -656,7 +659,7 @@ public actor TurnEngine {
                     cancelledTurns += 1
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
-                let msg = "Model error: \(error.localizedDescription)"
+                let msg = (error as? UserFacingProviderError)?.errorDescription ?? "Model error: \(error.localizedDescription)"
                 await setState(.error(msg))
                 return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: msg, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
             }

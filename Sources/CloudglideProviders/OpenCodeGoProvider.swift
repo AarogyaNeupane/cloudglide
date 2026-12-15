@@ -18,7 +18,8 @@ public final class OpenCodeGoProvider: ModelProvider, Sendable {
     public init(model: String = OpenCodeGoProvider.defaultModel,
                 key: String? = APIKeyKeychainStore.load(account: OpenCodeGoProvider.id),
                 transport: Transport? = nil) {
-        self.model = model
+        // Only migrate retired choices, never silently replace an arbitrary model.
+        self.model = ["kimi-k2.6", "kimi-k2.7-code"].contains(model) ? Self.defaultModel : model
         self.key = key
         self.transport = transport ?? Self.send
     }
@@ -39,7 +40,7 @@ public final class OpenCodeGoProvider: ModelProvider, Sendable {
                               capabilities: capabilities)
     }
 
-    public enum Failure: Error, LocalizedError {
+    public enum Failure: UserFacingProviderError {
         case key, subscription, limit, unavailable, model, request
         public var errorDescription: String? {
             switch self {
