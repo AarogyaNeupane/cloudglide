@@ -30,9 +30,12 @@ enum DiskImageInstall {
         }
         do {
             if !exists {
-                let stage = destination.deletingLastPathComponent()
-                    .appendingPathComponent(".Cloudglide-(UUID().uuidString).app")
-                defer { try? fm.removeItem(at: stage) }
+                let folder = destination.deletingLastPathComponent()
+                    .appendingPathComponent(".cloudglide-install-" + UUID().uuidString)
+                try fm.createDirectory(at: folder, withIntermediateDirectories: false,
+                                       attributes: [.posixPermissions: 0o700])
+                defer { try? fm.removeItem(at: folder) }
+                let stage = folder.appendingPathComponent(source.lastPathComponent)
                 try fm.copyItem(at: source, to: stage)
                 try fm.moveItem(at: stage, to: destination)
             }
