@@ -15,7 +15,7 @@ The process running the script (Terminal or an agent host) needs Accessibility a
 ```sh
 swift build -c release
 bash scripts/drag-drop/build-probe.sh
-for browser in safari chrome; do
+for browser in safari chrome; do   # also: aside, helium
   python3 scripts/drag-drop/smoke-test.py --browser $browser --scenario files --mode armed
   python3 scripts/drag-drop/smoke-test.py --browser $browser --scenario files --mode armed --count 3
   python3 scripts/drag-drop/smoke-test.py --browser $browser --scenario files --mode reject

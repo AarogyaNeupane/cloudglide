@@ -26,6 +26,8 @@ HERE = Path(__file__).resolve().parent
 BROWSERS = {
     'safari': ('Safari', 'com.apple.Safari'),
     'chrome': ('Google Chrome', 'com.google.Chrome'),
+    'aside': ('Aside', 'at.studio.AsideBrowser'),
+    'helium': ('Helium', 'net.imput.helium'),
 }
 
 
@@ -72,8 +74,9 @@ def main():
         if args.browser == 'safari':
             osascript(f'tell application "Safari" to make new document with properties {{URL:"{url}"}}')
         else:
-            osascript(f'tell application "Google Chrome" to make new window')
-            osascript(f'tell application "Google Chrome" to set URL of active tab of front window to "{url}"')
+            # Chromium-based browsers share Chrome's scripting dictionary.
+            osascript(f'tell application "{app_name}" to make new window')
+            osascript(f'tell application "{app_name}" to set URL of active tab of front window to "{url}"')
         time.sleep(1.5)
         osascript(f'tell application "{app_name}" to set bounds of front window to {{0, 30, {split}, {height}}}')
         if args.scenario == 'finder':
