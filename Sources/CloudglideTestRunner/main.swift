@@ -320,7 +320,9 @@ struct CloudglideTestRunner {
             ("ACP auth, mode/model config, thought filtering & usage parsing", testACPSubscriptionsAuthConfigAndThoughtFiltering),
             ("StreamingDecisionParser & TurnEngine live streaming dispatch overlap", testStreamingActionDispatchStartsBeforeTurnCompletes),
             ("SpeechVADEngine rejects background noise/clicks while preserving natural pauses", testSpeechVADNoiseRejectionAndNaturalPauses),
-            ("DecisionPrompt parses Spanish & English annotation requests", testAnnotationDecisionParsing)
+            ("DecisionPrompt parses Spanish & English annotation requests", testAnnotationDecisionParsing),
+            ("StrokeTrajectory Catmull-Rom splines & drawPath JSON/streaming parser", testStrokeTrajectoryAndDrawPathParsing),
+            ("TurnEngine multi-stroke canvas drawPath continuity & app-switch guard", testMultiStrokeCanvasDrawingContinuity)
         ]
 
         print("=== Cloudglide Automated Test Suite (\(suite.count) tests) ===")
@@ -2143,5 +2145,162 @@ struct CloudglideTestRunner {
             bundleID: "com.apple.finder"
         )
         try expectEqual(closePopup.tier, .reversible, "Closing a native popup must remain reversible")
+    }
+
+    static func testStrokeTrajectoryAndDrawPathParsing() async throws {
+        // 1. Open smooth curve passes cleanly through start/end with high sample density & zero overshoot
+        let arcWaypoints = [
+            Point2D(x: 100, y: 200),
+            Point2D(x: 160, y: 120),
+            Point2D(x: 240, y: 120),
+            Point2D(x: 300, y: 200)
+        ]
+        let bounds = Rect2D(x: 0, y: 0, width: 1440, height: 900)
+        let arcSamples = StrokeTrajectory.resample(points: arcWaypoints, spacing: 6.0, maxSamples: 200, bounds: bounds)
+        try expect(arcSamples.count >= 25, "Arc spline should produce smooth dense samples (got \(arcSamples.count))")
+        try expect(hypot(arcSamples.first!.x - 100, arcSamples.first!.y - 200) < 0.5, "Arc starts at first waypoint")
+        try expect(hypot(arcSamples.last!.x - 300, arcSamples.last!.y - 200) < 0.5, "Arc ends at final waypoint")
+        let midPeak = arcSamples.map(\.y).min() ?? 999
+        try expect(midPeak < 125 && midPeak > 95, "Centripetal Catmull-Rom arc should curve smoothly without wild overshoot (minY=\(midPeak))")
+
+        // 2. Closed circle loop closes smoothly back to start
+        var circlePts: [Point2D] = []
+        for i in 0...12 {
+            let a = Double(i) * (2.0 * .pi / 12.0)
+            circlePts.append(Point2D(x: 400 + 80 * cos(a), y: 400 + 80 * sin(a)))
+        }
+        let circleSamples = StrokeTrajectory.resample(points: circlePts, spacing: 6.0, maxSamples: 220, bounds: bounds)
+        try expect(circleSamples.count >= 55, "Closed circle should resample densely (got \(circleSamples.count))")
+        try expect(hypot(circleSamples.first!.x - circleSamples.last!.x, circleSamples.first!.y - circleSamples.last!.y) < 0.5, "Closed loop must close back to start")
+
+        // 3. Single-point dot produces a 2-point micro-drag so canvases register visible dots
+        let dotSamples = StrokeTrajectory.resample(points: [Point2D(x: 250, y: 250)], bounds: bounds)
+        try expectEqual(dotSamples.count, 2, "Single-point dot emits a tiny 2-point micro-drag")
+
+        // 4. DecisionPrompt parses drawPath with `points`, `strokes`, and compact [x, y] pairs
+        let raw = """
+        {
+          "actions": [
+            {
+              "kind": "drawPath",
+              "points": [{"x": 100, "y": 100}, {"x": 150, "y": 140}, {"x": 200, "y": 100}],
+              "reason": "Draw curved smile"
+            },
+            {
+              "kind": "drawPath",
+              "strokes": [
+                [[300, 300], [340, 260], [380, 300]],
+                [{"x": 320, "y": 330}, {"x": 360, "y": 330}]
+              ],
+              "reason": "Draw house roof and base"
+            }
+          ],
+          "annotations": [],
+          "statusLabel": "Drawing",
+          "spokenReply": "",
+          "needsVerification": false,
+          "done": true
+        }
+        """
+        let decision = try DecisionPrompt.parseDecision(from: raw)
+        try expectEqual(decision.actions.count, 2)
+        try expectEqual(decision.actions[0].kind, .drawPath)
+        try expectEqual(decision.actions[0].resolvedStrokes.count, 1)
+        try expectEqual(decision.actions[0].resolvedStrokes[0].count, 3)
+        try expectEqual(decision.actions[0].primaryPoint, Point2D(x: 100, y: 100))
+        try expectEqual(decision.actions[1].resolvedStrokes.count, 2)
+        try expectEqual(decision.actions[1].resolvedStrokes[0].count, 3)
+        try expectEqual(decision.actions[1].resolvedStrokes[1].count, 2)
+
+        // 5. StreamingDecisionParser emits drawPath immediately as tokens arrive
+        var parser = StreamingDecisionParser()
+        var streamedActions: [DesktopAction] = []
+        for idx in stride(from: 0, to: raw.count, by: 27) {
+            let s = raw.index(raw.startIndex, offsetBy: idx)
+            let e = raw.index(s, offsetBy: min(27, raw.count - idx))
+            for chunk in parser.feed(String(raw[s..<e])) {
+                if case .action(let a, _) = chunk { streamedActions.append(a) }
+            }
+        }
+        try expectEqual(streamedActions.count, 2, "StreamingDecisionParser must emit both drawPath actions incrementally")
+        try expectEqual(streamedActions[0].kind, .drawPath)
+        try expectEqual(streamedActions[1].resolvedStrokes.count, 2)
+    }
+
+    static func testMultiStrokeCanvasDrawingContinuity() async throws {
+        // Case A: Consecutive drawPath strokes on the same canvas app execute in ONE turn
+        // even when canvas pixels mutate (different perceptual hash) after stroke 1!
+        do {
+            let memory = try MemoryStore(databasePath: ":memory:")
+            let f1 = makeFrame(seq: 1, hash: 0x1111_1111_1111_1111, app: "Safari", bundleID: "com.apple.Safari", windowTitle: "tldraw")
+            // Simulated frame after stroke 1 drew ink on canvas: hash mutated heavily, same app!
+            let f2 = makeFrame(seq: 2, hash: 0xFFFF_FFFF_0000_0000, app: "Safari", bundleID: "com.apple.Safari", windowTitle: "tldraw")
+            let screen = ScriptedScreenCapture(
+                latestFrames: [.success(f1), .success(f2)],
+                freshFrames: [.success(f1), .success(f1), .success(f2)]
+            )
+            let desktop = FakeDesktopExecutor()
+            let stroke1 = DesktopAction(
+                kind: .drawPath,
+                points: [Point2D(x: 300, y: 300), Point2D(x: 350, y: 260), Point2D(x: 400, y: 300)],
+                reason: "Draw outer arc"
+            )
+            let stroke2 = DesktopAction(
+                kind: .drawPath,
+                points: [Point2D(x: 320, y: 340), Point2D(x: 350, y: 370), Point2D(x: 380, y: 340)],
+                reason: "Draw smile"
+            )
+            let provider = ScriptedModelProvider(decisions: [
+                ModelDecision(spokenReply: "", statusLabel: "Drawing", actions: [stroke1, stroke2], needsVerification: false, done: true)
+            ])
+            let engine = TurnEngine(
+                provider: provider,
+                screen: screen,
+                desktop: desktop,
+                memory: memory,
+                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 10)
+            )
+            let result = await engine.submitInstruction("Draw a smiley face in tldraw")
+            try expect(result.succeeded, "Multi-stroke canvas drawPath should succeed in one turn")
+            let executed = await desktop.executedActions
+            try expectEqual(executed.count, 2, "Both consecutive drawPath strokes must execute without false stale-frame abort")
+            try expectEqual(await provider.callCount, 1, "Both strokes should complete in a single model turn")
+        }
+
+        // Case B: If the frontmost app switches mid-drawing, stroke 2 MUST still abort safely!
+        do {
+            let memory = try MemoryStore(databasePath: ":memory:")
+            let f1 = makeFrame(seq: 1, hash: 0x1111_1111_1111_1111, app: "Safari", bundleID: "com.apple.Safari", windowTitle: "tldraw")
+            let fOtherApp = makeFrame(seq: 2, hash: 0xAAAA_BBBB_CCCC_DDDD, app: "Finder", bundleID: "com.apple.finder", windowTitle: "Desktop")
+            let screen = ScriptedScreenCapture(
+                latestFrames: [.success(f1), .success(fOtherApp)],
+                freshFrames: [.success(f1), .success(f1), .success(fOtherApp)]
+            )
+            let desktop = FakeDesktopExecutor()
+            let stroke1 = DesktopAction(
+                kind: .drawPath,
+                points: [Point2D(x: 300, y: 300), Point2D(x: 350, y: 260), Point2D(x: 400, y: 300)],
+                reason: "Draw arc 1"
+            )
+            let stroke2 = DesktopAction(
+                kind: .drawPath,
+                points: [Point2D(x: 320, y: 340), Point2D(x: 350, y: 370), Point2D(x: 380, y: 340)],
+                reason: "Draw arc 2"
+            )
+            let provider = ScriptedModelProvider(decisions: [
+                ModelDecision(spokenReply: "", statusLabel: "Drawing", actions: [stroke1, stroke2], needsVerification: false, done: true),
+                ModelDecision(spokenReply: "Switched away from tldraw.", statusLabel: "Stopped", actions: [], needsVerification: false, done: true)
+            ])
+            let engine = TurnEngine(
+                provider: provider,
+                screen: screen,
+                desktop: desktop,
+                memory: memory,
+                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 10)
+            )
+            _ = await engine.submitInstruction("Draw in tldraw")
+            let executed = await desktop.executedActions
+            try expectEqual(executed.count, 1, "Stroke 2 must be skipped safely when frontmost app switches mid-drawing")
+        }
     }
 }

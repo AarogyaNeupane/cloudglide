@@ -74,7 +74,7 @@ public actor MacOSInputController: DesktopToolExecutor {
             try await openApplication(named: name)
             return ActionOutcome(actionID: action.id, kind: .focusApp, succeeded: true, detail: "Focused \(name)", durationMs: MonotonicClock.nowMs() - t0)
 
-        case .click, .doubleClick, .rightClick, .move, .drag, .scroll, .typeText, .pressKey:
+        case .click, .doubleClick, .rightClick, .move, .drag, .drawPath, .scroll, .typeText, .pressKey:
             guard AXIsProcessTrusted() else {
                 throw InputControlError.accessibilityDenied
             }
@@ -151,6 +151,11 @@ public actor MacOSInputController: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: .rightClick, succeeded: true, detail: "Right-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .drag:
+            let strokes = action.resolvedStrokes
+            let hasMultiPointPath = (action.points?.count ?? 0) >= 3 || (action.strokes?.isEmpty == false)
+            if hasMultiPointPath && !strokes.isEmpty {
+                return try await executeStrokePath(actionID: action.id, strokes: strokes, kind: .drag, frame: frame, mapper: mapper, startedAtMs: t0)
+            }
             let start = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
             let end = try resolvePoint(x: action.toX, y: action.toY, frame: frame, mapper: mapper)
             try Task.checkCancellation()
@@ -183,6 +188,13 @@ public actor MacOSInputController: DesktopToolExecutor {
                 await ledger.markMouseUp("left")
             }
             return ActionOutcome(actionID: action.id, kind: .drag, succeeded: true, detail: "Dragged (\(Int(start.x)),\(Int(start.y))) -> (\(Int(end.x)),\(Int(end.y)))", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .drawPath:
+            let strokes = action.resolvedStrokes
+            guard !strokes.isEmpty else {
+                throw InputControlError.invalidParameters("drawPath requires points or strokes")
+            }
+            return try await executeStrokePath(actionID: action.id, strokes: strokes, kind: .drawPath, frame: frame, mapper: mapper, startedAtMs: t0)
 
         case .scroll:
             if let x = action.x, let y = action.y {
@@ -226,6 +238,93 @@ public actor MacOSInputController: DesktopToolExecutor {
         default:
             return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "No-op", durationMs: MonotonicClock.nowMs() - t0)
         }
+    }
+
+    private func executeStrokePath(
+        actionID: String,
+        strokes rawStrokes: [[Point2D]],
+        kind: DesktopActionKind,
+        frame: ScreenFrame,
+        mapper: CoordinateMapper,
+        startedAtMs t0: Double
+    ) async throws -> ActionOutcome {
+        let displayBounds = frame.display.cgBounds
+        var totalSamples = 0
+        var drawnStrokes = 0
+
+        for (strokeIdx, imagePoints) in rawStrokes.enumerated() {
+            guard !imagePoints.isEmpty else { continue }
+            let screenWaypoints = imagePoints.map { pt in
+                mapper.imagePixelToCGScreenPoint(
+                    pixel: pt,
+                    imageWidth: frame.imageWidth,
+                    imageHeight: frame.imageHeight,
+                    display: frame.display
+                )
+            }
+            let smoothSamples = StrokeTrajectory.resample(
+                points: screenWaypoints,
+                spacing: 5.5,
+                maxSamples: 220,
+                bounds: displayBounds
+            )
+            guard let firstSample = smoothSamples.first, let lastSample = smoothSamples.last else { continue }
+
+            let startCG = CGPoint(x: firstSample.x, y: firstSample.y)
+            let endCG = CGPoint(x: lastSample.x, y: lastSample.y)
+
+            try Task.checkCancellation()
+            postMouse(type: .mouseMoved, at: startCG, button: .left)
+            try await Task.sleep(nanoseconds: 24_000_000)
+            try Task.checkCancellation()
+
+            await ledger.markMouseDown("left")
+            if Task.isCancelled {
+                await ledger.markMouseUp("left")
+                throw CancellationError()
+            }
+
+            var lastPoint = startCG
+            postMouse(type: .leftMouseDown, at: startCG, button: .left)
+            do {
+                try await Task.sleep(nanoseconds: 16_000_000)
+                // Pace drag samples around ~160 Hz so web canvases (tldraw, Excalidraw, Figma)
+                // coalesce smooth pointermove events without dropping segments.
+                let stepNs: UInt64 = smoothSamples.count > 120 ? 4_500_000 : 6_000_000
+                for sample in smoothSamples.dropFirst() {
+                    try Task.checkCancellation()
+                    let cur = CGPoint(x: sample.x, y: sample.y)
+                    lastPoint = cur
+                    postMouse(type: .leftMouseDragged, at: cur, button: .left)
+                    try await Task.sleep(nanoseconds: stepNs)
+                }
+                try await Task.sleep(nanoseconds: 16_000_000)
+            } catch {
+                await releaseAllHeldInputs(at: lastPoint)
+                throw error
+            }
+
+            if await ledger.hasHeldInputs() {
+                postMouse(type: .leftMouseUp, at: endCG, button: .left)
+                await ledger.markMouseUp("left")
+            }
+
+            drawnStrokes += 1
+            totalSamples += smoothSamples.count
+
+            // Brief pause between strokes so canvases commit each shape cleanly before starting the next.
+            if strokeIdx + 1 < rawStrokes.count {
+                try await Task.sleep(nanoseconds: 42_000_000)
+            }
+        }
+
+        return ActionOutcome(
+            actionID: actionID,
+            kind: kind,
+            succeeded: drawnStrokes > 0,
+            detail: "Drew \(drawnStrokes) stroke(s) (\(totalSamples) spline samples)",
+            durationMs: MonotonicClock.nowMs() - t0
+        )
     }
 
     private func resolvePoint(x: Double?, y: Double?, frame: ScreenFrame, mapper: CoordinateMapper) throws -> CGPoint {

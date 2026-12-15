@@ -90,7 +90,7 @@ public struct SafetyPolicy: Sendable {
             }
             return SafetyAssessment(tier: .reversible, reason: "Typing text into focused field.")
 
-        case .click, .doubleClick, .rightClick, .drag:
+        case .click, .doubleClick, .rightClick, .drag, .drawPath:
             let lowerReason = action.reason.lowercased()
             let riskyPatterns = [
                 "\\bdelete\\b", "\\bremove\\b", "\\berase\\b", "\\bempty trash\\b",

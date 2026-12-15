@@ -761,6 +761,7 @@ public actor TurnEngine {
             var blockedDuplicateAction = false
             var executedMutatingAction = false
             var executedAnyStepAction = false
+            var lastExecutedKindInStep: DesktopActionKind? = nil
 
             for (actionIndex, action) in decision.actions.enumerated() {
                 if isCancelled(epoch: epoch) {
@@ -801,6 +802,7 @@ public actor TurnEngine {
                     }
                     executedMutatingAction = true
                     executedAnyStepAction = true
+                    lastExecutedKindInStep = action.kind
                     latestLiveObservation = nil
                     liveObservationLastObservedFrame = nil
                     if action.kind == .openApp || action.kind == .focusApp {
@@ -880,9 +882,31 @@ public actor TurnEngine {
                     }
                 }
 
-                // FrameFence check for coordinate-dependent actions
-                let isCoordinateAction: Bool = [.click, .doubleClick, .rightClick, .drag, .move, .scroll].contains(action.kind)
-                if isCoordinateAction || [.pressKey, .typeText].contains(action.kind) {
+                // FrameFence check for coordinate-dependent actions.
+                // Consecutive canvas strokes (`drawPath` -> `drawPath`) intentionally modify canvas pixels
+                // with our own ink, so we still verify app identity and cancellation while skipping the
+                // pixel-hash diff check between strokes in the same drawing sequence.
+                let isCoordinateAction: Bool = [.click, .doubleClick, .rightClick, .drag, .drawPath, .move, .scroll].contains(action.kind)
+                let isConsecutiveCanvasStroke = (action.kind == .drawPath && lastExecutedKindInStep == .drawPath)
+                if isConsecutiveCanvasStroke {
+                    if let latest = try? await screen.latestFrame(),
+                       !frame.frontmostBundleID.isEmpty,
+                       !latest.frontmostBundleID.isEmpty,
+                       latest.frontmostBundleID != frame.frontmostBundleID {
+                        staleFrameRejections += 1
+                        await emit(.staleFrameDetected(expectedSeq: frame.sequence, actualSeq: latest.sequence, reason: "Frontmost app changed during drawing"))
+                        allOutcomes.append(ActionOutcome(
+                            actionID: action.id,
+                            kind: action.kind,
+                            succeeded: false,
+                            detail: "Skipped stale stroke: frontmost app changed",
+                            durationMs: 0,
+                            skippedDueToStaleFrame: true
+                        ))
+                        needsReobserveDueToStale = true
+                        break
+                    }
+                } else if isCoordinateAction || [.pressKey, .typeText].contains(action.kind) {
                     let fence = await checkFrameStaleness(decisionFrame: frame)
                     if isCancelled(epoch: epoch) {
                         await desktop.releaseAllHeldInputs()
@@ -968,9 +992,9 @@ public actor TurnEngine {
 
                 // Compute screen point for virtual cursor preview (always provide a sensible anchor for visibility)
                 var screenPoint: Point2D?
-                if let ax = action.x, let ay = action.y {
+                if let anchor = action.primaryPoint {
                     screenPoint = mapper.imagePixelToCGScreenPoint(
-                        pixel: Point2D(x: ax, y: ay),
+                        pixel: anchor,
                         imageWidth: frame.imageWidth,
                         imageHeight: frame.imageHeight,
                         display: frame.display
@@ -991,14 +1015,14 @@ public actor TurnEngine {
                 await emit(.actionStarted(action, screenPoint: screenPoint))
 
                 // Allow the non-key overlay to arrive and revalidate frame after animation or approval.
-                if isCoordinateAction, action.x != nil, action.y != nil, screenPoint != nil {
+                if isCoordinateAction, !isConsecutiveCanvasStroke, action.primaryPoint != nil, screenPoint != nil {
                     try? await Task.sleep(for: .milliseconds(215))
                 }
                 if isCancelled(epoch: epoch) {
                     cancelledTurns += 1
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
-                if isCoordinateAction || didWaitForConfirmation || assessment.tier == .consequential {
+                if !isConsecutiveCanvasStroke && (isCoordinateAction || didWaitForConfirmation || assessment.tier == .consequential) {
                     let fence = await checkFrameStaleness(decisionFrame: frame)
                     if isCancelled(epoch: epoch) {
                         await desktop.releaseAllHeldInputs()
@@ -1081,6 +1105,7 @@ public actor TurnEngine {
                 }
                 executedMutatingAction = true
                 executedAnyStepAction = true
+                lastExecutedKindInStep = action.kind
                 latestLiveObservation = nil
                 liveObservationLastObservedFrame = nil
 
@@ -1101,8 +1126,10 @@ public actor TurnEngine {
                     lastRepeatableExecution = nil
                 }
 
-                // Any action that can change focus or UI invalidates following dependent input and forces a fresh observation.
-                if Self.changesFocusOrUI(action.kind), actionIndex + 1 < decision.actions.count {
+                // Any action that can change focus or UI invalidates following dependent input and forces a fresh observation,
+                // except consecutive `drawPath` strokes on the same canvas so multi-stroke sketches finish fluidly in one turn.
+                let nextIsConsecutiveDraw = (action.kind == .drawPath && actionIndex + 1 < decision.actions.count && decision.actions[actionIndex + 1].kind == .drawPath)
+                if Self.changesFocusOrUI(action.kind), !nextIsConsecutiveDraw, actionIndex + 1 < decision.actions.count {
                     let dependentRemaining = decision.actions[(actionIndex + 1)...].filter { Self.isDependentInputAction($0.kind) }
                     if !dependentRemaining.isEmpty {
                         for deferred in dependentRemaining {
@@ -1199,7 +1226,7 @@ public actor TurnEngine {
 
     private static func changesFocusOrUI(_ kind: DesktopActionKind) -> Bool {
         switch kind {
-        case .openApp, .focusApp, .click, .doubleClick, .rightClick, .move, .drag, .scroll, .typeText, .pressKey, .wait:
+        case .openApp, .focusApp, .click, .doubleClick, .rightClick, .move, .drag, .drawPath, .scroll, .typeText, .pressKey, .wait:
             return true
         case .annotate, .clearAnnotations, .systemNotify, .finish:
             return false
@@ -1208,7 +1235,7 @@ public actor TurnEngine {
 
     private static func isDependentInputAction(_ kind: DesktopActionKind) -> Bool {
         switch kind {
-        case .click, .doubleClick, .rightClick, .move, .drag, .scroll, .typeText, .pressKey, .openApp, .focusApp:
+        case .click, .doubleClick, .rightClick, .move, .drag, .drawPath, .scroll, .typeText, .pressKey, .openApp, .focusApp:
             return true
         case .wait, .annotate, .clearAnnotations, .systemNotify, .finish:
             return false
@@ -1225,7 +1252,7 @@ public actor TurnEngine {
                 .filter { !$0.isEmpty }
             let key = (action.key ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return modifiers.isEmpty && repeatableNavigationKeys.contains(key)
-        case .click, .doubleClick, .rightClick, .drag, .typeText, .openApp, .focusApp, .finish:
+        case .click, .doubleClick, .rightClick, .drag, .drawPath, .typeText, .openApp, .focusApp, .finish:
             return false
         }
     }
@@ -1349,16 +1376,26 @@ public actor TurnEngine {
                 self.durationMs = nil
                 self.annotationSummary = nil
 
-            case .drag:
-                self.kind = .drag
+            case .drag, .drawPath:
+                self.kind = action.kind
                 self.targetAppKey = appKey
-                self.x = action.x.map { Int($0.rounded()) }
-                self.y = action.y.map { Int($0.rounded()) }
-                self.toX = action.toX.map { Int($0.rounded()) }
-                self.toY = action.toY.map { Int($0.rounded()) }
-                self.deltaX = nil
-                self.deltaY = nil
-                self.text = nil
+                let strokes = action.resolvedStrokes
+                let firstPt = strokes.first?.first
+                let lastPt = strokes.last?.last
+                self.x = (action.x ?? firstPt?.x).map { Int($0.rounded()) }
+                self.y = (action.y ?? firstPt?.y).map { Int($0.rounded()) }
+                self.toX = (action.toX ?? lastPt?.x).map { Int($0.rounded()) }
+                self.toY = (action.toY ?? lastPt?.y).map { Int($0.rounded()) }
+                self.deltaX = strokes.isEmpty ? nil : strokes.count
+                self.deltaY = strokes.isEmpty ? nil : strokes.reduce(0) { $0 + $1.count }
+                if strokes.count > 1 || (strokes.first?.count ?? 0) > 2 {
+                    self.text = strokes.map { stroke in
+                        let mid = stroke[stroke.count / 2]
+                        return "\(stroke.count):\(Int(mid.x.rounded())),\(Int(mid.y.rounded()))"
+                    }.joined(separator: ";")
+                } else {
+                    self.text = nil
+                }
                 self.key = nil
                 self.modifiers = []
                 self.appName = nil
@@ -2028,9 +2065,9 @@ public actor TurnEngine {
             }
 
             var screenPoint: Point2D?
-            if let ax = action.x, let ay = action.y {
+            if let anchor = action.primaryPoint {
                 screenPoint = mapper.imagePixelToCGScreenPoint(
-                    pixel: Point2D(x: ax, y: ay),
+                    pixel: anchor,
                     imageWidth: frame.imageWidth,
                     imageHeight: frame.imageHeight,
                     display: frame.display
@@ -2050,8 +2087,8 @@ public actor TurnEngine {
             await setState(.acting(label: label))
             await emit(.actionStarted(action, screenPoint: screenPoint))
 
-            let isCoordinateAction = [.click, .doubleClick, .rightClick, .drag, .move, .scroll].contains(action.kind)
-            let hasExplicitPoint = isCoordinateAction && action.x != nil && action.y != nil && screenPoint != nil
+            let isCoordinateAction = [.click, .doubleClick, .rightClick, .drag, .drawPath, .move, .scroll].contains(action.kind)
+            let hasExplicitPoint = isCoordinateAction && action.primaryPoint != nil && screenPoint != nil
             let desktopExec = self.desktop
             let task = Task<StreamedActionExecution, Never> { [weak self] in
                 guard let self else {

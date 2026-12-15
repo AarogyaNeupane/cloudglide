@@ -11,9 +11,11 @@ public enum DecisionPrompt {
         {
           "actions": [
             {
-              "kind": "click|doubleClick|rightClick|move|drag|scroll|typeText|pressKey|openApp|focusApp|wait|annotate|clearAnnotations|systemNotify|finish",
+              "kind": "click|doubleClick|rightClick|move|drag|drawPath|scroll|typeText|pressKey|openApp|focusApp|wait|annotate|clearAnnotations|systemNotify|finish",
               "x": 123, "y": 456,
               "toX": null, "toY": null,
+              "points": null,
+              "strokes": null,
               "deltaX": null, "deltaY": null,
               "text": null,
               "key": null,
@@ -66,6 +68,11 @@ public enum DecisionPrompt {
         9. Write UI chrome (taskTitle, statusLabel, action reason and annotation label) in concise English. Keep names and quoted labels as they appear on screen.
         10. Answer in the user's language in spokenReply unless the user explicitly requests another language. Use the original question to determine the language, ignoring English metadata and local progress. Preserve dictation, names and search terms literally unless the user asks for a transformation.
         11. Smart voice/STT understanding: spoken transcripts may contain phonetic mishearings, Spanglish, dropped words, or casual shorthand (e.g. "te tres code" for "T3 Code", "cierra eso" for the active dialog/tab, "dale ahi" for the obvious primary button). Use the live screenshot, [Open Apps], Accessibility tree, and conversation context to infer the user's real intent creatively and act decisively on reversible steps instead of refusing or asking clarification. Never guess on destructive, financial, or credential actions.
+        12. Drawing and writing inside real canvas/whiteboard apps (tldraw, Excalidraw, Freeform, Figma, Preview, Notes, etc.):
+           - When the user asks to DRAW inside an open canvas/whiteboard app, NEVER use screen overlay annotations and NEVER approximate curves with single straight `drag` lines.
+           - First ensure the Draw/Pencil tool is active if it is not already selected (e.g. pressKey "d" in tldraw, or click the Draw tool), then observe/draw.
+           - Use `kind: "drawPath"` with `points: [{"x":...,"y":...}, ...]` (8 to 28 well-spaced waypoints per smooth curve or closed loop) for a single continuous stroke, OR `strokes: [ [{"x":...,"y":...}, ...], [{"x":...,"y":...}, ...] ]` to draw a complete multi-stroke sketch (e.g. face, house, diagram, icon, star) fluidly in ONE action. Cloudglide automatically smooths all waypoints with centripetal Catmull-Rom curves.
+           - When the user asks to WRITE text inside a canvas/whiteboard app like tldraw or Excalidraw, prefer selecting the Text tool (e.g. pressKey "t"), clicking the canvas, and using `typeText` instead of hand-drawing letters with the mouse.
         """
     }
 
@@ -177,12 +184,16 @@ public enum DecisionPrompt {
         guard let item,
               let kindStr = item["kind"] as? String,
               let kind = DesktopActionKind(rawValue: kindStr) else { return nil }
+        let points = parsePointList(item["points"])
+        let strokes = parseStrokeList(item["strokes"])
         return DesktopAction(
             kind: kind,
             x: toDouble(item["x"]),
             y: toDouble(item["y"]),
             toX: toDouble(item["toX"]),
             toY: toDouble(item["toY"]),
+            points: points,
+            strokes: strokes,
             deltaX: toDouble(item["deltaX"]),
             deltaY: toDouble(item["deltaY"]),
             text: item["text"] as? String,
@@ -193,6 +204,32 @@ public enum DecisionPrompt {
             annotation: parseAnnotation(item["annotation"] as? [String: Any]),
             reason: (item["reason"] as? String) ?? ""
         )
+    }
+
+    private static func parsePoint(_ raw: Any) -> Point2D? {
+        if let dict = raw as? [String: Any],
+           let x = toDouble(dict["x"]),
+           let y = toDouble(dict["y"]) {
+            return Point2D(x: x, y: y)
+        }
+        if let pair = raw as? [Any], pair.count >= 2,
+           let x = toDouble(pair[0]),
+           let y = toDouble(pair[1]) {
+            return Point2D(x: x, y: y)
+        }
+        return nil
+    }
+
+    private static func parsePointList(_ raw: Any?) -> [Point2D]? {
+        guard let arr = raw as? [Any] else { return nil }
+        let parsed = arr.compactMap(parsePoint)
+        return parsed.isEmpty ? nil : parsed
+    }
+
+    private static func parseStrokeList(_ raw: Any?) -> [[Point2D]]? {
+        guard let arr = raw as? [Any] else { return nil }
+        let parsed = arr.compactMap { parsePointList($0) }
+        return parsed.isEmpty ? nil : parsed
     }
 
     public static func parseAnnotation(_ item: [String: Any]?) -> ScreenAnnotation? {

@@ -142,6 +142,7 @@ public enum DesktopActionKind: String, Codable, Sendable {
     case rightClick
     case move
     case drag
+    case drawPath
     case scroll
     case typeText
     case pressKey
@@ -162,6 +163,10 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
     public let y: Double?
     public let toX: Double?
     public let toY: Double?
+    /// Ordered waypoints in image pixel space for smooth freehand drawing (`drawPath` or curved `drag`).
+    public let points: [Point2D]?
+    /// Multiple ordered freehand strokes executed sequentially in a single `drawPath` action.
+    public let strokes: [[Point2D]]?
     public let deltaX: Double?
     public let deltaY: Double?
     public let text: String?
@@ -179,6 +184,8 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
         y: Double? = nil,
         toX: Double? = nil,
         toY: Double? = nil,
+        points: [Point2D]? = nil,
+        strokes: [[Point2D]]? = nil,
         deltaX: Double? = nil,
         deltaY: Double? = nil,
         text: String? = nil,
@@ -195,6 +202,8 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
         self.y = y
         self.toX = toX
         self.toY = toY
+        self.points = points
+        self.strokes = strokes
         self.deltaX = deltaX
         self.deltaY = deltaY
         self.text = text
@@ -204,6 +213,29 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
         self.durationMs = durationMs
         self.annotation = annotation
         self.reason = reason
+    }
+
+    /// Resolves all ordered freehand strokes in image pixel space (supporting `strokes`, `points`, or `x/y -> toX/toY`).
+    public var resolvedStrokes: [[Point2D]] {
+        if let strokes, !strokes.isEmpty {
+            let nonEmpty = strokes.filter { !$0.isEmpty }
+            if !nonEmpty.isEmpty { return nonEmpty }
+        }
+        if let points, !points.isEmpty {
+            return [points]
+        }
+        if let x, let y, let toX, let toY {
+            return [[Point2D(x: x, y: y), Point2D(x: toX, y: toY)]]
+        }
+        return []
+    }
+
+    /// Primary coordinate anchor in image pixel space (either explicit `x/y` or the first stroke vertex).
+    public var primaryPoint: Point2D? {
+        if let x, let y {
+            return Point2D(x: x, y: y)
+        }
+        return resolvedStrokes.first?.first
     }
 }
 
