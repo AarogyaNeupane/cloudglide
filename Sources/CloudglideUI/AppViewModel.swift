@@ -8,7 +8,8 @@ import CloudglideMacOS
 public enum CloudglideTab: String, CaseIterable, Identifiable {
     case access = "Permissions"
     case live = "Live"
-    case models = "Models"
+    case models = "Agent"
+    case position = "Position"
     case memory = "Memory"
 
     public var id: String { rawValue }
@@ -17,8 +18,23 @@ public enum CloudglideTab: String, CaseIterable, Identifiable {
         case .access: return "lock"
         case .live: return "waveform"
         case .models: return "sparkles"
+        case .position: return "rectangle.inset.filled"
         case .memory: return "brain"
         }
+    }
+}
+
+public enum IslandPositionPreset: String, CaseIterable, Identifiable, Sendable {
+    case bottomCenter = "Bottom Center"
+    case bottomLeft = "Bottom Left"
+    case bottomRight = "Bottom Right"
+    case topCenter = "Top Center"
+    case custom = "Custom"
+
+    public var id: String { rawValue }
+
+    public static var selectablePresets: [IslandPositionPreset] {
+        [.bottomCenter, .bottomLeft, .bottomRight, .topCenter]
     }
 }
 
@@ -75,6 +91,15 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var partialTranscript: String = ""
     @Published public var composerText: String = ""
     @Published public var hovered = false
+    @Published public var islandPosition: IslandPositionPreset = {
+        if let raw = UserDefaults.standard.string(forKey: "islandPositionPreset"),
+           let preset = IslandPositionPreset(rawValue: raw) {
+            return preset
+        }
+        return .bottomCenter
+    }()
+    @Published public var isDraggingIsland: Bool = false
+    @Published public var isSnappedToCenter: Bool = false
     @Published public var activeTaskTitle: String = "Cloudglide"
     @Published public var ambientToast: String?
     @Published public var pendingConfirmation: PendingConfirmation?
@@ -111,6 +136,11 @@ public final class CloudglideViewModel: ObservableObject {
     public var onCursorMoveRequested: ((Point2D, String?, Bool) -> Void)?
     public var onCursorChatBubble: ((String) -> Void)?
     public var onExpandStateChanged: ((Bool) -> Void)?
+    public var onIslandPositionPresetChanged: ((IslandPositionPreset) -> Void)?
+    public var onIslandDragBegan: (() -> Void)?
+    public var onIslandDragChanged: ((CGSize) -> Void)?
+    public var onIslandDragEnded: (() -> Void)?
+    public var onCenterIslandRequested: (() -> Void)?
 
     private var toastDismissTask: Task<Void, Never>?
 
@@ -207,6 +237,32 @@ public final class CloudglideViewModel: ObservableObject {
         clearConsentState()
         isExpanded = false
         onExpandStateChanged?(false)
+    }
+
+    public func openSettings(tab: CloudglideTab = .models) {
+        openComposer(tab: tab)
+    }
+
+    public func setIslandPosition(_ preset: IslandPositionPreset) {
+        islandPosition = preset
+        UserDefaults.standard.set(preset.rawValue, forKey: "islandPositionPreset")
+        if preset != .custom {
+            UserDefaults.standard.removeObject(forKey: "islandCustomXRatio")
+            UserDefaults.standard.removeObject(forKey: "islandCustomYRatio")
+        }
+        onIslandPositionPresetChanged?(preset)
+    }
+
+    public func centerIsland() {
+        setIslandPosition(.bottomCenter)
+        onCenterIslandRequested?()
+    }
+
+    public var activeAgentDisplayName: String {
+        if let item = Self.allSubscriptionProviders.first(where: { $0.id == selectedProviderID }) {
+            return item.title
+        }
+        return selectedProviderID == "acp-custom" ? (customACPName.isEmpty ? "Custom ACP" : customACPName) : "Agent"
     }
 
     public func dismissToast() {

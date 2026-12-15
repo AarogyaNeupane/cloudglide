@@ -7,6 +7,11 @@ import CloudglideMacOS
 public struct FloatingIslandView: View {
     @ObservedObject public var vm: CloudglideViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.displayScale) private var displayScale
+    @GestureState private var dragging = false
+    private var lingering = State(initialValue: false)
     public init(vm: CloudglideViewModel) { self.vm = vm }
 
     private var busy: Bool {
@@ -19,14 +24,16 @@ public struct FloatingIslandView: View {
     private var compactConfirmation: PendingConfirmation? { vm.isExpanded ? nil : vm.pendingConfirmation }
     private var compactConsent: String? { (vm.isExpanded || compactConfirmation != nil) ? nil : vm.consentNotice }
     private var reply: String? { (vm.isExpanded || compactConfirmation != nil || compactConsent != nil) ? nil : vm.ambientToast }
-    private var resting: Bool {
-        !vm.isExpanded && !active && !vm.sharing && compactConfirmation == nil &&
-            compactConsent == nil && reply == nil
-    }
     private var simpleDock: Bool {
         !vm.isExpanded && compactConfirmation == nil && reply == nil && compactConsent == nil
     }
 
+    private var launcher: Bool { simpleDock && !active && !vm.sharing }
+    private var resting: Bool {
+        launcher && !vm.needsConsent && !vm.hovered && !vm.isDraggingIsland && !lingering.wrappedValue
+    }
+    private var diffused: Bool { resting && !reduceTransparency && contrast != .increased }
+    private var awake: Bool { launcher && !resting }
     private var working: Bool { simpleDock && busy }
 
     private var label: String {
@@ -49,14 +56,15 @@ public struct FloatingIslandView: View {
         if compactConfirmation != nil { return 524 }
         if reply != nil { return 414 }
         if compactConsent != nil { return 344 }
-        if resting { return 224 }
+        if launcher { return resting ? 62 : 224 }
         return 146
     }
     private var height: CGFloat {
         if !vm.isExpanded {
             if compactConfirmation != nil { return 124 }
             if reply != nil || compactConsent != nil { return 76 }
-            return resting ? 38 : 44
+            if launcher { return resting ? 30 : 38 }
+            return 44
         }
         if vm.pendingConfirmation != nil { return 212 }
         if vm.selectedTab != .live { return 328 }
@@ -72,6 +80,8 @@ public struct FloatingIslandView: View {
 
     public var body: some View {
         let animation: Animation? = reduceMotion ? nil : .smooth(duration: 0.32)
+        let morph: Animation? = reduceMotion ? nil : .interactiveSpring(
+            response: resting ? 0.44 : 0.38, dampingFraction: resting ? 0.94 : 0.86)
         ZStack(alignment: .bottom) {
             Group {
                 if vm.isExpanded {
@@ -84,26 +94,48 @@ public struct FloatingIslandView: View {
             }
             .frame(width: width, height: height)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .background(IslandSurface(radius: cornerRadius))
+            .background {
+                IslandSurface(radius: cornerRadius, awake: awake || active || vm.isDraggingIsland)
+                    .opacity(diffused ? 0.66 : 1)
+                    .overlay {
+                        Capsule()
+                            .fill(.linearGradient(colors: [.white.opacity(0.13), .white.opacity(0.025)],
+                                                  startPoint: .top, endPoint: .bottom))
+                            .opacity(diffused ? 1 : 0)
+                            .allowsHitTesting(false)
+                    }
+                    .shadow(color: .black.opacity(simpleDock && !resting ? 0.18 : 0), radius: 7, y: 3)
+            }
             .overlay(alignment: .bottom) {
                 if simpleDock {
                     // This layer never changes parent as the dock contracts.
                     // The artwork can rise above the glass without clipping.
-                    IslandMark(active: active || vm.sharing || vm.hovered, listening: vm.isListening,
+                    IslandMark(active: active || vm.sharing || awake, listening: vm.isListening,
                                level: vm.audioLevel, floating: true, working: working)
-                        .scaleEffect(resting ? 0.71 : 1)
-                        .offset(x: resting ? -90 : 0, y: working ? -46 : (resting ? 13 : 10))
+                        .scaleEffect(launcher ? (resting ? 0.64 : 0.72) : 1)
+                        .blur(radius: diffused ? 0.85 : 0)
+                        .opacity(diffused ? 0.74 : 1)
+                        .offset(x: awake ? -90 : 0, y: working ? -46 : 32 - height / 2)
                         .animation(reduceMotion ? nil : .smooth(duration: 0.48), value: working)
-                        .animation(reduceMotion ? nil : .smooth(duration: 0.36), value: resting)
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 }
             }
-            .contentShape(Rectangle())
-            .onHover { vm.hovered = $0 }
-            .scaleEffect(resting && vm.hovered && !reduceMotion ? 1.026 : 1, anchor: .bottom)
-            .offset(y: resting && vm.hovered && !reduceMotion ? -2 : 0)
+            .overlay(alignment: .top) {
+                if vm.isDraggingIsland && vm.isSnappedToCenter {
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: (contrast == .increased ? 2 : 1) / displayScale, height: 12)
+                        .shadow(color: .black.opacity(0.8), radius: 1)
+                        .offset(y: working ? -72 : -15)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .offset(y: awake && !reduceMotion ? -3 : 0)
         }
+        .animation(animation, value: launcher)
+        .animation(morph, value: resting)
         .animation(animation, value: width)
         .animation(animation, value: height)
         .animation(animation, value: vm.selectedTab)
@@ -112,7 +144,54 @@ public struct FloatingIslandView: View {
         .animation(animation, value: vm.sharing)
         .animation(animation, value: compactConfirmation?.id)
         .animation(animation, value: compactConsent)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: vm.hovered)
+        // Both the tracking rect and the text target stay put as the glass lifts.
+        .frame(minWidth: 240, minHeight: 50, alignment: .bottom)
+        .background(alignment: .bottom) {
+            if launcher {
+                // WindowServer passes fully clear pixels through to the app below.
+                // Keep the landing area under the mark even after the lift.
+                Capsule().fill(.black.opacity(0.005))
+                    .frame(width: resting ? 84 : 236, height: 46)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if launcher {
+                Button { vm.openComposer() } label: {
+                    Color.clear.frame(width: 142, height: 46).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Type a message")
+            }
+        }
+        .contentShape(Rectangle())
+        // Give a drag priority over both the middle Type target and the edge controls.
+        .highPriorityGesture(islandDrag, including: vm.isExpanded || compactConfirmation != nil ? .subviews : .all)
+        .onChange(of: dragging) { _, inProgress in
+            // A cancelled gesture resets GestureState without calling onEnded.
+            if !inProgress && vm.isDraggingIsland { vm.onIslandDragEnded?() }
+        }
+        .contextMenu {
+            if !vm.isExpanded && compactConfirmation == nil {
+                if vm.isListening || vm.microphoneStarting {
+                    Button("Stop Listening", systemImage: "mic.slash") { vm.stopOrPause() }
+                } else {
+                    Button("Talk", systemImage: "mic") { vm.toggleVoiceListening() }
+                }
+                Button("Type", systemImage: "keyboard") { vm.openComposer() }
+                Divider()
+                Button("Settings…", systemImage: "gearshape") { vm.openSettings() }
+                Button("Center Island", systemImage: "align.horizontal.center") { vm.centerIsland() }
+            }
+        }
+        .onHover { inside in
+            guard inside != vm.hovered else { return }
+            vm.hovered = inside
+            lingering.wrappedValue = !inside && launcher
+        }
+        .task(id: lingering.wrappedValue) {
+            guard lingering.wrappedValue else { return }
+            do { try await Task.sleep(for: .milliseconds(270)) } catch { return }
+            lingering.wrappedValue = false
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .padding(.bottom, 6)
         .preferredColorScheme(.dark)
@@ -121,8 +200,18 @@ public struct FloatingIslandView: View {
         .buttonStyle(.plain)
     }
 
+    private var islandDrag: some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .global)
+            .updating($dragging) { _, inProgress, _ in inProgress = true }
+            .onChanged { value in
+                if !vm.isDraggingIsland { vm.onIslandDragBegan?() }
+                vm.onIslandDragChanged?(value.translation)
+            }
+            .onEnded { _ in vm.onIslandDragEnded?() }
+    }
+
     private var mark: some View {
-        IslandMark(active: active || vm.sharing || (resting && vm.hovered),
+        IslandMark(active: active || vm.sharing,
                    listening: vm.isListening, level: vm.audioLevel, floating: !vm.isExpanded && compactConfirmation == nil)
     }
 
@@ -145,7 +234,7 @@ public struct FloatingIslandView: View {
                 .foregroundStyle(Color(red: 1, green: 0.88, blue: 0.75))
                 .symbolEffect(.pulse, options: .nonRepeating, value: reduceMotion ? 0 : vm.observationCount)
                 .accessibilityLabel("Sharing screen with \(vm.selectedModel)")
-                .help("Sharing with \(vm.selectedModel) · \(vm.observationCount) background updates received")
+                .help("Sharing with \(vm.activeAgentDisplayName) · \(vm.selectedModel)")
         }
     }
 
@@ -190,17 +279,8 @@ public struct FloatingIslandView: View {
                     Text(notice).font(.system(size: 13, weight: .medium))
                         .lineLimit(3).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                } else if resting {
-                    Text("Control your Mac")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.79))
-                        .fixedSize()
-                        .padding(.leading, 35)
-                    Spacer(minLength: 0)
-                    Image(systemName: "mic")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.82))
-                        .frame(width: 34)
+                } else if launcher {
+                    LauncherContents(progress: awake ? 1 : 0)
                 } else {
                     Text("Working")
                         .font(.system(size: 12, weight: .medium))
@@ -215,7 +295,7 @@ public struct FloatingIslandView: View {
                 .padding(.trailing, notice != nil ? 45 : 0)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .gesture(LongPressGesture(minimumDuration: 0.38, maximumDistance: 14)
+                .gesture(LongPressGesture(minimumDuration: 0.38, maximumDistance: 6)
                     .exclusively(before: TapGesture())
                     .onEnded { value in
                         switch value {
@@ -224,23 +304,12 @@ public struct FloatingIslandView: View {
                         }
                     })
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(resting ? "Talk to Cloudglide" : reply ?? label)
-                .accessibilityHint(resting ? "Press and hold to type." : "Open the composer.")
+                .accessibilityLabel(launcher ? "Talk to Cloudglide" : reply ?? label)
+                .accessibilityHint(launcher ? "Press and hold to type." : "Open the composer.")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { activateForm() }
                 .accessibilityAction(named: "Type a message") { vm.openComposer() }
-                .contextMenu {
-                    Button("Type a message") { vm.openComposer() }
-                    Button("Subscriptions") { vm.openComposer(tab: .models) }
-                    Button("Permissions & Session") { vm.openComposer(tab: .access) }
-                }
                 .overlay {
-                    if resting {
-                        Button { vm.openComposer() } label: {
-                            Color.clear.frame(width: 142, height: 36).contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Type a message")
-                    }
                     // Keep these layers mounted. A newly inserted trailing control
                     // would start at the final width and cross the clipping mask.
                     sessionControl
@@ -264,7 +333,7 @@ public struct FloatingIslandView: View {
         let mic = vm.isListening || vm.microphoneStarting
         let detail = vm.sharing ? "Sharing with " + vm.selectedModel : "Session settings"
         let description = mic ? "Microphone on. " + detail : detail
-        return Button { vm.openComposer(tab: .access) } label: {
+        return Button { vm.openSettings(tab: .access) } label: {
             ZStack {
                 Circle().fill(.white.opacity(0.085))
                 if vm.sharing {
@@ -321,6 +390,7 @@ public struct FloatingIslandView: View {
             if let request = vm.pendingConfirmation {
                 Text("Allow action in " + request.targetApp + "?").font(.headline)
                 Text(request.action.reason.isEmpty ? request.riskReason : request.action.reason).lineLimit(3).foregroundStyle(.white.opacity(0.78))
+                Spacer(minLength: 0)
                 HStack {
                     if vm.isListening {
                         Text("Or say “confirm action”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.65))
@@ -341,60 +411,143 @@ public struct FloatingIslandView: View {
                                 .padding(.top, 4).allowsHitTesting(false).accessibilityHidden(true)
                         }
                     }
+                Spacer(minLength: 0)
+                composerControls
             } else {
-                HStack(spacing: 10) {
-                    icon("chevron.left", "Back") { vm.selectedTab = .live }
-                    Text(vm.selectedTab == .access ? "Permissions & Session" : vm.selectedTab == .models ? "Subscriptions" : "Memory")
-                        .font(.system(size: 15, weight: .semibold))
-                    Spacer()
-                    if vm.selectedTab == .models {
-                        if let message = vm.loginMessage {
-                            Text(message)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .help(message)
-                        }
-                        icon("arrow.clockwise", "Refresh subscriptions and models") {
-                            Task { await vm.refreshDiagnostics() }
-                        }
-                    }
-                }
+                settingsHeader
                 switch vm.selectedTab {
+                case .models: agentSettings
+                case .position: positionSettings
                 case .access:
                     ScrollView { access.padding(.horizontal, 1) }
                         .scrollBounceBehavior(.basedOnSize)
-                case .models: modelsSubView
                 case .memory: memorySubView
                 case .live: EmptyView()
                 }
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 10) {
-                icon("slider.horizontal.3", "Subscriptions & models · " + vm.selectedModel) {
-                    vm.openComposer(tab: .models)
-                }
-                Spacer()
-                if vm.pendingConfirmation == nil {
-                    if active || vm.sharing { icon("stop.fill", "Stop", action: vm.stopOrPause) }
-                    icon(
-                        vm.sharing ? "display.and.arrow.down" : "display",
-                        vm.sharing ? "Screen · Sharing with " + vm.selectedModel : "Screen",
-                        highlighted: vm.sharing,
-                        tint: Color(red: 1, green: 0.88, blue: 0.75)
-                    ) { vm.openComposer(tab: .access) }
-                    icon("clock.arrow.circlepath", "Memory") { vm.openComposer(tab: .memory) }
-                    micButton
-                    if vm.selectedTab == .live && !vm.composerText.isEmpty && !vm.needsConsent {
-                        Button(action: vm.submitComposerText) {
-                            Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.black).frame(width: 30, height: 30).background(.white, in: Circle())
-                        }.accessibilityLabel("Send")
-                    } else { icon("chevron.down", "Collapse", action: vm.collapseComposer) }
-                }
-            }.font(.system(size: 12.5, weight: .medium))
         }
         .padding(20)
+    }
+
+    private var composerControls: some View {
+        HStack(spacing: 10) {
+            icon("gearshape", "Settings") { vm.openSettings() }
+                .accessibilityValue(vm.activeAgentDisplayName)
+            Spacer()
+            if active || vm.sharing { icon("stop.fill", "Stop", action: vm.stopOrPause) }
+            icon(
+                vm.sharing ? "display.and.arrow.down" : "display",
+                vm.sharing ? "Screen · Sharing with " + vm.selectedModel : "Screen",
+                highlighted: vm.sharing,
+                tint: Color(red: 1, green: 0.88, blue: 0.75)
+            ) { vm.openSettings(tab: .access) }
+            icon("clock.arrow.circlepath", "Memory") { vm.openSettings(tab: .memory) }
+            micButton
+            if !vm.composerText.isEmpty && !vm.needsConsent {
+                Button(action: vm.submitComposerText) {
+                    Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.black).frame(width: 30, height: 30).background(.white, in: Circle())
+                }.accessibilityLabel("Send")
+            } else { icon("chevron.down", "Collapse", action: vm.collapseComposer) }
+        }
+        .font(.system(size: 12.5, weight: .medium))
+    }
+
+    private var settingsHeader: some View {
+        HStack(spacing: 10) {
+            icon("chevron.left", "Back to composer") { vm.openComposer() }
+            Picker("Settings", selection: Binding(get: { vm.selectedTab }, set: { vm.openSettings(tab: $0) })) {
+                ForEach([CloudglideTab.models, .position, .access, .memory]) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.large)
+            .frame(maxWidth: .infinity)
+            if active || vm.sharing { icon("stop.fill", "Stop", action: vm.stopOrPause) }
+            icon("chevron.down", "Collapse", action: vm.collapseComposer)
+        }
+    }
+
+    private var positionSettings: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 10) {
+                ForEach(IslandPositionPreset.selectablePresets) { preset in
+                    positionTile(preset)
+                }
+            }
+            Text("Drag the island anywhere on screen. Snaps magnetically to center.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            // Reserve the reset row so the tiles stay still when the selection changes.
+            ZStack {
+                if vm.islandPosition != .bottomCenter {
+                    Button { vm.centerIsland() } label: {
+                        Label("Center Island", systemImage: "align.horizontal.center")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(.white.opacity(0.09), in: Capsule())
+                    }
+                    .buttonStyle(IslandControlStyle())
+                }
+            }
+            .frame(height: 30)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: vm.islandPosition)
+    }
+
+    private func positionTile(_ preset: IslandPositionPreset) -> some View {
+        let selected = vm.islandPosition == preset
+        let anchor: Alignment = switch preset {
+        case .bottomLeft: .bottomLeading
+        case .bottomRight: .bottomTrailing
+        case .topCenter: .top
+        case .bottomCenter, .custom: .bottom
+        }
+        let tile = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let screen = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let strong = contrast == .increased
+        return Button { vm.setIslandPosition(preset) } label: {
+            VStack(spacing: 12) {
+                screen
+                    .fill(.black.opacity(0.24))
+                    .overlay {
+                        screen.strokeBorder(.white.opacity(selected || strong ? 0.9 : 0.48), lineWidth: 1.25)
+                    }
+                    .frame(width: 66, height: 44)
+                    .overlay(alignment: anchor) {
+                        Capsule()
+                            .fill(.white)
+                            .frame(width: 17, height: 5)
+                            .padding(5)
+                    }
+                Text(preset.rawValue)
+                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(.white.opacity(selected || strong ? 1 : 0.8))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 108)
+            .background(.white.opacity(selected ? 0.14 : 0.045), in: tile)
+            .overlay {
+                tile.strokeBorder(.white.opacity(selected ? 0.85 : (strong ? 0.5 : 0.10)),
+                                  lineWidth: selected ? 1.5 : 1)
+            }
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .padding(7)
+                        .accessibilityHidden(true)
+                }
+            }
+            .contentShape(tile)
+        }
+        .buttonStyle(IslandControlStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var transcript: some View {
@@ -418,7 +571,7 @@ public struct FloatingIslandView: View {
             HStack {
                 Text("Desktop access required").font(.headline)
                 Spacer()
-                primary("Review permissions") { vm.openComposer(tab: .access) }
+                primary("Review permissions") { vm.openSettings(tab: .access) }
             }
         } else {
             HStack(spacing: 14) {
@@ -443,7 +596,7 @@ public struct FloatingIslandView: View {
                 if vm.sttAvailable {
                     Text("On this Mac").foregroundStyle(.secondary)
                 } else {
-                    Button("Open Models folder") { vm.showModelFolder() }
+                    Button("Open voice model folder") { vm.showModelFolder() }
                         .help("Add cohere-transcribe-2.0-nano-Q8_0.gguf here to enable voice.")
                 }
             }
@@ -456,7 +609,7 @@ public struct FloatingIslandView: View {
                 Toggle(isOn: Binding(get: { vm.remembersVision }, set: { vm.rememberVision($0) })) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Live screen context").fontWeight(.medium)
-                        Text("Share screen changes with your active subscription during voice sessions. Uses quota even between requests.")
+                        Text("Keep screen ready during voice sessions so requests respond immediately.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }.toggleStyle(.switch).controlSize(.small).disabled(vm.signingIn != nil)
@@ -499,7 +652,24 @@ public struct FloatingIslandView: View {
         }.accessibilityLabel(name + (ok ? " allowed" : " required"))
     }
 
-    private var modelsSubView: some View {
+    private var agentSettings: some View {
+        VStack(spacing: 8) {
+            agentList
+            HStack(spacing: 10) {
+                Text(vm.loginMessage ?? "Active agent · " + vm.activeAgentDisplayName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help(vm.loginMessage ?? vm.activeAgentDisplayName)
+                Spacer()
+                icon("arrow.clockwise", "Refresh agent status") {
+                    Task { await vm.refreshDiagnostics() }
+                }
+            }
+        }
+    }
+
+    private var agentList: some View {
         ScrollView {
             VStack(spacing: 0) {
                 ForEach(vm.subscriptionProviders) { item in
@@ -669,7 +839,7 @@ public struct FloatingIslandView: View {
                     memoryGroup("Current task", items: vm.taskNotes, clearScope: nil)
                 }
             }
-            .frame(height: 156)
+            .scrollBounceBehavior(.basedOnSize)
         }
     }
 
@@ -708,6 +878,40 @@ public struct FloatingIslandView: View {
         }
     }
 
+}
+
+/// Share the glass spring so a reversal also unwinds the stagger in place.
+private struct LauncherContents: View, Animatable {
+    nonisolated var progress: CGFloat
+    nonisolated var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private func reveal(from start: CGFloat, to end: CGFloat) -> CGFloat {
+        let t = min(1, max(0, (progress - start) / (end - start)))
+        return t * t * (3 - 2 * t)
+    }
+
+    var body: some View {
+        let title = reveal(from: 0.62, to: 0.94)
+        let mic = reveal(from: 0.76, to: 1)
+        ZStack {
+            Text("Control your Mac")
+                .font(.system(size: 13, weight: .medium))
+                .fixedSize()
+                .scaleEffect(0.96 + 0.04 * title)
+                .offset(x: 6 * (1 - title))
+                .opacity(0.86 * title)
+            Image(systemName: "mic")
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 28, height: 28)
+                .background(.white.opacity(0.08), in: Circle())
+                .scaleEffect(0.78 + 0.22 * mic)
+                .offset(x: 90 * progress)
+                .opacity(0.92 * mic)
+        }
+    }
 }
 
 /// Reveal the controls once there is physical room for them. Driving this

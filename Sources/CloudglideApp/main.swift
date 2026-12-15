@@ -735,11 +735,10 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "Talk" + (vm.voiceShortcut.map { "   " + $0 } ?? ""), action: #selector(toggleMic), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Type", action: #selector(openComposer), keyEquivalent: "j"))
         menu.items.last?.keyEquivalentModifierMask = [.command, .shift]
-        menu.addItem(NSMenuItem(title: "Subscriptions…", action: #selector(settings), keyEquivalent: ","))
-        menu.addItem(NSMenuItem(title: "Permissions & Session…", action: #selector(access), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Preview Cursor & Ink", action: #selector(previewOverlay), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Show or hide", action: #selector(toggleIsland), keyEquivalent: "g"))
-        menu.addItem(NSMenuItem(title: "Stop   Esc", action: #selector(stopAction), keyEquivalent: "."))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "Center Island", action: #selector(centerIsland), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Show or Hide", action: #selector(toggleIsland), keyEquivalent: "g"))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Cloudglide", action: #selector(quitApp), keyEquivalent: "q"))
         for mi in menu.items { mi.target = self }
@@ -762,33 +761,14 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate {
         vm.openComposer(tab: .live)
     }
 
-    @objc private func settings() {
+    @objc private func openSettings() {
         islandController?.show()
-        vm.openComposer(tab: .models)
+        vm.openSettings(tab: .models)
     }
 
-    @objc private func access() {
+    @objc private func centerIsland() {
         islandController?.show()
-        vm.openComposer(tab: .access)
-    }
-
-    @objc private func previewOverlay() {
-        guard let overlay = overlayController,
-              let display = ScreenCaptureService.enumerateDisplays().first else { return }
-        let b = display.cgBounds
-        let target = Point2D(x: b.minX + b.width * 0.56, y: b.minY + b.height * 0.44)
-        overlay.guidePointer(to: target, label: "Cloudglide", movesPointer: false)
-        let loop = ScreenAnnotation(
-            kind: .targetRing,
-            rect: Rect2D(x: b.width * 0.48, y: b.height * 0.40, width: 210, height: 68),
-            colorHex: "#F7D96E",
-            ttlSeconds: 5.0
-        )
-        overlay.showAnnotations([loop], display: display, imageSize: (Int(b.width), Int(b.height)))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak overlay] in
-            overlay?.pulse()
-            overlay?.showCursorSpeechBubble("Aquí está lo que buscas.")
-        }
+        vm.centerIsland()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

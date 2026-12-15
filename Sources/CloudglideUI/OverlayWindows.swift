@@ -44,6 +44,17 @@ public final class FloatingIslandWindowController {
     private let vm: CloudglideViewModel
     private var previousApp: NSRunningApplication?
     private var resizeGeneration = 0
+    private var dragStartOrigin: NSPoint?
+    private var wasSnappedCenterDuringDrag = false
+
+    private static let panelWidth: CGFloat = 568
+    private static let collapsedHeight: CGFloat = 152
+    private static let expandedHeight: CGFloat = 368
+    private static let edgePadding: CGFloat = 14
+    private static let bottomMargin: CGFloat = 26
+    private static let topMargin: CGFloat = 20
+    private static let centerSnapThreshold: CGFloat = 22
+    private static let verticalSnapThreshold: CGFloat = 18
 
     public init(vm: CloudglideViewModel) {
         self.vm = vm
@@ -51,15 +62,16 @@ public final class FloatingIslandWindowController {
         self.hostingView = NSHostingView(rootView: rootView)
 
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let initialWidth: CGFloat = 568
-        let initialHeight: CGFloat = 152
-        let origin = NSPoint(
-            x: screenFrame.midX - initialWidth / 2,
-            y: screenFrame.minY + 26
+        let initialHeight = Self.collapsedHeight
+        let initialOrigin = Self.resolvedOrigin(
+            preset: vm.islandPosition,
+            screenFrame: screenFrame,
+            width: Self.panelWidth,
+            height: initialHeight
         )
 
         self.panel = FloatingIslandPanel(
-            contentRect: NSRect(origin: origin, size: NSSize(width: initialWidth, height: initialHeight)),
+            contentRect: NSRect(origin: initialOrigin, size: NSSize(width: Self.panelWidth, height: initialHeight)),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -80,6 +92,21 @@ public final class FloatingIslandWindowController {
         vm.onExpandStateChanged = { [weak self] expanded in
             self?.updatePanelPresentation(expanded: expanded)
         }
+        vm.onIslandPositionPresetChanged = { [weak self] preset in
+            self?.applyPositionPreset(preset, animated: true)
+        }
+        vm.onCenterIslandRequested = { [weak self] in
+            self?.centerOnActiveScreen(animated: true)
+        }
+        vm.onIslandDragBegan = { [weak self] in
+            self?.handleDragBegan()
+        }
+        vm.onIslandDragChanged = { [weak self] translation in
+            self?.handleDragChanged(translation)
+        }
+        vm.onIslandDragEnded = { [weak self] in
+            self?.handleDragEnded()
+        }
     }
 
     public var windowID: CGWindowID {
@@ -87,20 +114,186 @@ public final class FloatingIslandWindowController {
     }
 
     public func show() {
-        repositionAtBottomCenter(height: vm.isExpanded ? 368 : 152)
+        let height = vm.isExpanded ? Self.expandedHeight : Self.collapsedHeight
+        let screenFrame = activeScreenVisibleFrame()
+        let origin = Self.resolvedOrigin(
+            preset: vm.islandPosition,
+            screenFrame: screenFrame,
+            width: Self.panelWidth,
+            height: height
+        )
+        panel.setFrame(NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: height)), display: true)
         panel.orderFrontRegardless()
     }
 
-    private func repositionAtBottomCenter(height: CGFloat) {
+    public func centerOnActiveScreen(animated: Bool = true) {
+        let height = vm.isExpanded ? Self.expandedHeight : Self.collapsedHeight
         let screenFrame = activeScreenVisibleFrame()
-        let width: CGFloat = 568
-        let frame = NSRect(
-            x: screenFrame.midX - width / 2,
-            y: screenFrame.minY + 26,
-            width: width,
+        let origin = Self.resolvedOrigin(
+            preset: .bottomCenter,
+            screenFrame: screenFrame,
+            width: Self.panelWidth,
             height: height
         )
-        panel.setFrame(frame, display: true)
+        let target = NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: height))
+        panel.setFrame(target, display: true, animate: animated)
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+        panel.orderFrontRegardless()
+    }
+
+    private func applyPositionPreset(_ preset: IslandPositionPreset, animated: Bool) {
+        let height = vm.isExpanded ? Self.expandedHeight : Self.collapsedHeight
+        let screenFrame = currentPanelScreenVisibleFrame()
+        let origin = Self.resolvedOrigin(
+            preset: preset,
+            screenFrame: screenFrame,
+            width: Self.panelWidth,
+            height: height
+        )
+        let target = NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: height))
+        panel.setFrame(target, display: true, animate: animated)
+        if preset == .bottomCenter || preset == .topCenter {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+        }
+    }
+
+    private func handleDragBegan() {
+        dragStartOrigin = panel.frame.origin
+        wasSnappedCenterDuringDrag = false
+        vm.isDraggingIsland = true
+        vm.isSnappedToCenter = false
+    }
+
+    private func handleDragChanged(_ translation: CGSize) {
+        if dragStartOrigin == nil {
+            handleDragBegan()
+        }
+        guard let start = dragStartOrigin else { return }
+        let screenFrame = currentPanelScreenVisibleFrame()
+        let width = panel.frame.width
+        let height = panel.frame.height
+
+        // SwiftUI DragGesture translation has +Y downward; AppKit screen coordinates have +Y upward.
+        var rawX = start.x + translation.width
+        var rawY = start.y - translation.height
+
+        // Magnetic horizontal center snap for perfectionist alignment
+        let centerX = screenFrame.midX - width / 2
+        let snappedCenter = abs(rawX - centerX) <= Self.centerSnapThreshold
+        if snappedCenter {
+            rawX = centerX
+            if !wasSnappedCenterDuringDrag {
+                wasSnappedCenterDuringDrag = true
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+            }
+        } else {
+            wasSnappedCenterDuringDrag = false
+        }
+        if vm.isSnappedToCenter != snappedCenter {
+            vm.isSnappedToCenter = snappedCenter
+        }
+
+        // Gentle magnetic snap to canonical bottom/top resting rails
+        let bottomRailY = screenFrame.minY + Self.bottomMargin
+        let topRailY = screenFrame.maxY - height - Self.topMargin
+        if abs(rawY - bottomRailY) <= Self.verticalSnapThreshold {
+            rawY = bottomRailY
+        } else if abs(rawY - topRailY) <= Self.verticalSnapThreshold {
+            rawY = topRailY
+        }
+
+        let clamped = Self.clampedOrigin(NSPoint(x: rawX, y: rawY), in: screenFrame, width: width, height: height)
+        panel.setFrameOrigin(clamped)
+    }
+
+    private func handleDragEnded() {
+        defer {
+            dragStartOrigin = nil
+            wasSnappedCenterDuringDrag = false
+            vm.isDraggingIsland = false
+            vm.isSnappedToCenter = false
+        }
+        let screenFrame = currentPanelScreenVisibleFrame()
+        let frame = panel.frame
+        let centerX = screenFrame.midX - frame.width / 2
+        let bottomRailY = screenFrame.minY + Self.bottomMargin
+        let topRailY = screenFrame.maxY - frame.height - Self.topMargin
+
+        if abs(frame.origin.x - centerX) <= 4 && abs(frame.origin.y - bottomRailY) <= 4 {
+            vm.islandPosition = .bottomCenter
+            UserDefaults.standard.set(IslandPositionPreset.bottomCenter.rawValue, forKey: "islandPositionPreset")
+            UserDefaults.standard.removeObject(forKey: "islandCustomXRatio")
+            UserDefaults.standard.removeObject(forKey: "islandCustomYRatio")
+            return
+        }
+        if abs(frame.origin.x - centerX) <= 4 && abs(frame.origin.y - topRailY) <= 4 {
+            vm.islandPosition = .topCenter
+            UserDefaults.standard.set(IslandPositionPreset.topCenter.rawValue, forKey: "islandPositionPreset")
+            UserDefaults.standard.removeObject(forKey: "islandCustomXRatio")
+            UserDefaults.standard.removeObject(forKey: "islandCustomYRatio")
+            return
+        }
+
+        let availW = max(1, screenFrame.width - frame.width - Self.edgePadding * 2)
+        let availH = max(1, screenFrame.height - frame.height - Self.edgePadding * 2)
+        let xRatio = min(1, max(0, (frame.origin.x - (screenFrame.minX + Self.edgePadding)) / availW))
+        let yRatio = min(1, max(0, (frame.origin.y - (screenFrame.minY + Self.edgePadding)) / availH))
+        vm.islandPosition = .custom
+        UserDefaults.standard.set(IslandPositionPreset.custom.rawValue, forKey: "islandPositionPreset")
+        UserDefaults.standard.set(Double(xRatio), forKey: "islandCustomXRatio")
+        UserDefaults.standard.set(Double(yRatio), forKey: "islandCustomYRatio")
+    }
+
+    private static func resolvedOrigin(
+        preset: IslandPositionPreset,
+        screenFrame: NSRect,
+        width: CGFloat,
+        height: CGFloat
+    ) -> NSPoint {
+        let raw: NSPoint
+        switch preset {
+        case .bottomCenter:
+            raw = NSPoint(x: screenFrame.midX - width / 2, y: screenFrame.minY + bottomMargin)
+        case .bottomLeft:
+            raw = NSPoint(x: screenFrame.minX + edgePadding, y: screenFrame.minY + bottomMargin)
+        case .bottomRight:
+            raw = NSPoint(x: screenFrame.maxX - width - edgePadding, y: screenFrame.minY + bottomMargin)
+        case .topCenter:
+            raw = NSPoint(x: screenFrame.midX - width / 2, y: screenFrame.maxY - height - topMargin)
+        case .custom:
+            if UserDefaults.standard.object(forKey: "islandCustomXRatio") != nil,
+               UserDefaults.standard.object(forKey: "islandCustomYRatio") != nil {
+                let xRatio = CGFloat(UserDefaults.standard.double(forKey: "islandCustomXRatio"))
+                let yRatio = CGFloat(UserDefaults.standard.double(forKey: "islandCustomYRatio"))
+                let availW = max(0, screenFrame.width - width - edgePadding * 2)
+                let availH = max(0, screenFrame.height - height - edgePadding * 2)
+                raw = NSPoint(
+                    x: screenFrame.minX + edgePadding + availW * min(1, max(0, xRatio)),
+                    y: screenFrame.minY + edgePadding + availH * min(1, max(0, yRatio))
+                )
+            } else {
+                raw = NSPoint(x: screenFrame.midX - width / 2, y: screenFrame.minY + bottomMargin)
+            }
+        }
+        return clampedOrigin(raw, in: screenFrame, width: width, height: height)
+    }
+
+    private static func clampedOrigin(_ origin: NSPoint, in screenFrame: NSRect, width: CGFloat, height: CGFloat) -> NSPoint {
+        let minX = screenFrame.minX + edgePadding
+        let maxX = max(minX, screenFrame.maxX - width - edgePadding)
+        let minY = screenFrame.minY + edgePadding
+        let maxY = max(minY, screenFrame.maxY - height - edgePadding)
+        return NSPoint(
+            x: min(maxX, max(minX, origin.x)),
+            y: min(maxY, max(minY, origin.y))
+        )
+    }
+
+    private func currentPanelScreenVisibleFrame() -> NSRect {
+        if let screen = panel.screen {
+            return screen.visibleFrame
+        }
+        return activeScreenVisibleFrame()
     }
 
     private func activeScreenVisibleFrame() -> NSRect {
@@ -114,6 +307,7 @@ public final class FloatingIslandWindowController {
     private func updatePanelPresentation(expanded: Bool) {
         resizeGeneration &+= 1
         let generation = resizeGeneration
+        let screenFrame = currentPanelScreenVisibleFrame()
         if expanded {
             if panel.allowKeyFocus && panel.isKeyWindow { return }
             let front = NSWorkspace.shared.frontmostApplication
@@ -121,19 +315,34 @@ public final class FloatingIslandWindowController {
                 previousApp = front
             }
             panel.allowKeyFocus = true
-            repositionAtBottomCenter(height: 368)
+            let current = panel.frame
+            let deltaH = Self.expandedHeight - current.height
+            // If anchored in upper half of screen, expand downward cleanly; otherwise keep bottom anchor.
+            let isUpperHalf = current.midY > screenFrame.midY
+            let rawOrigin = NSPoint(
+                x: current.origin.x,
+                y: isUpperHalf ? (current.origin.y - deltaH) : current.origin.y
+            )
+            let origin = Self.clampedOrigin(rawOrigin, in: screenFrame, width: Self.panelWidth, height: Self.expandedHeight)
+            panel.setFrame(NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: Self.expandedHeight)), display: true)
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         } else {
             panel.resignKey()
             panel.allowKeyFocus = false
-            // Shrink the transparent host after the morph, retaining the screen and
-            // bottom anchor even if the pointer moved during the transition.
+            // Shrink the transparent host after the morph while keeping the user's anchor.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 guard let self, self.resizeGeneration == generation, !self.vm.isExpanded else { return }
-                var frame = self.panel.frame
-                frame.size.height = 152
-                self.panel.setFrame(frame, display: false)
+                let screen = self.currentPanelScreenVisibleFrame()
+                let current = self.panel.frame
+                let deltaH = current.height - Self.collapsedHeight
+                let isUpperHalf = current.midY > screen.midY
+                let rawOrigin = NSPoint(
+                    x: current.origin.x,
+                    y: isUpperHalf ? (current.origin.y + deltaH) : current.origin.y
+                )
+                let origin = Self.clampedOrigin(rawOrigin, in: screen, width: Self.panelWidth, height: Self.collapsedHeight)
+                self.panel.setFrame(NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: Self.collapsedHeight)), display: false)
             }
             panel.orderFrontRegardless()
             if let prev = previousApp, !prev.isTerminated {
