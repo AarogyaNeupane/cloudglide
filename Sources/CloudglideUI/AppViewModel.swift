@@ -1789,16 +1789,6 @@ public final class CloudglideViewModel: ObservableObject {
 
     public static let allSubscriptionProviders: [SubscriptionProviderItem] = [
         SubscriptionProviderItem(
-            id: "codex-subscription",
-            title: "ChatGPT",
-            subtitle: "Codex app-server",
-            defaultModel: "gpt-6.2-sol",
-            fallbackModels: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"],
-            cliName: "codex",
-            loginArgs: ["login"],
-            usesTerminalLogin: false
-        ),
-        SubscriptionProviderItem(
             id: "claude-subscription",
             title: "Claude",
             subtitle: "Claude Code CLI",
@@ -1806,6 +1796,16 @@ public final class CloudglideViewModel: ObservableObject {
             fallbackModels: ["sonnet", "haiku", "opus"],
             cliName: "claude",
             loginArgs: ["auth", "login"],
+            usesTerminalLogin: false
+        ),
+        SubscriptionProviderItem(
+            id: "codex-subscription",
+            title: "ChatGPT",
+            subtitle: "Codex app-server",
+            defaultModel: "gpt-6.2-sol",
+            fallbackModels: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"],
+            cliName: "codex",
+            loginArgs: ["login"],
             usesTerminalLogin: false
         ),
         SubscriptionProviderItem(

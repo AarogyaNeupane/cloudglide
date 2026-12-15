@@ -34,14 +34,14 @@ Starting with 0.6.0, Cloudglide checks GitHub Releases at launch and every six h
 
 Cloudglide checks standard macOS paths (`Homebrew`, `~/.local/bin`, `~/.opencode/bin`, `~/.bun/bin`, `nvm`, `volta`, and `mise`) for signed-in CLIs and uses them directly. Credentials stay with your CLI tools or macOS Keychain.
 
-- **ChatGPT / Codex** (`codex`)
 - **Claude Code** (`claude`)
-- **OpenCode Go** (subscription API key, no CLI needed)
+- **ChatGPT / Codex** (`codex`)
 - **OpenCode** (`opencode` over ACP)
 - **Antigravity** (`agy`)
 - **Cursor** (`cursor-agent`)
 - **Devin** (`devin`)
 - **OpenRouter**, **Anthropic** and **Gemini** (API keys with image-capable models)
+- **OpenCode Go** (subscription API key, no CLI needed)
 - **OpenAI API** (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gpt-4o-mini` via Keychain)
 - **Custom ACP** (any local ACP-compatible agent binary)
 

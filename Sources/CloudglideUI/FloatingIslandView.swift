@@ -802,33 +802,7 @@ public struct FloatingIslandView: View {
             welcomeHeading("Set up your agent", "Connect a subscription, API key or custom ACP agent.")
             ScrollView {
                 VStack(spacing: 0) {
-                    goRow(onboarding: true)
-                    Divider()
-                    directRow(.openRouter, onboarding: true)
-                    Divider()
-                    ForEach(vm.subscriptionProviders) { item in
-                        let connecting = vm.signingIn == item.id
-                        HStack {
-                            Text(item.title).fontWeight(.medium)
-                            Spacer()
-                            if connecting { ProgressView().controlSize(.small) }
-                            subscriptionButton(connecting ? "Cancel" : "Connect") {
-                                if connecting { vm.cancelLogin() }
-                                else { vm.launchSubscriptionLogin(for: item.id) }
-                            }
-                            .disabled(vm.signingIn != nil && !connecting)
-                            .accessibilityLabel("\(connecting ? "Cancel" : "Connect"), \(item.title)")
-                        }
-                        .frame(height: 40)
-                        Divider()
-                    }
-                    openAIAPIRow(onboarding: true)
-                    Divider()
-                    directRow(.anthropic, onboarding: true)
-                    Divider()
-                    directRow(.gemini, onboarding: true)
-                    Divider()
-                    customACPRow(onboarding: true)
+                    providerRows(onboarding: true)
                 }
                 .padding(.horizontal, 2)
             }
@@ -1154,26 +1128,54 @@ public struct FloatingIslandView: View {
     private var agentList: some View {
         ScrollView {
             VStack(spacing: 0) {
-                goRow(onboarding: false)
-                Divider().opacity(0.55)
-                directRow(.openRouter, onboarding: false)
-                Divider().opacity(0.55)
-                ForEach(vm.subscriptionProviders) { item in
-                    subscriptionRow(item)
-                    Divider().opacity(0.55)
-                }
-                openAIAPIRow(onboarding: false)
-                Divider().opacity(0.55)
-                directRow(.anthropic, onboarding: false)
-                Divider().opacity(0.55)
-                directRow(.gemini, onboarding: false)
-                Divider().opacity(0.55)
-                customACPRow(onboarding: false)
+                providerRows(onboarding: false)
             }
             .padding(.horizontal, 2)
         }
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
+    }
+
+    // Keep the same ordering in first-run setup and Settings.
+    @ViewBuilder
+    private func providerRows(onboarding: Bool) -> some View {
+        ForEach(vm.subscriptionProviders) { item in
+            if onboarding {
+                let connecting = vm.signingIn == item.id
+                HStack {
+                    Text(item.title).fontWeight(.medium)
+                    Spacer()
+                    if connecting { ProgressView().controlSize(.small) }
+                    subscriptionButton(connecting ? "Cancel" : "Connect") {
+                        if connecting { vm.cancelLogin() }
+                        else { vm.launchSubscriptionLogin(for: item.id) }
+                    }
+                    .disabled(vm.signingIn != nil && !connecting)
+                    .accessibilityLabel((connecting ? "Cancel " : "Connect ") + item.title)
+                }
+                .frame(height: 40)
+            } else {
+                subscriptionRow(item)
+            }
+            Divider().opacity(0.55)
+        }
+        Text("API keys")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 12)
+            .accessibilityAddTraits(.isHeader)
+        directRow(.openRouter, onboarding: onboarding)
+        Divider().opacity(0.55)
+        goRow(onboarding: onboarding)
+        Divider().opacity(0.55)
+        openAIAPIRow(onboarding: onboarding)
+        Divider().opacity(0.55)
+        directRow(.anthropic, onboarding: onboarding)
+        Divider().opacity(0.55)
+        directRow(.gemini, onboarding: onboarding)
+        Divider().opacity(0.55)
+        customACPRow(onboarding: onboarding)
     }
 
     private func subscriptionRow(_ item: CloudglideViewModel.SubscriptionProviderItem) -> some View {
@@ -1296,7 +1298,8 @@ public struct FloatingIslandView: View {
         let status = selected ? "Active" : environment ? "Environment" : connected ? "Keychain" : "API key"
 
         return HStack(spacing: 12) {
-            providerName(provider.title, selected: selected, status: status)
+            providerName(provider == .anthropic ? "Claude API" : provider == .gemini ? "Gemini API" : provider.title,
+                         selected: selected, status: status)
             if connected {
                 modelMenu(provider: provider.title, models: provider.models,
                           suggested: provider.models.first ?? "Choose model", selected: selected) { model in
