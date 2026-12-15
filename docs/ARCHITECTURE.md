@@ -80,9 +80,13 @@ Questions, negated or deferred requests ("no abras", "cuando termine"), abandone
 
 The voice detector also emits `endpointCandidate` after 200 ms of trailing silence. That clip is the exact prefix `utteranceCompleted` delivers if the speaker stays silent, because the detector keeps a 200 ms tail. The app transcribes it immediately and reuses the result only when the final clip is identical. If speech resumes, `endpointCandidateRevoked` discards it and the normal decode runs.
 
-A hidden prelaunch (`activates = false`, `hides = true`) is implemented but off by default, because the app's Dock icon appears. It needs two consistent partials at confidence 0.8 or higher. It never applies to a running app, a terminal, a credential manager or Cloudglide itself. It is terminated if the final transcript asks for something else, if new speech starts or if listening stops. The rollback only applies while the app owns no on-screen window and is not frontmost. That state comes from the window server, because `NSRunningApplication.isHidden` stays false for these launches.
+The candidate is only emitted when the silence endpoint will fire before the noise-deadlock breaker, which trims to the last strong voice frame instead. A revoked or mismatched candidate is cancelled. If the recognizer has not started it yet, it never runs.
 
-`defaults write dev.cloudglide.desktop speculativePrewarm -bool false` disables prediction and preparation. The early endpoint transcription stays on: it is deterministic and reuses only identical audio. `speculativeBackgroundLaunch -bool true` enables the hidden prelaunch.
+Ordering is explicit. Utterance identifiers only increase, and an utterance accepts no more partials once it is finalized or cancelled. A late message from an earlier utterance therefore cannot start work.
+
+`defaults write dev.cloudglide.desktop speculativePrewarm -bool false` disables prediction and preparation. The early endpoint transcription stays on, because it reuses only identical audio.
+
+Launching the predicted app hidden (`activates = false`, `hides = true`) was measured but is not shipped. It shows a Dock icon, the app's own startup code runs before the user confirms, and process ownership cannot be proven if the user opens the same app in the meantime.
 
 Measured on an Apple M4 with Cohere Transcribe 2 Nano Q8 on Metal, using `swift run -c release cloudglide-speculation-bench`. The corpus has 24 synthesized Spanish and English commands, each run 3 times, fed through the production detector in 10 ms frames.
 
@@ -90,13 +94,13 @@ Measured on an Apple M4 with Cohere Transcribe 2 Nano Q8 on Metal, using `swift 
 | --- | --- |
 | Final transcript ready after the endpoint, before → after | p50 44.9 ms → 0 ms, p95 77.5 ms → 0 ms (candidate reused 72/72) |
 | Correct target prepared before the final transcript | 48 of 57 utterances with a target (84%), median lead 791 ms, minimum 158 ms |
-| Preparation with a wrong target | 3 utterances per run with a superseded guess, 2 of 5 no-action utterances per run |
+| Preparation with a wrong target (invisible lookups only) | 3 utterances per run with a superseded guess, 2 of 5 no-action utterances per run |
 | Predictor cost | 44 µs per transcript |
 | App index resolve, stale → prepared | 32–55 ms → 0.2–0.5 ms |
 | DNS for YouTube Studio, YouTube Music and Gmail, first → cached | 28–155 ms → 1–51 ms |
-| Open Chess, Dictionary or Font Book, normal launch → after hidden prelaunch | 68–209 ms → 11–23 ms, no window on screen while prelaunched, 9/9 rollbacks terminated |
+| Not shipped: open Chess, Dictionary or Font Book, normal launch → after a hidden prelaunch | 68–209 ms → 11–23 ms |
 
-`say` speech has no hesitations, and real users will revoke more candidates. Each revocation costs one extra local decode (about 40 ms of GPU time) that the final decode does not wait on. Two scenarios with a 300–350 ms pause were split into two utterances by the existing 420 ms endpoint. That is existing behavior. This measurement does not cover microphone capture or model inference.
+`say` speech has no hesitations, and real users will revoke more candidates. Each revocation costs at most one extra local decode (about 40 ms of GPU time). A revoked candidate that has not started yet is cancelled. The final decode can only queue behind one that is already running if the utterance ends within one decode time of the revocation. Two scenarios with a 300–350 ms pause were split into two utterances by the existing 420 ms endpoint. That is existing behavior. This measurement does not cover microphone capture or model inference.
 
 ## Design references and limits
 

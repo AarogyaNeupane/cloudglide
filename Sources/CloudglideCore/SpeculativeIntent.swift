@@ -166,14 +166,13 @@ public struct SpeculativeIntentPredictor: Sendable {
                 ? .webSearch : .website(name: site.name, host: site.host)
             return make(target, verb: verb, endsAt: end, count: tokens.count, grows: grows)
         }
-        if let (app, end, grows) = matchApp(tokens, from: searchFrom) {
-            return make(.application(name: app.name), verb: verb, endsAt: end, count: tokens.count, grows: grows)
-        }
-        guard let verbIndex, let verb else { return nil }
         if verb == .search {
             return SpeculativePrediction(target: .webSearch, verb: verb, confidence: 0.5, targetMayGrow: false)
         }
-        guard verb == .open else { return nil }
+        if let (app, end, grows) = matchApp(tokens, from: searchFrom) {
+            return make(.application(name: app.name), verb: verb, endsAt: end, count: tokens.count, grows: grows)
+        }
+        guard let verbIndex, verb == .open else { return nil }
         var phrase: [String] = []
         for token in tokens[(verbIndex + 1)...] {
             if Self.phraseStops.contains(token) && !phrase.isEmpty { break }
@@ -281,96 +280,44 @@ public struct SpeculativeIntentPredictor: Sendable {
     }
 }
 
-// MARK: - Preparation catalog
+// MARK: - Preparation
 
-public enum PrewarmTier: Int, Comparable, Sendable {
-    /// No pixel changes and no state the user can observe: app index lookups and DNS.
-    case invisible = 0
-    /// Launches a process without activating it. Its Dock icon can appear.
-    case background = 1
-
-    public static func < (lhs: PrewarmTier, rhs: PrewarmTier) -> Bool { lhs.rawValue < rhs.rawValue }
-}
-
+/// Preparation that leaves the screen, focus and running processes unchanged.
 public enum PrewarmAction: Hashable, Sendable {
     case resolveApplication(String)
     case resolveHost(String)
-    case launchHidden(String)
-
-    public var tier: PrewarmTier {
-        if case .launchHidden = self { return .background }
-        return .invisible
-    }
 
     public var label: String {
         switch self {
         case .resolveApplication(let name): return "resolve-app:\(name)"
         case .resolveHost(let host): return "dns:\(host)"
-        case .launchHidden(let name): return "launch-hidden:\(name)"
         }
     }
 }
 
 public struct SpeculationPolicy: Sendable {
-    public var invisibleThreshold: Double
-    public var backgroundThreshold: Double
-    public var minStablePartialsForBackground: Int
-    public var allowBackgroundLaunch: Bool
+    public var threshold: Double
     public var maxActionsPerUtterance: Int
-    public var maxHiddenLaunchesPerUtterance: Int
 
-    public init(
-        invisibleThreshold: Double = 0.5,
-        backgroundThreshold: Double = 0.8,
-        minStablePartialsForBackground: Int = 2,
-        allowBackgroundLaunch: Bool = false,
-        maxActionsPerUtterance: Int = 6,
-        maxHiddenLaunchesPerUtterance: Int = 1
-    ) {
-        self.invisibleThreshold = invisibleThreshold
-        self.backgroundThreshold = backgroundThreshold
-        self.minStablePartialsForBackground = minStablePartialsForBackground
-        self.allowBackgroundLaunch = allowBackgroundLaunch
+    public init(threshold: Double = 0.5, maxActionsPerUtterance: Int = 6) {
+        self.threshold = threshold
         self.maxActionsPerUtterance = maxActionsPerUtterance
-        self.maxHiddenLaunchesPerUtterance = maxHiddenLaunchesPerUtterance
     }
 
-    /// Ordered preparation for a target at a confidence, excluding work already dispatched.
-    public func plan(for target: SpeculativeTarget, confidence: Double, stablePartials: Int) -> [PrewarmAction] {
-        guard confidence >= invisibleThreshold else { return [] }
-        var actions: [PrewarmAction] = []
+    public func plan(for target: SpeculativeTarget, confidence: Double) -> PrewarmAction? {
+        guard confidence >= threshold else { return nil }
         switch target {
-        case .application(let name):
-            actions.append(.resolveApplication(name))
-            if allowBackgroundLaunch, confidence >= backgroundThreshold, stablePartials >= minStablePartialsForBackground {
-                actions.append(.launchHidden(name))
-            }
-        case .website, .webSearch:
-            if let host = target.host { actions.append(.resolveHost(host)) }
+        case .application(let name): return .resolveApplication(name)
+        case .website, .webSearch: return target.host.map(PrewarmAction.resolveHost)
         }
-        return actions
     }
 }
 
-public struct HiddenLaunchHandle: Hashable, Sendable {
-    public let pid: Int32
-    public let bundleID: String
-    public let appName: String
-    public init(pid: Int32, bundleID: String, appName: String) {
-        self.pid = pid
-        self.bundleID = bundleID
-        self.appName = appName
-    }
-}
-
-/// Side effects the controller may request. Implementations must keep `.invisible` work free of
-/// observable UI changes and must make `launchHidden` return nil when the app already runs.
+/// Side effects the controller may request. Implementations must not change anything the user
+/// can see or interact with: no windows, no focus changes, no launched processes.
 public protocol SpeculationEffects: Sendable {
     func resolveApplication(_ name: String) async -> Bool
     func resolveHost(_ host: String) async -> Bool
-    func launchHidden(_ name: String) async -> HiddenLaunchHandle?
-    /// Undo a hidden launch only if the user has not brought the app forward since.
-    func rollback(_ handle: HiddenLaunchHandle) async -> Bool
 }
 
 public enum SpeculationVerdict: Equatable, Sendable {
@@ -378,7 +325,7 @@ public enum SpeculationVerdict: Equatable, Sendable {
     case idle
     /// The final transcript asks for the prepared target.
     case hit(SpeculativeTarget)
-    /// Preparation was dispatched for targets the final transcript does not ask for.
+    /// Preparation was dispatched only for targets the final transcript does not ask for.
     case miss(predicted: [SpeculativeTarget], final: SpeculativeTarget?)
 }
 
@@ -386,18 +333,18 @@ public struct SpeculationLedger: Equatable, Sendable {
     public var utterances = 0
     public var partialsObserved = 0
     public var actionsDispatched = 0
-    public var hiddenLaunches = 0
     public var hits = 0
     public var misses = 0
     public var idle = 0
     public var wastedActions = 0
-    public var rollbacks = 0
     public var predictorMicros: Double = 0
     public init() {}
 }
 
-/// Turns streaming partial transcripts into bounded, cancellable preparation.
-/// `observePartial` and `finalize` never wait for an effect, so the committed path keeps its latency.
+/// Turns streaming partial transcripts into bounded preparation.
+/// No method awaits an effect, so the committed path keeps its latency. Utterance identifiers
+/// must increase; an utterance stops accepting partials once it is finalized or cancelled, so
+/// messages delivered out of order cannot start work for a closed or superseded utterance.
 public actor SpeculationController {
     public struct Dispatch: Equatable, Sendable {
         public let action: PrewarmAction
@@ -410,13 +357,14 @@ public actor SpeculationController {
     private let effects: any SpeculationEffects
 
     private var utterance: UInt64 = 0
+    private var isOpen = false
     private var lastKey: String?
     private var stable = 0
     private var dispatched: Set<PrewarmAction> = []
     private var dispatchedTargets: [String: SpeculativeTarget] = [:]
     private var actionsPerTarget: [String: Int] = [:]
-    private var launches: [(key: String, task: Task<HiddenLaunchHandle?, Never>)] = []
-    private var inflight: [Task<Void, Never>] = []
+    private var nextEffectID: UInt64 = 0
+    private var pendingEffects: [UInt64: Task<Void, Never>] = [:]
     public private(set) var ledger = SpeculationLedger()
 
     public init(predictor: SpeculativeIntentPredictor = SpeculativeIntentPredictor(), policy: SpeculationPolicy = SpeculationPolicy(), effects: any SpeculationEffects) {
@@ -425,17 +373,18 @@ public actor SpeculationController {
         self.effects = effects
     }
 
-    /// Starts tracking a new utterance and undoes whatever the previous one left behind.
-    /// Callers own the identifier so that messages arriving out of order are ignored.
+    /// Opens a new utterance. Identifiers at or below the current one are ignored.
     public func beginUtterance(_ id: UInt64) {
-        abandonCurrent()
+        guard id > utterance else { return }
+        closeCurrent()
         utterance = id
+        isOpen = true
         ledger.utterances += 1
     }
 
     @discardableResult
     public func observePartial(_ text: String, utterance id: UInt64) -> [Dispatch] {
-        guard id == utterance else { return [] }
+        guard isOpen, id == utterance else { return [] }
         ledger.partialsObserved += 1
         let start = MonotonicClock.nowMs()
         let prediction = predictor.predict(text)
@@ -449,95 +398,84 @@ public actor SpeculationController {
         stable = key == lastKey ? stable + 1 : 1
         lastKey = key
         let confidence = min(0.98, prediction.confidence + 0.2 * Double(min(stable - 1, 2)))
-        var out: [Dispatch] = []
-        for action in policy.plan(for: prediction.target, confidence: confidence, stablePartials: stable) {
-            guard !dispatched.contains(action), dispatched.count < policy.maxActionsPerUtterance else { continue }
-            if case .launchHidden = action, launches.count >= policy.maxHiddenLaunchesPerUtterance { continue }
-            dispatched.insert(action)
-            dispatchedTargets[key] = prediction.target
-            actionsPerTarget[key, default: 0] += 1
-            ledger.actionsDispatched += 1
-            out.append(Dispatch(action: action, target: prediction.target, confidence: confidence))
-            run(action, key: key)
+        guard let action = policy.plan(for: prediction.target, confidence: confidence),
+              !dispatched.contains(action),
+              dispatched.count < policy.maxActionsPerUtterance else {
+            return []
         }
-        return out
+        dispatched.insert(action)
+        dispatchedTargets[key] = prediction.target
+        actionsPerTarget[key, default: 0] += 1
+        ledger.actionsDispatched += 1
+        run(action)
+        return [Dispatch(action: action, target: prediction.target, confidence: confidence)]
     }
 
-    /// Classifies the utterance against what was prepared and schedules undo for wrong guesses.
+    /// Closes the utterance and classifies what was prepared against the final transcript.
     public func finalize(_ text: String, utterance id: UInt64) -> SpeculationVerdict {
-        guard id == utterance else { return .idle }
-        let final = predictor.predict(text)?.target
-        defer { resetState() }
+        guard isOpen, id == utterance else { return .idle }
+        defer { closeCurrent() }
         guard !dispatchedTargets.isEmpty else {
             ledger.idle += 1
             return .idle
         }
+        let final = predictor.predict(text)?.target
         let finalKey = final?.key
+        let hitTarget = finalKey.flatMap { dispatchedTargets[$0] }
         let wrong = dispatchedTargets.filter { $0.key != finalKey }
         ledger.wastedActions += wrong.keys.reduce(0) { $0 + (actionsPerTarget[$1] ?? 0) }
-        rollbackLaunches(keeping: finalKey)
-        if let finalKey, let target = dispatchedTargets[finalKey] {
+        dispatchedTargets.removeAll()
+        actionsPerTarget.removeAll()
+        if let hitTarget {
             ledger.hits += 1
-            return .hit(target)
+            return .hit(hitTarget)
         }
         ledger.misses += 1
         return .miss(predicted: Array(wrong.values), final: final)
     }
 
-    /// New speech, Escape, or a stopped session: undo every hidden launch from this utterance.
+    /// New speech, a decode failure or a stopped session: close the utterance without a verdict.
     public func cancel(utterance id: UInt64) {
         guard id == utterance else { return }
-        abandonCurrent()
+        closeCurrent()
     }
 
-    /// Waits for dispatched effects. Benchmarks and tests only; the app never calls this.
+    /// Effects still running. Completed effects are released as soon as they finish.
+    public var pendingEffectCount: Int { pendingEffects.count }
+
+    /// Waits for effects that are still running. Benchmarks and tests only.
     public func drain() async {
-        let pending = inflight
-        inflight.removeAll()
-        for task in pending { await task.value }
-    }
-
-    private func run(_ action: PrewarmAction, key: String) {
-        let effects = effects
-        switch action {
-        case .launchHidden(let name):
-            let task = Task<HiddenLaunchHandle?, Never>(priority: .utility) { await effects.launchHidden(name) }
-            launches.append((key, task))
-            ledger.hiddenLaunches += 1
-            inflight.append(Task { _ = await task.value })
-        case .resolveApplication(let name):
-            inflight.append(Task(priority: .utility) { _ = await effects.resolveApplication(name) })
-        case .resolveHost(let host):
-            inflight.append(Task(priority: .utility) { _ = await effects.resolveHost(host) })
+        while let (_, task) = pendingEffects.first {
+            await task.value
         }
     }
 
-    private func rollbackLaunches(keeping key: String?) {
+    private func run(_ action: PrewarmAction) {
         let effects = effects
-        for launch in launches where launch.key != key {
-            ledger.rollbacks += 1
-            let task = launch.task
-            inflight.append(Task(priority: .utility) {
-                if let handle = await task.value { _ = await effects.rollback(handle) }
-            })
+        nextEffectID &+= 1
+        let id = nextEffectID
+        pendingEffects[id] = Task(priority: .utility) { [weak self] in
+            switch action {
+            case .resolveApplication(let name): _ = await effects.resolveApplication(name)
+            case .resolveHost(let host): _ = await effects.resolveHost(host)
+            }
+            await self?.effectFinished(id)
         }
-        launches.removeAll()
     }
 
-    private func abandonCurrent() {
+    private func effectFinished(_ id: UInt64) {
+        pendingEffects[id] = nil
+    }
+
+    private func closeCurrent() {
         if !dispatchedTargets.isEmpty {
             ledger.wastedActions += actionsPerTarget.values.reduce(0, +)
         }
-        rollbackLaunches(keeping: nil)
-        resetState()
-    }
-
-    private func resetState() {
+        isOpen = false
         lastKey = nil
         stable = 0
         dispatched.removeAll()
         dispatchedTargets.removeAll()
         actionsPerTarget.removeAll()
-        launches.removeAll()
     }
 }

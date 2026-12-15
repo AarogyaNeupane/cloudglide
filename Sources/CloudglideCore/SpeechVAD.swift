@@ -296,7 +296,7 @@ public struct SpeechVADEngine: Sendable {
         } else if triggered, !endpointCandidateOpen,
                   trailingSilenceFrames == Self.endpointCandidateSilenceFrames,
                   trailingSilenceFrames < endpointSilenceFrames,
-                  framesSinceStrongSpeech < Self.maxNoStrongVoiceFrames,
+                  framesSinceStrongSpeech + framesUntilSilenceEndpoint() <= Self.maxNoStrongVoiceFrames,
                   speechSamples.count < Self.maxUtteranceSamples {
             endpointCandidateOpen = true
             let end = min(speechSamples.count, lastVoiceSampleCount + Self.maxTrailingSilenceSamples)
@@ -316,6 +316,16 @@ public struct SpeechVADEngine: Sendable {
         }
 
         return (normalizedLevel, events)
+    }
+
+    /// Frames of continued silence until the silence endpoint fires. The short endpoint applies
+    /// only if it is reached before the utterance crosses the short-speech cutoff.
+    private func framesUntilSilenceEndpoint() -> Int {
+        let toShort = Self.shortSilenceEndpointFrames - trailingSilenceFrames
+        if activeSpeechFrames + toShort <= Self.shortSpeechCutoffFrames {
+            return max(0, toShort)
+        }
+        return max(0, Self.longSilenceEndpointFrames - trailingSilenceFrames)
     }
 
     public mutating func finishUtterance(extraSamples: [Float] = [], preferStrongTrim: Bool = false) -> Event? {

@@ -7,7 +7,8 @@ import Foundation
 
 // Replays synthesized speech through the production voice detector and local recognizer,
 // then measures the preparation steps the speculation controller can request on this Mac.
-// Usage: cloudglide-speculation-bench [--json out.json] [--skip-launch] [--runs N]
+// Usage: cloudglide-speculation-bench [--json out.json] [--runs N] [--measure-launch [--launch-runs N]] [--launch-only]
+// --measure-launch briefly opens Chess, Dictionary and Font Book; instances already running are left alone.
 
 struct Scenario {
     let id: String
@@ -78,11 +79,9 @@ struct Noise {
     }
 }
 
-final class RecordingEffects: SpeculationEffects, @unchecked Sendable {
+struct RecordingEffects: SpeculationEffects {
     func resolveApplication(_ name: String) async -> Bool { true }
     func resolveHost(_ host: String) async -> Bool { true }
-    func launchHidden(_ name: String) async -> HiddenLaunchHandle? { nil }
-    func rollback(_ handle: HiddenLaunchHandle) async -> Bool { true }
 }
 
 struct UtteranceResult: Codable {
@@ -175,7 +174,7 @@ func replay(_ scenario: Scenario, stt: CohereSTTProvider, scratch: URL) async th
     let specReady = reused ? max(completion.atMs, candidate!.readyAtMs) : max(completion.atMs, specBusy) + finalMs
     let finalTranscript = reused ? candidate!.text : finalText
 
-    let controller = SpeculationController(policy: SpeculationPolicy(allowBackgroundLaunch: true), effects: RecordingEffects())
+    let controller = SpeculationController(effects: RecordingEffects())
     await controller.beginUtterance(1)
     var firstLead: Double?
     var firstCorrectLead: Double?
@@ -219,7 +218,6 @@ func replay(_ scenario: Scenario, stt: CohereSTTProvider, scratch: URL) async th
 
 // MARK: - Real preparation costs on this Mac
 
-
 @MainActor
 func waitUntil(_ timeoutMs: Double, _ condition: () -> Bool) async -> Bool {
     let t0 = MonotonicClock.nowMs()
@@ -242,72 +240,66 @@ struct LaunchSample: Codable {
     let hiddenLaunchMs: Double
     let windowsOnScreenWhileHidden: Int
     let activateAfterHiddenMs: Double
-    let rollbackTerminated: Bool
-    let rollbackMs: Double
 }
 
 @MainActor
-func terminateAndWait(_ bundleID: String) async {
-    for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) { app.terminate() }
-    _ = await waitUntil(5_000) { NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty }
+func isRunning(_ bundleID: String) -> Bool {
+    !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+}
+
+/// Terminates only the process this benchmark launched, never another instance of the app.
+@MainActor
+func terminateOwned(_ app: NSRunningApplication?) async {
+    guard let app else { return }
+    let pid = app.processIdentifier
+    app.terminate()
+    _ = await waitUntil(5_000) { NSRunningApplication(processIdentifier: pid) == nil }
     try? await Task.sleep(for: .milliseconds(600))
 }
 
+/// Research only: what a hidden prelaunch would save. The product never launches apps speculatively.
 @MainActor
 func measureLaunch(appName: String, runs: Int) async -> [LaunchSample] {
     guard let app = try? await InstalledApplicationIndex.shared.resolveFlexible(appName) else {
         print("skip \(appName): not installed"); return []
     }
-    guard NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).isEmpty else {
-        print("skip \(appName): already running, not touching the user's app"); return []
-    }
     let previous = NSWorkspace.shared.frontmostApplication
+    let visible = NSWorkspace.OpenConfiguration()
+    visible.activates = true
+    visible.addsToRecentItems = false
+    let hidden = NSWorkspace.OpenConfiguration()
+    hidden.activates = false
+    hidden.hides = true
+    hidden.addsToRecentItems = false
     var samples: [LaunchSample] = []
-    let prewarmer = SpeculativePrewarmer()
     for _ in 0..<runs {
-        let visible = NSWorkspace.OpenConfiguration()
-        visible.activates = true
-        visible.addsToRecentItems = false
+        guard !isRunning(app.bundleID) else { print("skip \(appName): a user instance is running"); break }
         let t0 = MonotonicClock.nowMs()
-        let running = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: visible)
-        _ = await waitUntil(5_000) { running?.isActive == true || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == app.bundleID }
-        let cold = MonotonicClock.nowMs() - t0
-        await terminateAndWait(app.bundleID)
+        let cold = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: visible)
+        _ = await waitUntil(5_000) { cold?.isActive == true || NSWorkspace.shared.frontmostApplication?.processIdentifier == cold?.processIdentifier }
+        let coldMs = MonotonicClock.nowMs() - t0
+        await terminateOwned(cold)
         previous?.activate()
 
-        let start1 = MonotonicClock.nowMs()
-        let handle = await prewarmer.launchHidden(appName)
-        let hiddenMs = MonotonicClock.nowMs() - start1
-        guard let handle else { print("hidden launch refused for \(appName)"); break }
-        _ = await waitUntil(3_000) { NSRunningApplication(processIdentifier: handle.pid)?.isFinishedLaunching == true }
-        try? await Task.sleep(for: .milliseconds(1200))
-        let windows = onScreenWindowCount(pid: handle.pid)
+        guard !isRunning(app.bundleID) else { print("skip \(appName): a user instance is running"); break }
         let t1 = MonotonicClock.nowMs()
-        let running2 = NSRunningApplication(processIdentifier: handle.pid)
-        running2?.unhide()
-        running2?.activate(options: [.activateAllWindows])
+        let prepared = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: hidden)
+        let hiddenMs = MonotonicClock.nowMs() - t1
+        guard let prepared else { break }
+        _ = await waitUntil(3_000) { prepared.isFinishedLaunching }
+        try? await Task.sleep(for: .milliseconds(1200))
+        let windows = onScreenWindowCount(pid: prepared.processIdentifier)
+        let t2 = MonotonicClock.nowMs()
+        prepared.unhide()
+        prepared.activate(options: [.activateAllWindows])
         _ = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: visible)
-        _ = await waitUntil(5_000) { running2?.isActive == true || NSWorkspace.shared.frontmostApplication?.processIdentifier == handle.pid }
-        let warm = MonotonicClock.nowMs() - t1
-        await terminateAndWait(app.bundleID)
+        _ = await waitUntil(5_000) { prepared.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == prepared.processIdentifier }
+        let warmMs = MonotonicClock.nowMs() - t2
+        await terminateOwned(prepared)
         previous?.activate()
 
-        let handle2 = await prewarmer.launchHidden(appName)
-        var terminated = false
-        var rollbackMs = Double.nan
-        if let handle2 {
-            _ = await waitUntil(3_000) { NSRunningApplication(processIdentifier: handle2.pid)?.isFinishedLaunching == true }
-            let probe = NSRunningApplication(processIdentifier: handle2.pid)
-            let state = "hidden=\(probe?.isHidden == true) active=\(probe?.isActive == true) finished=\(probe?.isFinishedLaunching == true)"
-            let t2 = MonotonicClock.nowMs()
-            let accepted = await prewarmer.rollback(handle2)
-            terminated = await waitUntil(5_000) { NSRunningApplication.runningApplications(withBundleIdentifier: handle2.bundleID).allSatisfy { $0.processIdentifier != handle2.pid } }
-            rollbackMs = MonotonicClock.nowMs() - t2
-            print("  rollback accepted=\(accepted) \(state)")
-        }
-        await terminateAndWait(app.bundleID)
-        samples.append(LaunchSample(app: appName, coldVisibleLaunchMs: cold, hiddenLaunchMs: hiddenMs, windowsOnScreenWhileHidden: windows, activateAfterHiddenMs: warm, rollbackTerminated: terminated, rollbackMs: rollbackMs))
-        print("  \(appName): cold \(fmt(cold)) ms, hidden \(fmt(hiddenMs)) ms (windows on screen \(windows)), activate prepared \(fmt(warm)) ms, rollback \(terminated ? "ok" : "FAILED") \(fmt(rollbackMs)) ms")
+        samples.append(LaunchSample(app: appName, coldVisibleLaunchMs: coldMs, hiddenLaunchMs: hiddenMs, windowsOnScreenWhileHidden: windows, activateAfterHiddenMs: warmMs))
+        print("  \(appName): launch \(fmt(coldMs)) ms, hidden prelaunch \(fmt(hiddenMs)) ms (windows on screen \(windows)), activate prelaunched \(fmt(warmMs)) ms")
     }
     return samples
 }
@@ -391,7 +383,7 @@ func main() async throws {
     }
 
     var launches: [LaunchSample] = []
-    if !CommandLine.arguments.contains("--skip-launch") {
+    if CommandLine.arguments.contains("--measure-launch") {
         let launchRuns = Int(flag("--launch-runs") ?? "3") ?? 3
         for name in ["Chess", "Dictionary", "Font Book"] {
             launches += await measureLaunch(appName: name, runs: launchRuns)
