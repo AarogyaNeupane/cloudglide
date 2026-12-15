@@ -771,6 +771,10 @@ public actor TurnEngine {
                 lastEmptyStepFrame = currentFrameSnapshot
                 if screenProgressed {
                     if waitingMs >= config.maxWaitPerTurnMs {
+                        if isCancelled(epoch: epoch) {
+                            cancelledTurns += 1
+                            return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                        }
                         return await stillWaitingResult(turnID: turnID, taskID: taskRecord.id, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                     }
                     stepWasWaiting = true
@@ -800,9 +804,13 @@ public actor TurnEngine {
             }
 
             // A step that only waits on a long-running operation spends the wait budget instead of the step budget.
-            if executableActions.allSatisfy({ $0.kind == .wait }) {
+            let plannedActions = decision.actions.prefix { $0.kind != .finish }
+            if !plannedActions.isEmpty && plannedActions.allSatisfy({ $0.kind == .wait }) {
                 if waitingMs >= config.maxWaitPerTurnMs {
-                    await streamState.cancelRunningAction()
+                    if isCancelled(epoch: epoch) {
+                        cancelledTurns += 1
+                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    }
                     return await stillWaitingResult(turnID: turnID, taskID: taskRecord.id, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
                 stepWasWaiting = true
@@ -876,6 +884,18 @@ public actor TurnEngine {
                         completedMutations.insert(fingerprint)
                     }
                     continue
+                }
+
+                var action = action
+                if stepWasWaiting && action.kind == .wait {
+                    let remainingMs = config.maxWaitPerTurnMs - waitingMs - (MonotonicClock.nowMs() - stepStartMs)
+                    if remainingMs <= 0 {
+                        break
+                    }
+                    let requestedMs = action.durationMs ?? 250
+                    if Double(requestedMs) > remainingMs {
+                        action = DesktopAction(id: action.id, kind: .wait, durationMs: max(1, Int(remainingMs)), reason: action.reason)
+                    }
                 }
 
                 // Prevent replaying already-completed mutations or spinning on unchanged screens
@@ -2126,6 +2146,7 @@ public actor TurnEngine {
             // Only speculatively dispatch the first reversible non-finish action while tokens stream.
             guard index == 0,
                   action.kind != .finish,
+                  action.kind != .wait,
                   action.kind != .annotate,
                   action.kind != .clearAnnotations,
                   !(await streamState.hasDispatchedAction()) else {
