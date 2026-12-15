@@ -1053,6 +1053,46 @@ public enum TurnEngineReliabilityTests {
         func releaseAllHeldInputs() async {}
     }
 
+    /// Returns scripted decisions after a per-call delay, like a slow model response.
+    private actor DelayedScriptedProvider: ModelProvider {
+        private let script: [(delayMs: UInt64, decision: ModelDecision)]
+        private(set) var callCount = 0
+
+        init(script: [(delayMs: UInt64, decision: ModelDecision)]) {
+            self.script = script
+        }
+
+        nonisolated var capabilities: ProviderCapabilities {
+            ProviderCapabilities(
+                providerID: "delayed-test-double",
+                displayName: "Delayed Test Double",
+                authMode: .testDouble,
+                streamingAudioInput: false,
+                streamingAudioOutput: false,
+                streamingVideoInput: false,
+                supportsImages: true,
+                supportsTools: true,
+                supportsStructuredOutput: true,
+                supportsCancellation: true,
+                recommendedPipeline: .cascadedBatch,
+                defaultModel: "scripted-1",
+                availableModels: ["scripted-1"],
+                notes: "Deterministic test double"
+            )
+        }
+
+        func healthCheck() async -> ProviderHealth {
+            ProviderHealth(providerID: capabilities.providerID, available: true, reason: "ok", capabilities: capabilities)
+        }
+
+        func decide(context: TurnContext) async throws -> ModelDecision {
+            callCount += 1
+            let entry = script[min(callCount - 1, script.count - 1)]
+            try await Task.sleep(nanoseconds: entry.delayMs * 1_000_000)
+            return entry.decision
+        }
+    }
+
     /// Streams each scripted decision's actions as chunks before returning it, like a live provider.
     private actor StreamingScriptedProvider: ModelProvider {
         private let decisions: [ModelDecision]
@@ -1373,6 +1413,30 @@ public enum TurnEngineReliabilityTests {
             try checkEqual(await desktop.executedActions.count, 1)
             let spoken = try await store.recentHistory(taskID: result.taskID, limit: 10).filter { $0.role == "assistant" }
             try checkEqual(spoken.count, 1, "The reply of a decision rejected by the exhausted budget must not be spoken or saved")
+        }
+
+        // Subcase H4: A decision that arrives after the budget ran out during the model call is not presented.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = LongExportDesktop(requiredTicks: .max)
+            let provider = DelayedScriptedProvider(script: [
+                (0, ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .wait, durationMs: 45, reason: "Wait")], needsVerification: true, done: false)),
+                (400, ModelDecision(spokenReply: "Done.", actions: [DesktopAction(kind: .wait, durationMs: 2_000, reason: "Wait")], needsVerification: false, done: true))
+            ])
+            let engine = TurnEngine(
+                provider: provider,
+                screen: desktop,
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 0, maxWaitPerTurnMs: 300, progressPollMs: 1)
+            )
+
+            let result = await engine.submitInstruction("Wait for the export")
+            try checkEqual(result.finalReply, TurnEngine.stillWaitingReply)
+            try checkEqual(await provider.callCount, 2)
+            try checkEqual(await desktop.executedActions.count, 1)
+            let spoken = try await store.recentHistory(taskID: result.taskID, limit: 10).filter { $0.role == "assistant" }
+            try check(spoken.isEmpty, "A decision rejected by the spent budget must not be spoken or saved")
         }
 
         // Subcase H3: A wait request longer than the executor honours does not spend the whole budget at once.

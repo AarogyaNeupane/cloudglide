@@ -701,6 +701,20 @@ public actor TurnEngine {
                 totalOutputTokens += usage.outputTokens
             }
 
+            // A step that only waits on a long-running operation spends the wait budget instead of the step budget.
+            let plannedActions = decision.actions.prefix { $0.kind != .finish }
+            if !plannedActions.isEmpty && plannedActions.allSatisfy({ $0.kind == .wait }) {
+                let remainingWaitMs = config.maxWaitPerTurnMs - waitingMs - (MonotonicClock.nowMs() - stepStartMs)
+                if waitBudgetExhausted || remainingWaitMs < Double(Self.minimumWaitMs) {
+                    if isCancelled(epoch: epoch) {
+                        cancelledTurns += 1
+                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    }
+                    return await stillWaitingResult(turnID: turnID, taskID: taskRecord.id, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                }
+                stepWasWaiting = true
+            }
+
             await emit(.modelDecision(decision, latencyMs: decideMs))
             stepsExecuted += 1
 
@@ -728,19 +742,6 @@ public actor TurnEngine {
             if !decision.annotations.isEmpty && alreadyStreamedAnnotations.count < decision.annotations.count {
                 let merged = alreadyStreamedAnnotations + Array(decision.annotations.dropFirst(alreadyStreamedAnnotations.count))
                 await emit(.annotationsUpdated(merged, display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
-            }
-
-            // A step that only waits on a long-running operation spends the wait budget instead of the step budget.
-            let plannedActions = decision.actions.prefix { $0.kind != .finish }
-            if !plannedActions.isEmpty && plannedActions.allSatisfy({ $0.kind == .wait }) {
-                if waitBudgetExhausted || waitingMs >= config.maxWaitPerTurnMs {
-                    if isCancelled(epoch: epoch) {
-                        cancelledTurns += 1
-                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
-                    }
-                    return await stillWaitingResult(turnID: turnID, taskID: taskRecord.id, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
-                }
-                stepWasWaiting = true
             }
 
             // Speak progressive reply immediately while preparing/acting (overlapping voice & action)
