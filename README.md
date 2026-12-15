@@ -13,9 +13,9 @@ A native macOS assistant for Apple Silicon that lets you control your Mac by voi
 ## Installation
 
 1. Download the Apple Silicon DMG from [the latest release](https://github.com/zqkra/cloudglide/releases/latest).
-2. Open the disk image and drag **Cloudglide.app** into **Applications**. Starting with 0.5.0, you can also open the app on the disk image and choose **Install and Open**. To replace an older copy, quit it first, then drag the new app to Applications.
+2. Open the disk image and drag **Cloudglide.app** into **Applications**. Starting with 0.6.0, you can also open the app on the disk image and choose **Install and Open**. To replace an older copy, quit it first, then drag the new app to Applications.
 3. Launch Cloudglide from Applications and complete setup.
-   - **Agent:** Confirm a compatible signed-in CLI detected on your Mac, or connect one manually (including an OpenAI API key stored in Keychain or a local Custom ACP binary).
+   - **Agent:** Use a detected subscription or choose **Configure manually** to connect an API key or local ACP agent.
    - **Permissions:** Grant Screen Recording, Accessibility, and Microphone access in System Settings.
    - **Voice:** Download **Cohere Transcribe 2 Nano** (default) or pick another supported local model. Voice models are downloaded on first run rather than bundled inside the DMG.
 
@@ -28,7 +28,7 @@ A native macOS assistant for Apple Silicon that lets you control your Mac by voi
 
 Cloudglide appears in the Dock while running. Click its icon to bring back the island. To leave only the menu bar icon, open **Settings → General → Hide Dock icon**. The menu bar also lets you restore it.
 
-Starting with 0.5.0, Cloudglide checks GitHub Releases at launch and every six hours. Choose **Check for Updates…** in the Cloudglide menu or **Settings → General** for an immediate check. Turn on **Install updates automatically** in General to opt in. It waits for two idle minutes, a closed editor and no active session. Updates must match the release checksum, signing team, bundle identifier and version. A read-only installation may require a manual update.
+Starting with 0.6.0, Cloudglide checks GitHub Releases at launch and every six hours. Choose **Check for Updates…** in the Cloudglide menu or **Settings → General** for an immediate check. Turn on **Install updates automatically** in General to opt in. It waits for two idle minutes, a closed editor and no active session. Updates must match the release checksum, signing team, bundle identifier and version. A read-only installation may require a manual update.
 
 ## Bring Your Own Subscriptions
 
@@ -41,8 +41,15 @@ Cloudglide checks standard macOS paths (`Homebrew`, `~/.local/bin`, `~/.opencode
 - **Antigravity** (`agy`)
 - **Cursor** (`cursor-agent`)
 - **Devin** (`devin`)
+- **OpenRouter**, **Anthropic** and **Gemini** (API keys with image-capable models)
 - **OpenAI API** (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gpt-4o-mini` via Keychain)
 - **Custom ACP** (any local ACP-compatible agent binary)
+
+### OpenRouter, Anthropic and Gemini
+
+Open **Settings → Agent**, find your provider, paste its API key and choose **Connect**. After the access check, Cloudglide saves the key in macOS Keychain. Choose a model from that row to switch agents. **Remove** deletes that provider's saved key. Each connection uses its own Keychain entry.
+
+These APIs can charge for use separately from a chat subscription. A successful key check does not guarantee access to every model. For a visual task, the selected provider receives a screenshot and context. OpenRouter may route the request to another model host.
 
 ### OpenCode Go
 
@@ -87,12 +94,14 @@ Requires macOS 14+ on Apple Silicon and Swift 6 (macOS 26 SDK for native Liquid 
 
 ```sh
 ./scripts/build-app.sh release
-./scripts/build-dmg.sh 0.5.0
+./scripts/build-dmg.sh 0.6.0
 codesign --verify --deep --strict dist/Cloudglide.app
-codesign --verify dist/Cloudglide-0.5.0-macos-arm64.dmg
+codesign --verify dist/Cloudglide-0.6.0-macos-arm64.dmg
 ```
 
-Run the test suite and environment check:
+For official distribution, set `CLOUDGLIDE_NOTARY_PROFILE` to an existing notarytool profile when building the DMG. Then run `./scripts/verify-release.sh 0.6.0`. This checks the checksum, bundle, Apple Silicon binary, Developer ID, secure timestamps, stapled ticket and Gatekeeper assessment. A local development build may fail these distribution checks.
+
+Run the test suite and environment check with
 
 ```sh
 swift run cloudglide-tests

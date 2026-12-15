@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Cloudglide"
-VERSION="${1:-0.5.0}"
+VERSION="${1:-0.6.0}"
 NOTARY_PROFILE="${CLOUDGLIDE_NOTARY_PROFILE:-}"
 
 DIST_DIR="$ROOT_DIR/dist"
