@@ -69,6 +69,35 @@ Observed measurements on Apple M4, macOS 27.0.1:
 - **End-to-end CLI visual annotation run (`cloudglide run --share-screen`)**: cold process launch + `ScreenCaptureKit` + `codex app-server` returned 1 blue `highlightBox` annotation and Spanish reply with 0 actions in **3,828 ms** (20,283 input / 173 output tokens).
 - **Automated suite (`swift run cloudglide-tests`)**: **38/38 passed, 0 failed**, including warm multi-turn reuse and cancellation tests for Codex, Claude and ACP persistent sessions.
 
+## Preparing while the user speaks (December 15, 2026)
+
+Partial transcripts already arrive about every 950 ms during speech. `SpeculationController` reads each one with `SpeculativeIntentPredictor`, a lexical matcher for an action verb plus a known app or site in Spanish or English. When the guess is confident enough it requests preparation that cannot change the screen:
+
+- **Installed apps:** `InstalledApplicationIndex` is refreshed (60 s TTL) and the spoken name is resolved, so the committed `openApp` skips the rescan.
+- **Websites:** the host is resolved through the system resolver. Its cache is shared with the browser that later opens the URL.
+
+Questions, negated or deferred requests ("no abras", "cuando termine"), abandoned requests ("never mind", "olvídalo") and self-corrections ("abre YouTube, no, mejor Spotify") are handled before matching. Every decision still comes from the model on the final transcript. Speculation never clicks, types, activates an app, opens a URL or sends anything to a provider.
+
+The voice detector also emits `endpointCandidate` after 200 ms of trailing silence. That clip is the exact prefix `utteranceCompleted` delivers if the speaker stays silent, because the detector keeps a 200 ms tail. The app transcribes it immediately and reuses the result only when the final clip is identical. If speech resumes, `endpointCandidateRevoked` discards it and the normal decode runs.
+
+A hidden prelaunch (`activates = false`, `hides = true`) is implemented but off by default, because the app's Dock icon appears. It needs two consistent partials at confidence 0.8 or higher. It never applies to a running app, a terminal, a credential manager or Cloudglide itself. It is terminated if the final transcript asks for something else, if new speech starts or if listening stops. The rollback only applies while the app owns no on-screen window and is not frontmost. That state comes from the window server, because `NSRunningApplication.isHidden` stays false for these launches.
+
+`defaults write dev.cloudglide.desktop speculativePrewarm -bool false` disables prediction and preparation. The early endpoint transcription stays on: it is deterministic and reuses only identical audio. `speculativeBackgroundLaunch -bool true` enables the hidden prelaunch.
+
+Measured on an Apple M4 with Cohere Transcribe 2 Nano Q8 on Metal, using `swift run -c release cloudglide-speculation-bench`. The corpus has 24 synthesized Spanish and English commands, each run 3 times, fed through the production detector in 10 ms frames.
+
+| Measure | Result |
+| --- | --- |
+| Final transcript ready after the endpoint, before → after | p50 44.9 ms → 0 ms, p95 77.5 ms → 0 ms (candidate reused 72/72) |
+| Correct target prepared before the final transcript | 48 of 57 utterances with a target (84%), median lead 791 ms, minimum 158 ms |
+| Preparation with a wrong target | 3 utterances per run with a superseded guess, 2 of 5 no-action utterances per run |
+| Predictor cost | 44 µs per transcript |
+| App index resolve, stale → prepared | 32–55 ms → 0.2–0.5 ms |
+| DNS for YouTube Studio, YouTube Music and Gmail, first → cached | 28–155 ms → 1–51 ms |
+| Open Chess, Dictionary or Font Book, normal launch → after hidden prelaunch | 68–209 ms → 11–23 ms, no window on screen while prelaunched, 9/9 rollbacks terminated |
+
+`say` speech has no hesitations, and real users will revoke more candidates. Each revocation costs one extra local decode (about 40 ms of GPU time) that the final decode does not wait on. Two scenarios with a 300–350 ms pause were split into two utterances by the existing 420 ms endpoint. That is existing behavior. This measurement does not cover microphone capture or model inference.
+
 ## Design references and limits
 
 [OpenAI's public Skydive description](https://openai.com/index/meet-skydive/) describes continuous model-side video and audio. Cloudglide currently overlaps local capture, speech segmentation and desktop input. Its subscription adapters make discrete model calls. A paused speaker may still be interpreted as finishing an instruction. Some applications expose little AX data. A remote step can take several seconds. The next useful benchmarks are real microphone-to-action timing, multi-display intervention tests and a provider with declared native continuous input.
