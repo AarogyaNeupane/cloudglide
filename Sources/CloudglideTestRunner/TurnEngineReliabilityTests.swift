@@ -172,6 +172,7 @@ public enum TurnEngineReliabilityTests {
         try await testDoneFalseWithExecutedActionContinuesInsteadOfSucceedingEarly()
         try await testOneStepVerifiedSemanticsAndAnnotationPrefixPreserved()
         try testDecisionPromptInstructionsOutcomeRenderingAndInvalidActionGuard()
+        try await testLongRunningOperationKeepsWaitingUntilVerified()
     }
 
     // MARK: - 1. Empty Actions with done: false
@@ -985,5 +986,269 @@ public enum TurnEngineReliabilityTests {
             threwInvalid = true
         }
         try check(threwInvalid, "Decision with only unrecognized action kinds must throw invalidResponse")
+    }
+
+    // MARK: - 9. Long-Running Operations Keep Waiting Until Verified
+
+    /// Simulates an app export that runs for `durationMs` after the Export click.
+    /// While it runs the screen is visually static (same perceptual hash, title and accessibility summary),
+    /// unless `reportsProgress` is set, in which case only the accessibility progress text advances.
+    private actor LongExportDesktop: ScreenCaptureProvider, DesktopToolExecutor {
+        private let durationMs: Double
+        private let reportsProgress: Bool
+        private var exportStartedMs: Double?
+        private var seq: UInt64 = 1
+        private(set) var executedKinds: [DesktopActionKind] = []
+        let display = makeDisplay()
+
+        init(durationMs: Double, reportsProgress: Bool = false) {
+            self.durationMs = durationMs
+            self.reportsProgress = reportsProgress
+        }
+
+        func finishExportNow() {
+            exportStartedMs = MonotonicClock.nowMs() - durationMs
+        }
+
+        private func frame() -> ScreenFrame {
+            seq += 1
+            let axSummary: String
+            let hash: UInt64
+            if let started = exportStartedMs {
+                let elapsed = MonotonicClock.nowMs() - started
+                if elapsed >= durationMs {
+                    axSummary = "Export complete"
+                    hash = 0xFFFF_FFFF_0000_0000
+                } else {
+                    axSummary = reportsProgress ? "Exporting \(Int(elapsed * 100 / durationMs))%" : "Exporting"
+                    hash = 0x0F0F_0F0F_0F0F_0F0F
+                }
+            } else {
+                axSummary = "Export button"
+                hash = 0x00FF_00FF_00FF_00FF
+            }
+            return makeFrame(seq: seq, hash: hash, app: "Final Cut Pro", bundleID: "com.apple.FinalCut", windowTitle: "Project", axSummary: axSummary, display: display)
+        }
+
+        func latestFrame() async throws -> ScreenFrame { frame() }
+        func captureFreshFrame() async throws -> ScreenFrame { frame() }
+        nonisolated func currentDisplayTopology() async -> [DisplayDescriptor] { [makeDisplay()] }
+
+        func execute(action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> ActionOutcome {
+            executedKinds.append(action.kind)
+            if action.kind == .click, exportStartedMs == nil {
+                exportStartedMs = MonotonicClock.nowMs()
+            }
+            if action.kind == .wait {
+                try await Task.sleep(nanoseconds: UInt64(action.durationMs ?? 0) * 1_000_000)
+            }
+            return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "Executed \(action.kind.rawValue)", durationMs: 1)
+        }
+
+        func releaseAllHeldInputs() async {}
+    }
+
+    /// Model double that behaves like a well-prompted model during a long export:
+    /// clicks Export, then keeps waiting (explicit `wait` or empty re-observation) until the screen confirms completion.
+    private actor ExportWatchingProvider: ModelProvider {
+        enum Style { case explicitWait, emptyReobserve }
+        private let style: Style
+        private let waitMs: Int
+        private(set) var callCount = 0
+
+        init(style: Style, waitMs: Int = 40) {
+            self.style = style
+            self.waitMs = waitMs
+        }
+
+        nonisolated var capabilities: ProviderCapabilities {
+            ProviderCapabilities(
+                providerID: "export-watching-double",
+                displayName: "Export Watching Double",
+                authMode: .testDouble,
+                streamingAudioInput: false,
+                streamingAudioOutput: false,
+                streamingVideoInput: false,
+                supportsImages: true,
+                supportsTools: true,
+                supportsStructuredOutput: true,
+                supportsCancellation: true,
+                recommendedPipeline: .cascadedBatch,
+                defaultModel: "scripted-1",
+                availableModels: ["scripted-1"],
+                notes: "Deterministic test double"
+            )
+        }
+
+        func healthCheck() async -> ProviderHealth {
+            ProviderHealth(providerID: capabilities.providerID, available: true, reason: "ok", capabilities: capabilities)
+        }
+
+        func decide(context: TurnContext) async throws -> ModelDecision {
+            callCount += 1
+            let ax = context.frame.axSummary
+            if ax == "Export complete" {
+                return ModelDecision(spokenReply: "Export finished.", actions: [], needsVerification: false, done: true)
+            }
+            if ax.hasPrefix("Exporting") {
+                switch style {
+                case .explicitWait:
+                    return ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .wait, durationMs: waitMs, reason: "Wait for export")], needsVerification: true, done: false)
+                case .emptyReobserve:
+                    return ModelDecision(spokenReply: "", actions: [], needsVerification: true, done: false)
+                }
+            }
+            return ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .click, x: 600, y: 400, reason: "Click Export")], needsVerification: true, done: false)
+        }
+    }
+
+    private static func testLongRunningOperationKeepsWaitingUntilVerified() async throws {
+        // Subcase A: Repeated `wait` on a static "Exporting" screen is progress, not a duplicate loop,
+        // and does not consume the action step budget.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = LongExportDesktop(durationMs: 600)
+            let provider = ExportWatchingProvider(style: .explicitWait)
+            let engine = TurnEngine(
+                provider: provider,
+                screen: desktop,
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 4, verificationSettleMs: 0, maxWaitPerTurnMs: 10_000, progressPollMs: 40)
+            )
+
+            let result = await engine.submitInstruction("Export the video")
+            try check(result.succeeded, "Long export must verify once it completes, got: \(result.finalReply)")
+            try checkEqual(result.finalReply, "Export finished.")
+            let kinds = await desktop.executedKinds
+            try checkEqual(kinds.filter { $0 == .click }.count, 1, "Export must be clicked exactly once")
+            try check(kinds.filter { $0 == .wait }.count >= 4, "Engine must keep waiting past the duplicate and step bounds")
+            try check(result.stepsExecuted > 4, "Wait-only steps must not consume maxStepsPerTurn")
+            try checkEqual(try await store.getTask(id: result.taskID)?.state, "completed")
+        }
+
+        // Subcase B: Model re-observes with empty actions while the export progress advances.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = LongExportDesktop(durationMs: 500, reportsProgress: true)
+            let provider = ExportWatchingProvider(style: .emptyReobserve)
+            let engine = TurnEngine(
+                provider: provider,
+                screen: desktop,
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 4, verificationSettleMs: 0, maxWaitPerTurnMs: 10_000, progressPollMs: 40)
+            )
+
+            let result = await engine.submitInstruction("Export the video")
+            try check(result.succeeded, "Visible progress must keep the turn re-observing until completion, got: \(result.finalReply)")
+            try checkEqual(result.finalReply, "Export finished.")
+            try checkEqual(await desktop.executedKinds, [.click])
+            try check(result.stepsExecuted > 4, "Progress re-observation must not consume maxStepsPerTurn")
+        }
+
+        // Subcase C: Empty re-observation on a static screen stays bounded at 2 consecutive empty steps.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = LongExportDesktop(durationMs: 60_000)
+            let provider = ExportWatchingProvider(style: .emptyReobserve)
+            let engine = TurnEngine(
+                provider: provider,
+                screen: desktop,
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 6, verificationSettleMs: 0, maxWaitPerTurnMs: 10_000, progressPollMs: 40)
+            )
+
+            let result = await engine.submitInstruction("Export the video")
+            try check(!result.succeeded)
+            try checkEqual(result.stepsExecuted, 3, "1 click + 2 empty re-observations on an unchanged screen")
+        }
+
+        // Subcase D: An operation that outlasts the wait budget ends with a resumable still-waiting reply
+        // instead of "Could not verify", and "continue" resumes the same task to verified completion.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = LongExportDesktop(durationMs: 60_000)
+            let provider = ExportWatchingProvider(style: .explicitWait)
+            let engine = TurnEngine(
+                provider: provider,
+                screen: desktop,
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 4, verificationSettleMs: 0, maxWaitPerTurnMs: 300, progressPollMs: 40)
+            )
+
+            let t0 = MonotonicClock.nowMs()
+            let first = await engine.submitInstruction("Export the video")
+            let elapsed = MonotonicClock.nowMs() - t0
+            try check(!first.succeeded)
+            try check(!first.cancelled)
+            try checkEqual(first.finalReply, TurnEngine.stillWaitingReply)
+            try check(elapsed < 3_000, "Wait budget must bound the turn, took \(elapsed) ms")
+            try checkEqual(try await store.getTask(id: first.taskID)?.state, "active", "Timed-out wait must keep the task resumable")
+
+            await desktop.finishExportNow()
+            let resumed = await engine.submitInstruction("continue")
+            try check(resumed.succeeded, "Continue must resume and verify the export, got: \(resumed.finalReply)")
+            try checkEqual(resumed.taskID, first.taskID)
+            try checkEqual(await desktop.executedKinds.filter { $0 == .click }.count, 1, "Resuming must not click Export again")
+        }
+
+        // Subcase E: Interleaved waits must not reset the repeat bound of scrolls on an unchanged screen.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let initial = makeFrame(seq: 1, app: "Safari", bundleID: "com.apple.Safari", windowTitle: "Feed", axSummary: "Row 1")
+            let state = ReactiveScreenAndDesktop(initialFrame: initial)
+            let scroll = DesktopAction(kind: .scroll, x: 400, y: 400, deltaY: -300, reason: "Scroll down")
+            let provider = RecordingContextProvider(decisions: [
+                ModelDecision(spokenReply: "", actions: [scroll], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .wait, durationMs: 1, reason: "Wait")], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [scroll], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [scroll], needsVerification: true, done: false)
+            ])
+            let engine = TurnEngine(
+                provider: provider,
+                screen: ScreenAdapter(state: state, topology: [initial.display]),
+                desktop: DesktopAdapter(state: state),
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 8, verificationSettleMs: 0, maxWaitPerTurnMs: 10_000, progressPollMs: 1)
+            )
+
+            let result = await engine.submitInstruction("Scroll to bottom")
+            try check(!result.succeeded)
+            let scrolls = await state.executedActions.filter { $0.action.kind == .scroll }.count
+            try checkEqual(scrolls, 1, "A wait between scrolls must not let a scroll repeat on an unchanged screen")
+        }
+
+        // Subcase F: Exhausting the action step budget reports a resumable step-limit reply, not "Could not verify".
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let initial = makeFrame(seq: 1)
+            let state = ReactiveScreenAndDesktop(initialFrame: initial) { action, current in
+                makeFrame(seq: current.sequence + 1, hash: current.perceptualHash &+ 0x0101_0101_0101_0101, windowTitle: action.text ?? "")
+            }
+            let provider = RecordingContextProvider(decisions: (0..<6).map { index in
+                ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .typeText, text: "line \(index)", reason: "Type")], needsVerification: true, done: false)
+            })
+            let engine = TurnEngine(
+                provider: provider,
+                screen: ScreenAdapter(state: state, topology: [initial.display]),
+                desktop: DesktopAdapter(state: state),
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 0)
+            )
+
+            let result = await engine.submitInstruction("Type six lines")
+            try check(!result.succeeded)
+            try checkEqual(result.stepsExecuted, 3)
+            try checkEqual(result.finalReply, TurnEngine.stepLimitReply)
+            try checkEqual(try await store.getTask(id: result.taskID)?.state, "active")
+        }
+
+        // Subcase G: The decision prompt tells the model to keep waiting on long-running operations.
+        let systemPrompt = DecisionPrompt.buildSystemInstructions()
+        try check(systemPrompt.contains("long-running operation"), "System instructions must cover long-running operations")
+        try check(!systemPrompt.contains("\u{2014}"), "System instructions must not contain em dashes")
     }
 }
