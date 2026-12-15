@@ -1,15 +1,61 @@
-import SwiftUI
+import Combine
+import CryptoKit
+import Darwin
 import MetalKit
+import SwiftUI
+
+/// Mirrors the Metal constant buffer. The two arrays begin at bytes 0 and 112
+/// and the final eight bytes round the stride up to 176 (16-byte alignment).
+struct StrokeUniforms {
+    private(set) var strokes: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+                               SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) =
+        (.zero, .zero, .zero, .zero, .zero, .zero, .zero)
+    private(set) var directions: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>,
+                                  SIMD2<Float>, SIMD2<Float>, SIMD2<Float>) =
+        (.zero, .zero, .zero, .zero, .zero, .zero, .zero)
+    let padding: SIMD2<Float> = .zero
+
+    mutating func setStroke(_ stroke: SIMD4<Float>, direction: SIMD2<Float>, at index: Int) {
+        switch index {
+        case 0: (strokes.0, directions.0) = (stroke, direction)
+        case 1: (strokes.1, directions.1) = (stroke, direction)
+        case 2: (strokes.2, directions.2) = (stroke, direction)
+        case 3: (strokes.3, directions.3) = (stroke, direction)
+        case 4: (strokes.4, directions.4) = (stroke, direction)
+        case 5: (strokes.5, directions.5) = (stroke, direction)
+        case 6: (strokes.6, directions.6) = (stroke, direction)
+        default: preconditionFailure("Invalid stroke index")
+        }
+    }
+
+    func stroke(at index: Int) -> SIMD4<Float> {
+        switch index {
+        case 0: strokes.0
+        case 1: strokes.1
+        case 2: strokes.2
+        case 3: strokes.3
+        case 4: strokes.4
+        case 5: strokes.5
+        case 6: strokes.6
+        default: preconditionFailure("Invalid stroke index")
+        }
+    }
+}
 
 /// Local points in a fixed viewport. A split pair needs horizontal clearance
 /// before it can close its vertical gap. The same path runs backwards on stop.
 struct MarkFrame {
     static let size = CGSize(width: 64, height: 64)
-    private(set) var strokes: [SIMD4<Float>] = []
+    private(set) var strokeUniforms = StrokeUniforms()
     private(set) var axes = SIMD8<Float>.zero
     let material: SIMD4<Float>
 
     static let spacing = 2 * Double.pi / 7
+    private static let quietLengths = [5.0, 7.5, 11, 14, 11, 7.5, 5.0]
+    private static let turns = GlideMark.strokes.indices.map { index in
+        let angle = Double(index - 3) * spacing
+        return (angle: angle, sine: sin(angle), cosine: cos(angle))
+    }
     fileprivate static let rearRadius = 2.2
     fileprivate static let radiusGain = 1.0
 
@@ -22,51 +68,56 @@ struct MarkFrame {
         let scale = 0.29 + 0.005 * lift + 0.012 * emphasis
         let angle = GlideMark.tilt * (1 - open) * .pi / 180
         let c = cos(angle), s = sin(angle)
+        let spread = open * (2 - open)
+        let close = max(0, (open - 0.32) / 0.68)
+        let align = close * close * (3 - 2 * close)
+        let radius = (15 * scale * (1 - open) + 5 * open) / 2
+        let orbit = 20 + 1.1 * sin(1.7 * phase)
+        let spin = rotation * fold
+        let cosSpin = cos(spin), sinSpin = sin(spin)
+        let sway = 0.14 * sin(0.7 * phase)
+        func mix(_ from: Double, _ to: Double) -> Double { from + (to - from) * fold }
         material = SIMD4(Float(phase), Float(fold), Float(energy), Float(emphasis))
-        strokes.reserveCapacity(7)
         for (index, piece) in GlideMark.strokes.enumerated() {
             let (x, y, height) = piece
             let column = Double(index - 3)
             let distance = abs(column)
             let voice = min(1, max(0, signal.samples[index]))
-            let spread = open * (2 - open)
-            let close = max(0, (open - 0.32) / 0.68)
-            let align = close * close * (3 - 2 * close)
             let dx = (x + 7.5 - 50) * scale
             let dy = (y + height / 2 - 50) * scale
             let offset = dx + (column * 7.5 - dx) * spread
             // Keep the baseline level even as the envelope changes.
             let center = dy * (1 - align)
-            let radius = (15 * scale * (1 - open) + 5 * open) / 2
-            let quiet = [5.0, 7.5, 11, 14, 11, 7.5, 5.0][index]
+            let quiet = Self.quietLengths[index]
             let length = quiet + (28 - distance * 5.5 - quiet) * voice
             let extent = max(0, (height * scale * (1 - align) + length * align) / 2 - radius)
             // Bend the row into an arc before closing the two outside lanes.
             // Rotate the whole arc so opposite strokes never trade places.
-            let turn = column * Self.spacing
-            let spin = rotation * fold
-            let azimuth = turn + spin - .pi / 2
-            let depth = (1 + sin(azimuth)) / 2
-            let orbit = 20 + 1.1 * sin(1.7 * phase)
+            let turn = Self.turns[index]
+            let azimuth = turn.angle + spin - .pi / 2
+            let sinAzimuth = turn.sine * sinSpin - turn.cosine * cosSpin
+            let cosAzimuth = turn.sine * cosSpin + turn.cosine * sinSpin
+            let depth = (1 + sinAzimuth) / 2
             let startX = offset * c - center * s
             let startY = offset * s + center * c
-            func mix(_ from: Double, _ to: Double) -> Double { from + (to - from) * fold }
-            let arcX = mix(startX, orbit * sin(turn))
-            let arcY = mix(startY, -orbit * cos(turn))
-            let projectedY = 16.8 * sin(azimuth) + 1.5 * sin(2 * azimuth + 0.9 * phase) + 2 * cos(azimuth)
-            let px = arcX * cos(spin) - arcY * sin(spin)
-            let py = arcX * sin(spin) + arcY * cos(spin) + fold * (projectedY - orbit * sin(azimuth))
+            let arcX = mix(startX, orbit * turn.sine)
+            let arcY = mix(startY, -orbit * turn.cosine)
+            let projectedY = 16.8 * sinAzimuth + 1.5 * sin(2 * azimuth + 0.9 * phase) + 2 * cosAzimuth
+            let px = arcX * cosSpin - arcY * sinSpin
+            let py = arcX * sinSpin + arcY * cosSpin + fold * (projectedY - orbit * sinAzimuth)
             let halfLength = 2.7 + 2.6 * depth + 1.1 * sin(2 * azimuth - 1.5 * phase)
             let petalRadius = Self.rearRadius + Self.radiusGain * depth
-            axes[index] = Float(mix(angle, turn + 0.14 * sin(0.7 * phase)) + spin)
-            strokes.append(SIMD4(Float(px), Float(py), Float(mix(extent, halfLength)),
-                                 Float(mix(radius, petalRadius))))
+            let axis = Float(mix(angle, turn.angle + sway) + spin)
+            axes[index] = axis
+            let stroke = SIMD4(Float(px), Float(py), Float(mix(extent, halfLength)), Float(mix(radius, petalRadius)))
+            strokeUniforms.setStroke(stroke, direction: SIMD2(-sin(axis), cos(axis)), at: index)
         }
     }
 
     func path() -> Path {
         var path = Path()
-        for (index, stroke) in strokes.enumerated() {
+        for index in GlideMark.strokes.indices {
+            let stroke = strokeUniforms.stroke(at: index)
             let radius = CGFloat(stroke.w), length = CGFloat(stroke.z)
             let rect = CGRect(x: -radius, y: -length - radius, width: 2 * radius, height: 2 * (length + radius))
             let transform = CGAffineTransform(translationX: 32 + CGFloat(stroke.x), y: 32 + CGFloat(stroke.y))
@@ -77,6 +128,7 @@ struct MarkFrame {
     }
 }
 
+@MainActor
 struct ListeningForm: View, Animatable {
     nonisolated var unfolding: Double
     nonisolated var signal: GlideSignal
@@ -86,6 +138,11 @@ struct ListeningForm: View, Animatable {
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @Environment(\.colorSchemeContrast) private var contrast
     @StateObject private var film = FilmState()
+
+    nonisolated static func targetFrameRate(idle: Bool, reducedMotion: Bool, lowPowerMode: Bool, displayMaxFPS: Int) -> Int {
+        if reducedMotion || (idle && lowPowerMode) { return 0 }
+        return idle ? 8 : max(60, displayMaxFPS)
+    }
 
     nonisolated var animatableData: AnimatablePair<AnimatablePair<Double, Double>, AnimatablePair<Double, GlideSignal>> {
         get { .init(.init(unfolding, emphasis), .init(bloom, signal)) }
@@ -99,14 +156,21 @@ struct ListeningForm: View, Animatable {
             if let renderer = film.renderer, !solid {
                 FilmView(renderer: renderer, inputs: inputs, film: film)
             } else {
-                TimelineView(.animation(minimumInterval: inputs.idle ? 1/20 : nil, paused: reduced)) { tick in
+                TimelineView(.animation(minimumInterval: inputs.idle ? 1.0 / 8.0 : nil,
+                                        paused: reduced || (inputs.idle && film.lowPowerMode))) { tick in
                     let (frame, origin) = inputs.frame(at: tick.date, laneOrigin: film.laneOrigin)
-                    frame.path().fill(.white)
-                        .overlay(frame.path().stroke(Color(red: 0.19, green: 0.30, blue: 0.48),
-                                                     lineWidth: bloom * (solid ? 1 : 0.65)))
+                    let path = frame.path()
+                    path.fill(.white)
+                        .overlay(path.stroke(Color(red: 0.19, green: 0.30, blue: 0.48),
+                                             lineWidth: bloom * (solid ? 1 : 0.65)))
                         .onChange(of: origin, initial: true) { _, origin in
                             if let origin { film.laneOrigin = origin }
                         }
+                }
+                .onAppear { film.lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled }
+                .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+                    .receive(on: DispatchQueue.main)) { _ in
+                    film.lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
                 }
             }
         }
@@ -119,10 +183,11 @@ struct ListeningForm: View, Animatable {
 
 @MainActor private final class FilmState: ObservableObject {
     @Published var renderer: FilmRenderer?
+    @Published var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     var laneOrigin: Double?
 }
 
-private struct FilmInputs {
+private struct FilmInputs: Equatable {
     let unfolding: Double
     let signal: GlideSignal
     let emphasis: Double
@@ -154,15 +219,67 @@ private final class FilmRenderer: @unchecked Sendable {
     let pipeline: any MTLRenderPipelineState
 
     private init?() throws {
-        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
+        guard let device = MTLCreateSystemDefaultDevice() ?? MTLCopyAllDevices().first,
+              let queue = device.makeCommandQueue() else { return nil }
         self.device = device
         self.queue = queue
-        let library = try device.makeLibrary(source: Self.source, options: nil)
+        let options = MTLCompileOptions()
+        options.fastMathEnabled = true
+        let library = try device.makeLibrary(source: Self.source, options: options)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "filmVertex")
         descriptor.fragmentFunction = library.makeFunction(name: "filmInk")
         descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        let cache = try? PipelineCache(device: device)
+        if let archive = cache?.load(device: device) {
+            descriptor.binaryArchives = [archive]
+            if let cached = try? device.makeRenderPipelineState(
+                descriptor: descriptor, options: .failOnBinaryArchiveMiss, reflection: nil
+            ) {
+                pipeline = cached
+                return
+            }
+            // A readable archive may still be incompatible with the current driver.
+            descriptor.binaryArchives = nil
+        }
         pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        try? cache?.store(descriptor, device: device)
+    }
+
+    private struct PipelineCache {
+        let archiveURL: URL
+        let keyURL: URL
+        let key: String
+
+        init(device: any MTLDevice) throws {
+            let files = FileManager.default
+            let caches = try files.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let directory = caches.appendingPathComponent("dev.cloudglide.desktop/metal", isDirectory: true)
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            archiveURL = directory.appendingPathComponent("listening-form.metallib.archive")
+            keyURL = archiveURL.appendingPathExtension("key")
+            let identity = FilmRenderer.source + device.name + ProcessInfo.processInfo.operatingSystemVersionString
+            key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+
+        func load(device: any MTLDevice) -> (any MTLBinaryArchive)? {
+            guard FileManager.default.fileExists(atPath: archiveURL.path),
+                  (try? String(contentsOf: keyURL, encoding: .utf8)) == key else { return nil }
+            let descriptor = MTLBinaryArchiveDescriptor()
+            descriptor.url = archiveURL
+            return try? device.makeBinaryArchive(descriptor: descriptor)
+        }
+
+        func store(_ descriptor: MTLRenderPipelineDescriptor, device: any MTLDevice) throws {
+            let archive = try device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor())
+            try archive.addRenderPipelineFunctions(descriptor: descriptor)
+            let temporary = archiveURL.appendingPathExtension(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try archive.serialize(to: temporary)
+            // Same-directory rename atomically installs both new and replacement archives.
+            guard Darwin.rename(temporary.path, archiveURL.path) == 0 else { return }
+            try key.write(to: keyURL, atomically: true, encoding: .utf8)
+        }
     }
 
     @MainActor func draw(_ frame: MarkFrame, in view: MTKView) {
@@ -171,11 +288,8 @@ private final class FilmRenderer: @unchecked Sendable {
         encoder.setRenderPipelineState(pipeline)
         var material = frame.material
         encoder.setFragmentBytes(&material, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-        frame.strokes.withUnsafeBytes { bytes in
-            if let address = bytes.baseAddress { encoder.setFragmentBytes(address, length: bytes.count, index: 1) }
-        }
-        var axes = frame.axes
-        encoder.setFragmentBytes(&axes, length: MemoryLayout<SIMD8<Float>>.stride, index: 2)
+        var strokeUniforms = frame.strokeUniforms
+        encoder.setFragmentBytes(&strokeUniforms, length: MemoryLayout<StrokeUniforms>.stride, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         buffer.present(drawable)
@@ -186,24 +300,34 @@ private final class FilmRenderer: @unchecked Sendable {
     #include <metal_stdlib>
     using namespace metal;
     struct Vertex { float4 position [[position]]; float2 point; };
+    struct StrokeUniforms {
+        float4 strokes[7];
+        float2 directions[7];
+        float2 _pad;
+    };
 
     vertex Vertex filmVertex(uint id [[vertex_id]]) {
         float2 p = float2(id == 1 ? 3 : -1, id == 2 ? 3 : -1);
         return {float4(p, 0, 1), p * float2(32, -32)};
     }
 
-    fragment float4 filmInk(Vertex v [[stage_in]], constant float4 &material [[buffer(0)]],
-                            constant float4 *strokes [[buffer(1)]], constant float *angles [[buffer(2)]]) {
-        float fold = material.y;
-        float t = material.x, voice = material.z, activity = material.w;
+    // Keep each time offset in [-pi, pi] before the half conversion so that
+    // even the fastest oscillation keeps moving smoothly late in the cycle.
+    inline half wrappedPhase(float radians) {
+        constexpr float tau = 6.28318530718f;
+        return half(radians - tau * round(radians / tau));
+    }
+
+    fragment half4 filmInk(Vertex v [[stage_in]], constant float4 &material [[buffer(0)]],
+                           constant StrokeUniforms &uniforms [[buffer(1)]]) {
         float d = 50;
         float2 local = 0;
         float radius = 1;
         float2 center = 0;
         for (int i = 0; i < 7; ++i) {
-            float4 stroke = strokes[i];
+            float4 stroke = uniforms.strokes[i];
             float2 q = v.point - stroke.xy;
-            float2 axis = float2(-sin(angles[i]), cos(angles[i]));
+            float2 axis = uniforms.directions[i];
             float along = dot(q, axis);
             float sdf = length(q - axis * clamp(along, -stroke.z, stroke.z)) - stroke.w;
             if (sdf < d) {
@@ -214,34 +338,38 @@ private final class FilmRenderer: @unchecked Sendable {
             }
         }
         float aa = max(0.001f, 0.82f * length(float2(dfdx(d), dfdy(d))));
-        float alpha = 1.0 - smoothstep(-aa, aa, d);
-        if (alpha == 0) return 0;
+        half alpha = half(1.0f - smoothstep(-aa, aa, d));
+        if (alpha <= 0.0h) return half4(0.0h);
         // A low-frequency warped field shared across all seven pieces.
-        float2 uv = v.point * .078;
-        uv.y += .42 * sin(uv.x * 2.4 + t * .7) + voice * .17;
-        uv.x += .34 * cos(uv.y * 2.7 - t * .5);
-        float band = uv.x * 1.6 + uv.y * 2.2 + .8 * cos(uv.x * 2.1 + t * .6) - t * .8;
-        float3 tint = .5 + .5 * cos(band + float3(0, 2.0, 4.0));
-        float3 porcelain = float3(1, .977, .945);
-        float3 film = float3(.70, .67, .71) + tint * float3(.35, .31, .26);
-        float wash = smoothstep(-1.0, .86, sin(uv.y * 2.3 + uv.x - t * .5));
-        float3 color = mix(porcelain, film, .12 + .38 * wash + .12 * activity + .25 * voice);
-        if (fold > 0) {
-            float depth = saturate((radius - \(MarkFrame.rearRadius)) / \(MarkFrame.radiusGain));
-            float azimuth = atan2(center.y, center.x);
-            float wave = .5 + .5 * cos(azimuth - 2.3 * t);
-            float travel = local.x + .25 * local.y + .36 * sin(azimuth - 1.6 * t);
-            float glint = exp(-12 * travel * travel);
-            float3 ice = mix(float3(.50,.68,.93), float3(.81,.91,1), depth);
-            float3 pearl = mix(ice, float3(1,.965,.99), .22 + .22 * wave - .21 * local.y);
-            pearl = mix(pearl, float3(1), .83 * glint);
+        float t = material.x;
+        half fold = half(material.y), voice = half(material.z), activity = half(material.w);
+        half drift = wrappedPhase(t * .5f);
+        half2 uv = half2(v.point) * .078h;
+        uv.y += .42h * sin(uv.x * 2.4h + wrappedPhase(t * .7f)) + voice * .17h;
+        uv.x += .34h * cos(uv.y * 2.7h - drift);
+        half band = uv.x * 1.6h + uv.y * 2.2h + .8h * cos(uv.x * 2.1h + wrappedPhase(t * .6f)) - wrappedPhase(t * .8f);
+        half3 tint = .5h + .5h * cos(band + half3(0.0h, 2.0h, 4.0h));
+        half3 porcelain = half3(1.0h, .977h, .945h);
+        half3 film = half3(.70h, .67h, .71h) + tint * half3(.35h, .31h, .26h);
+        half wash = smoothstep(-1.0h, .86h, sin(uv.y * 2.3h + uv.x - drift));
+        half3 color = mix(porcelain, film, .12h + .38h * wash + .12h * activity + .25h * voice);
+        if (fold > 0.0h) {
+            half depth = saturate((half(radius) - \(MarkFrame.rearRadius)h) / \(MarkFrame.radiusGain)h);
+            half azimuth = atan2(half(center.y), half(center.x));
+            half wave = .5h + .5h * cos(azimuth - wrappedPhase(2.3f * t));
+            half2 coords = half2(local);
+            half travel = coords.x + .25h * coords.y + .36h * sin(azimuth - wrappedPhase(1.6f * t));
+            half glint = exp(-12.0h * travel * travel);
+            half3 ice = mix(half3(.50h, .68h, .93h), half3(.81h, .91h, 1.0h), depth);
+            half3 pearl = mix(ice, half3(1.0h, .965h, .99h), .22h + .22h * wave - .21h * coords.y);
+            pearl = mix(pearl, half3(1.0h), .83h * glint);
             // A cool, narrow rim stays inside the capsule on bright wallpaper.
-            float rim = smoothstep(-1.05, -.05, d);
-            pearl = mix(pearl, float3(.19,.31,.52), .79 * rim);
-            color = mix(color, pearl, smoothstep(.1,.94,fold));
-            alpha *= 1 - fold * (.29 * (1 - depth) + .09 * (1 - wave));
+            half rim = smoothstep(-1.05h, -.05h, half(d));
+            pearl = mix(pearl, half3(.19h, .31h, .52h), .79h * rim);
+            color = mix(color, pearl, smoothstep(.1h, .94h, fold));
+            alpha *= 1.0h - fold * (.29h * (1.0h - depth) + .09h * (1.0h - wave));
         }
-        return float4(saturate(color) * alpha, alpha);
+        return half4(saturate(color) * alpha, alpha);
     }
     """
 }
@@ -269,7 +397,9 @@ private struct FilmView: NSViewRepresentable {
 
     final class Surface: MTKView, MTKViewDelegate {
         var configuration: FilmView? {
-            didSet { updatePlayback() }
+            didSet {
+                if oldValue?.inputs != configuration?.inputs { updatePlayback() }
+            }
         }
 
         override var isOpaque: Bool { false }
@@ -277,14 +407,19 @@ private struct FilmView: NSViewRepresentable {
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             if let window {
+                isPaused = true
                 for name in Self.windowEvents {
                     NotificationCenter.default.removeObserver(self, name: name, object: window)
                 }
+                NotificationCenter.default.removeObserver(self, name: .NSProcessInfoPowerStateDidChange, object: nil)
             }
             super.viewWillMove(toWindow: newWindow)
         }
 
-        private static let windowEvents = [NSWindow.didChangeOcclusionStateNotification, NSWindow.didChangeScreenNotification]
+        private static let windowEvents = [
+            NSWindow.didChangeOcclusionStateNotification, NSWindow.didChangeScreenNotification,
+            NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification
+        ]
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -292,11 +427,17 @@ private struct FilmView: NSViewRepresentable {
                 for name in Self.windowEvents {
                     NotificationCenter.default.addObserver(self, selector: #selector(windowChanged(_:)), name: name, object: window)
                 }
+                NotificationCenter.default.addObserver(self, selector: #selector(powerStateChanged(_:)),
+                                                       name: .NSProcessInfoPowerStateDidChange, object: nil)
             }
             updatePlayback()
         }
 
         @objc private func windowChanged(_ notification: Notification) { updatePlayback() }
+
+        @objc nonisolated private func powerStateChanged(_ notification: Notification) {
+            Task { @MainActor [weak self] in self?.updatePlayback() }
+        }
 
         override func viewDidHide() {
             super.viewDidHide()
@@ -309,26 +450,42 @@ private struct FilmView: NSViewRepresentable {
         }
 
         private func updatePlayback() {
-            guard let inputs = configuration?.inputs, let window, window.isVisible,
+            guard let inputs = configuration?.inputs, let window, window.isVisible, !window.isMiniaturized,
                   window.occlusionState.contains(.visible), !isHiddenOrHasHiddenAncestor else {
                 isPaused = true
                 return
             }
-            let rate = inputs.idle ? 20 : (window.screen?.maximumFramesPerSecond ?? 60)
+            let rate = ListeningForm.targetFrameRate(
+                idle: inputs.idle, reducedMotion: inputs.reduced,
+                lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                displayMaxFPS: window.screen?.maximumFramesPerSecond ?? 60
+            )
+            if rate == 0 {
+                if !isPaused { isPaused = true }
+                if !enableSetNeedsDisplay { enableSetNeedsDisplay = true }
+                needsDisplay = true
+                return
+            }
+            if enableSetNeedsDisplay { enableSetNeedsDisplay = false }
             if preferredFramesPerSecond != rate { preferredFramesPerSecond = rate }
-            if enableSetNeedsDisplay != inputs.reduced { enableSetNeedsDisplay = inputs.reduced }
-            if isPaused != inputs.reduced { isPaused = inputs.reduced }
-            if inputs.reduced { needsDisplay = true }
+            if isPaused {
+                isPaused = false
+                needsDisplay = true
+            }
         }
 
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        nonisolated func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
-        func draw(in view: MTKView) {
-            guard let configuration else { return }
-            let film = configuration.film
-            let (frame, origin) = configuration.inputs.frame(at: Date(), laneOrigin: film.laneOrigin)
-            if let origin { film.laneOrigin = origin }
-            configuration.renderer.draw(frame, in: view)
+        // The macOS 14 SDK omits MainActor on MTKViewDelegate. This view is its
+        // own delegate and draws synchronously on AppKit's main run loop.
+        nonisolated func draw(in view: MTKView) {
+            MainActor.assumeIsolated {
+                guard let configuration else { return }
+                let film = configuration.film
+                let (frame, origin) = configuration.inputs.frame(at: Date(), laneOrigin: film.laneOrigin)
+                if let origin { film.laneOrigin = origin }
+                configuration.renderer.draw(frame, in: view)
+            }
         }
     }
 }

@@ -352,6 +352,11 @@ public final class FloatingIslandWindowController {
         let pillMidY = pillBottomY + Self.collapsedVisualHeight / 2
         let nearTop = (screenFrame.maxY - pillTopY) < Self.topEdgeFlipThreshold
         let anchorTop = pillMidY > screenFrame.midY
+        // At a side rail, expand the wider transcript inwards without moving the launcher.
+        let clearance = Self.edgePadding + FloatingIslandView.voicePreviewWidth / 2
+        let center = collapsed.x + Self.panelWidth / 2
+        let offset = min(screenFrame.maxX - clearance, max(screenFrame.minX + clearance, center)) - center
+        if vm.voicePreviewOffset != offset { vm.voicePreviewOffset = offset }
         if vm.islandNearTopEdge != nearTop {
             vm.islandNearTopEdge = nearTop
         }
@@ -570,14 +575,16 @@ private final class OverlayPanel: NSPanel {
 /// Non-activating, click-through surface in the target display's point space.
 @MainActor
 public final class AnnotationOverlayController {
+    private static let idleSize = NSSize(width: 1, height: 1)
     private let panel: OverlayPanel
     private let canvas: AnnotationCanvasView
     private var clearTask: Task<Void, Never>?
     private var activeAnnotationIDs: [String] = []
 
     public init() {
-        let frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        canvas = AnnotationCanvasView(frame: NSRect(origin: .zero, size: frame.size))
+        // Allocate the window number for capture exclusion without a display-sized backing store.
+        let frame = NSRect(origin: .zero, size: Self.idleSize)
+        canvas = AnnotationCanvasView(frame: frame)
         panel = OverlayPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
         panel.isOpaque = false
@@ -588,20 +595,23 @@ public final class AnnotationOverlayController {
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) - 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.contentView = canvas
-        panel.orderFrontRegardless()
+        canvas.onBecameIdle = { [weak self] in self?.orderOutIfIdle() }
+        canvas.ink.onBecameIdle = canvas.onBecameIdle
     }
 
     #if compiler(>=6.2)
     isolated deinit {
         // A running display link can retain the canvas beyond its controller.
-        canvas.hidePointerGuide()
+        clear()
     }
     #else
     deinit {
         // A running display link can retain the canvas beyond its controller.
+        clearTask?.cancel()
         let canvas = self.canvas
         Task { @MainActor in
-            canvas.hidePointerGuide()
+            canvas.clearVisuals()
+            canvas.window?.orderOut(nil)
         }
     }
     #endif
@@ -609,18 +619,28 @@ public final class AnnotationOverlayController {
     public var windowID: CGWindowID { CGWindowID(panel.windowNumber) }
 
     public func clear() {
+        clearVisuals(orderOut: true)
+    }
+
+    private func clearVisuals(orderOut: Bool) {
         clearTask?.cancel()
         clearTask = nil
         activeAnnotationIDs.removeAll()
-        canvas.ink.clearAnswer()
-        canvas.ink.clearDrawing()
-        canvas.hidePointerGuide()
+        canvas.clearVisuals()
+        if orderOut { orderOutIfIdle() }
+    }
+
+    private func orderOutIfIdle() {
+        guard !canvas.hasActiveVisuals else { return }
+        panel.orderOut(nil)
+        panel.setFrame(NSRect(origin: panel.frame.origin, size: Self.idleSize), display: false)
+        canvas.frame = NSRect(origin: .zero, size: Self.idleSize)
     }
 
     private func present(on frame: CGRect) {
         // Local ink and in-flight events belong to the previous display.
         if panel.frame != frame {
-            clear()
+            clearVisuals(orderOut: false)
             panel.setFrame(frame, display: false)
             canvas.frame = CGRect(origin: .zero, size: frame.size)
         }
@@ -633,24 +653,26 @@ public final class AnnotationOverlayController {
         if canvas.target == nil, let location = CGEvent(source: nil)?.location {
             guidePointer(to: Point2D(x: location.x, y: location.y), label: nil, movesPointer: false)
         }
-        panel.orderFrontRegardless()
         canvas.pulse()
         SoundFeedback.shared.playActionClick()
     }
 
     public func showAnnotations(_ annotations: [ScreenAnnotation], display: DisplayDescriptor, imageSize: (Int, Int)) {
-        clearTask?.cancel()
-        let mapper = CoordinateMapper(primaryDisplayHeight: CGDisplayBounds(CGMainDisplayID()).height)
-        let frame = mapper.cgRectToAppKitRect(display.cgBounds)
-        present(on: CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height))
-
         let capped = Array(annotations.prefix(80))
         if capped.isEmpty {
+            clearTask?.cancel()
+            clearTask = nil
             activeAnnotationIDs.removeAll()
             canvas.ink.clearDrawing()
+            orderOutIfIdle()
             return
         }
         guard imageSize.0 > 0, imageSize.1 > 0 else { return }
+        let mapper = CoordinateMapper(primaryDisplayHeight: CGDisplayBounds(CGMainDisplayID()).height)
+        let frame = mapper.cgRectToAppKitRect(display.cgBounds)
+        present(on: CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height))
+        // A batch can contain only malformed or clipped strokes.
+        defer { orderOutIfIdle() }
 
         // Detect incremental streaming append (same prefix of annotation IDs on the same canvas):
         // append ONLY the newly arrived strokes instead of clearing and restarting earlier strokes!
@@ -669,7 +691,9 @@ public final class AnnotationOverlayController {
             canvas.ink.clearDrawing()
             itemsToDraw = capped[...]
         }
-        activeAnnotationIDs = incomingIDs
+        // A duplicate streaming update above must leave the current expiry timer intact.
+        clearTask?.cancel()
+        clearTask = nil
 
         func localPoint(_ pixel: Point2D) -> CGPoint {
             let p = mapper.imagePixelToDisplayLocalAppKitPoint(pixel: pixel, imageWidth: imageSize.0,
@@ -685,13 +709,14 @@ public final class AnnotationOverlayController {
                                                                 imageHeight: imageSize.1, display: display)
                 return CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
             }
-            let localPoints = item.points?.map(localPoint) ?? []
-            let localStrokes = item.strokes?.map { $0.map(localPoint) } ?? []
-            canvas.ink.draw(item, rect: rect, point: item.point.map(localPoint), end: item.toPoint.map(localPoint),
+            let localPoints = item.points?.map { localPoint($0) } ?? []
+            let localStrokes = item.strokes?.map { stroke in stroke.map { localPoint($0) } } ?? []
+            canvas.ink.draw(item, rect: rect, point: item.point.map { localPoint($0) }, end: item.toPoint.map { localPoint($0) },
                             points: localPoints, strokes: localStrokes)
         }
         canvas.ink.finishDrawing()
         CATransaction.commit()
+        activeAnnotationIDs = canvas.ink.hasDrawing ? incomingIDs : []
         guard canvas.ink.hasDrawing else { return }
         if !isIncrementalAppend {
             SoundFeedback.shared.playAnnotation()
@@ -711,12 +736,16 @@ public final class AnnotationOverlayController {
         clearTask?.cancel()
         clearTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds), tolerance: .milliseconds(50)) } catch { return }
-            self?.activeAnnotationIDs.removeAll()
-            self?.canvas.ink.clearDrawing()
+            guard let self, !Task.isCancelled else { return }
+            clearTask = nil
+            activeAnnotationIDs.removeAll()
+            canvas.ink.clearDrawing()
+            orderOutIfIdle()
         }
     }
 
     public func guidePointer(to cgPoint: Point2D, label: String?, movesPointer: Bool) {
+        guard NSEvent.pressedMouseButtons == 0 else { canvas.hidePointerGuide(); return }
         let displays = ScreenCaptureService.enumerateDisplays()
         guard let display = displays.first(where: {
             cgPoint.x >= $0.cgBounds.minX && cgPoint.x < $0.cgBounds.maxX &&
@@ -734,11 +763,9 @@ public final class AnnotationOverlayController {
     public func showCursorSpeechBubble(_ text: String) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let mouse = NSEvent.mouseLocation
-        if !canvas.ink.hasDrawing, canvas.target == nil,
-           let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
+        if !canvas.ink.hasDrawing, canvas.target == nil {
+            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
             present(on: screen.frame)
-        } else {
-            panel.orderFrontRegardless()
         }
         let cardDuration = canvas.ink.write(text, fallback: canvas.target ?? panel.convertPoint(fromScreen: mouse))
         // Keep active annotations visible for at least the full reading duration of the linked answer card.
@@ -751,6 +778,11 @@ public final class AnnotationOverlayController {
 @MainActor
 private final class AnnotationCanvasView: NSView {
     lazy var ink = SpatialInk(host: self)
+    var onBecameIdle: (() -> Void)?
+    var hasActiveVisuals: Bool {
+        ink.hasActiveVisuals || target != nil || link != nil || flight != nil ||
+            pressStart != nil || fadeStart != nil || !ripples.isEmpty
+    }
     private(set) var target: CGPoint?
     private let sprite = AgentCursorView()
     private let eventSource = CGEventSource(stateID: .privateState)
@@ -808,6 +840,7 @@ private final class AnnotationCanvasView: NSView {
         cursorTimeout?.cancel()
         cursorTimeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard !Task.isCancelled else { return }
             self?.hidePointerGuide()
         }
         guard !systemCursorHidden else { return }
@@ -850,9 +883,9 @@ private final class AnnotationCanvasView: NSView {
     }
 
     func guide(to target: CGPoint, global: Point2D, displays: [Rect2D], label: String?, moving: Bool) {
-        guard NSEvent.pressedMouseButtons == 0 else { hidePointerGuide(); return }
         hideSystemCursor()
         dismissal?.cancel()
+        dismissal = nil
         fadeStart = nil
         pressStart = nil
         flight = nil
@@ -902,7 +935,9 @@ private final class AnnotationCanvasView: NSView {
         dismissal?.cancel()
         dismissal = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(1600), tolerance: .milliseconds(20)) } catch { return }
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            dismissal = nil
+            if reduced { hidePointerGuide(); return }
             fadeStart = CACurrentMediaTime()
             startTicks()
         }
@@ -926,7 +961,7 @@ private final class AnnotationCanvasView: NSView {
     }
 
     @objc private func tick() {
-        guard let target else { stopTicks(); return }
+        guard let target else { hidePointerGuide(); return }
         let now = CACurrentMediaTime()
         if let fadeStart {
             let t = min(1, (now - fadeStart) / 0.22)
@@ -972,8 +1007,10 @@ private final class AnnotationCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self, weak burst] in
             MainActor.assumeIsolated {
-                burst?.removeFromSuperlayer()
-                self?.ripples.removeAll { $0 === burst }
+                guard let self, let burst, let index = self.ripples.firstIndex(where: { $0 === burst }) else { return }
+                self.ripples.remove(at: index)
+                burst.removeFromSuperlayer()
+                if !self.hasActiveVisuals { self.onBecameIdle?() }
             }
         }
         let ring = CAShapeLayer()
@@ -1006,7 +1043,19 @@ private final class AnnotationCanvasView: NSView {
         hidePointerGuide()
     }
 
+    // The controller decides whether to order out or immediately present on another display.
+    func clearVisuals() {
+        resetPointerGuide()
+        ink.clearAnswers()
+        ink.clearDrawing()
+    }
+
     func hidePointerGuide() {
+        resetPointerGuide()
+        if !hasActiveVisuals { onBecameIdle?() }
+    }
+
+    private func resetPointerGuide() {
         dismissal?.cancel()
         dismissal = nil
         stopTicks()
@@ -1017,8 +1066,12 @@ private final class AnnotationCanvasView: NSView {
         sprite.isHidden = true
         showSystemCursor()
         ink.showActivity(nil, at: .zero)
-        ripples.forEach { $0.removeFromSuperlayer() }
+        let bursts = ripples
         ripples.removeAll()
+        for burst in bursts {
+            burst.sublayers?.forEach { $0.removeAllAnimations() }
+            burst.removeFromSuperlayer()
+        }
     }
 }
 
@@ -1026,6 +1079,21 @@ private final class AnnotationCanvasView: NSView {
 /// and edge mirroring all use the hotspot as the origin.
 @MainActor
 private final class AgentCursorView: NSView {
+    private static let arrowPath: CGPath = {
+        let arrow = CGMutablePath()
+        arrow.move(to: .zero)
+        arrow.addLine(to: CGPoint(x: 2.4, y: -19.7))
+        arrow.addCurve(to: CGPoint(x: 4.3, y: -20.2), control1: CGPoint(x: 2.6, y: -21),
+                       control2: CGPoint(x: 3.6, y: -21.1))
+        arrow.addLine(to: CGPoint(x: 8.7, y: -14.1))
+        arrow.addCurve(to: CGPoint(x: 10.7, y: -12.9), control1: CGPoint(x: 9.2, y: -13.4),
+                       control2: CGPoint(x: 9.8, y: -13))
+        arrow.addLine(to: CGPoint(x: 17.7, y: -12.1))
+        arrow.addCurve(to: CGPoint(x: 18.1, y: -10.2), control1: CGPoint(x: 19, y: -12),
+                       control2: CGPoint(x: 19.2, y: -10.8))
+        arrow.closeSubpath()
+        return arrow
+    }()
     private let fill = NSGradient(starting: NSColor(white: 0.29, alpha: 0.98),
                                   ending: NSColor(white: 0.045, alpha: 0.97))
     private var lean: CGFloat = 0
@@ -1060,27 +1128,24 @@ private final class AgentCursorView: NSView {
         ctx.translateBy(x: bounds.midX, y: bounds.midY)
         ctx.rotate(by: lean)
         ctx.scaleBy(x: flipX * scale, y: flipY * scale)
-        let arrow = NSBezierPath()
-        arrow.move(to: .zero)
-        arrow.line(to: CGPoint(x: 2.4, y: -19.7))
-        arrow.curve(to: CGPoint(x: 4.3, y: -20.2), controlPoint1: CGPoint(x: 2.6, y: -21),
-                    controlPoint2: CGPoint(x: 3.6, y: -21.1))
-        arrow.line(to: CGPoint(x: 8.7, y: -14.1))
-        arrow.curve(to: CGPoint(x: 10.7, y: -12.9), controlPoint1: CGPoint(x: 9.2, y: -13.4),
-                    controlPoint2: CGPoint(x: 9.8, y: -13))
-        arrow.line(to: CGPoint(x: 17.7, y: -12.1))
-        arrow.curve(to: CGPoint(x: 18.1, y: -10.2), controlPoint1: CGPoint(x: 19, y: -12),
-                    controlPoint2: CGPoint(x: 19.2, y: -10.8))
-        arrow.close()
-        arrow.lineJoinStyle = .round
+        let arrow = Self.arrowPath
         ctx.setShadow(offset: CGSize(width: 0, height: -1.4), blur: 2.8,
                       color: NSColor.black.withAlphaComponent(0.52).cgColor)
         NSColor(white: 0.07, alpha: 1).setFill()
-        arrow.fill()
+        ctx.addPath(arrow)
+        ctx.fillPath()
         ctx.setShadow(offset: .zero, blur: 0, color: nil)
-        if !solid { fill?.draw(in: arrow, angle: -70) }
+        if !solid {
+            ctx.saveGState()
+            ctx.addPath(arrow)
+            ctx.clip()
+            fill?.draw(in: arrow.boundingBoxOfPath, angle: -70)
+            ctx.restoreGState()
+        }
         NSColor.white.setStroke()
-        arrow.lineWidth = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1.8 : 1.25
-        arrow.stroke()
+        ctx.setLineJoin(.round)
+        ctx.setLineWidth(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1.8 : 1.25)
+        ctx.addPath(arrow)
+        ctx.strokePath()
     }
 }

@@ -54,7 +54,26 @@ public struct ActivityEntry: Identifiable, Sendable {
 }
 
 @MainActor
+public final class AudioMeterModel: ObservableObject {
+    @Published public var level: Float = 0
+
+    public init() {}
+
+    public func update(_ rawLevel: Float) {
+        let effective: Float = rawLevel < 0.03 ? 0 : rawLevel
+        if abs(level - effective) >= 0.012 || (effective == 0 && level != 0) {
+            level = effective
+        }
+    }
+
+    public func reset() {
+        if level != 0 { level = 0 }
+    }
+}
+
+@MainActor
 public final class CloudglideViewModel: ObservableObject {
+    public static let maxActivityEntries = 200
     @Published public var state: AssistantState = .idle {
         didSet {
             guard state != oldValue else { return }
@@ -91,7 +110,15 @@ public final class CloudglideViewModel: ObservableObject {
     public var onAutomaticUpdatesChanged: ((Bool) -> Void)?
     @Published public var selectedTab: CloudglideTab = .live
     @Published public var isListening: Bool = false
-    @Published public var audioLevel: Float = 0
+    public let audioMeter = AudioMeterModel()
+    public var audioLevel: Float {
+        get { audioMeter.level }
+        set { audioMeter.level = newValue }
+    }
+    @Published public var isPushToTalkActive: Bool = false
+    @Published public var voiceHotkeyModeRaw: String
+    public var onVoiceHotkeyModeChanged: ((String) -> Void)?
+    private var enteredViaPushToTalk = false
     @Published public var partialTranscript: String = ""
     @Published public var composerText: String = ""
     @Published public var hovered = false
@@ -105,6 +132,7 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var isDraggingIsland: Bool = false
     @Published public var isSnappedToCenter: Bool = false
     @Published public var islandNearTopEdge: Bool = false
+    @Published var voicePreviewOffset: CGFloat = 0
     @Published public var islandExpandedAnchorTop: Bool = false
     @Published public var activeTaskTitle: String = "Cloudglide"
     @Published public var ambientToast: String?
@@ -135,13 +163,12 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var customACPName: String = "ACP Agent"
     @Published public var openAIAPIKeyInput: String = ""
     @Published public var directKeyDrafts: [String: String] = [:]
-    @Published public private(set) var storedDirectKeys = Set(DirectAPI.allCases.compactMap { provider in
-        APIKeyKeychainStore.load(account: provider.rawValue) == nil ? nil : provider.rawValue
-    })
+    @Published public private(set) var storedDirectKeys: Set<String> = []
     @Published public var goKeyInput = ""
-    @Published public private(set) var hasGoKey = APIKeyKeychainStore.load(account: OpenCodeGoProvider.id) != nil
-    @Published public var hasOpenAIAPIKey: Bool = APIKeyKeychainStore.resolveOpenAIKey() != nil
-    @Published public var permissions: PermissionStatus = PermissionsManager.currentStatus()
+    @Published public private(set) var hasGoKey = false
+    @Published public var hasOpenAIAPIKey = false
+    private var keychainMutationEpoch = 0
+    @Published public var permissions = PermissionStatus(screenRecording: false, accessibility: false, microphone: "notDetermined")
 
     // First-Run Welcome Assistant & Voice Model Downloader
     @Published public var hasCompletedOnboarding: Bool = UserDefaults.standard.bool(forKey: "hasCompletedOnboarding")
@@ -191,6 +218,7 @@ public final class CloudglideViewModel: ObservableObject {
     private var permissionPollTask: Task<Void, Never>?
 
     public init(memoryStore: MemoryStore, initialProvider: any ModelProvider) {
+        self.voiceHotkeyModeRaw = Self.normalizedVoiceHotkeyMode(UserDefaults.standard.string(forKey: "voiceHotkeyMode"))
         self.memoryStore = memoryStore
         self.screenService = ScreenCaptureService()
         self.inputController = MacOSInputController()
@@ -213,6 +241,9 @@ public final class CloudglideViewModel: ObservableObject {
             config: TurnEngineConfig()
         )
 
+        refreshKeychainFlags()
+        startPermissionWatcher()
+        SoundFeedback.shared.prewarm()
         Task(priority: .utility) { await InstalledApplicationIndex.shared.warmUp() }
         Task(priority: .utility) { await initialProvider.warmUp() }
         Task {
@@ -232,19 +263,39 @@ public final class CloudglideViewModel: ObservableObject {
             }
         }
 
-        installMonitor()
         // Refresh TCC permissions automatically whenever app activates or while any core permission is still pending
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshAccess()
             }
         }
-        startPermissionWatcher()
+    }
+
+    private func refreshKeychainFlags() {
+        let epoch = keychainMutationEpoch
+        let lookup = Task.detached(priority: .userInitiated) {
+            let direct = Set(DirectAPI.allCases.compactMap { provider in
+                APIKeyKeychainStore.load(account: provider.rawValue) == nil ? nil : provider.rawValue
+            })
+            let go = APIKeyKeychainStore.load(account: OpenCodeGoProvider.id) != nil
+            let openAI = APIKeyKeychainStore.resolveOpenAIKey() != nil
+            return (direct, go, openAI)
+        }
+        Task { @MainActor [weak self] in
+            let (direct, go, openAI) = await lookup.value
+            guard let self else { return }
+            // A save or removal raced the snapshot. Read again so untouched accounts also hydrate.
+            guard epoch == keychainMutationEpoch else { refreshKeychainFlags(); return }
+            if storedDirectKeys != direct { storedDirectKeys = direct }
+            if hasGoKey != go { hasGoKey = go }
+            if hasOpenAIAPIKey != openAI { hasOpenAIAPIKey = openAI }
+        }
     }
 
     private func startPermissionWatcher() {
         permissionPollTask?.cancel()
         permissionPollTask = Task { @MainActor [weak self] in
+            self?.installMonitor()
             while !Task.isCancelled {
                 guard let self else { return }
                 self.refreshAccess()
@@ -367,6 +418,7 @@ public final class CloudglideViewModel: ObservableObject {
             return
         }
         openAIAPIKeyInput = ""
+        keychainMutationEpoch &+= 1
         hasOpenAIAPIKey = true
         let targetModel = Self.openAIAPIModels.contains(selectedModel) ? selectedModel : "gpt-4.1"
         selectProvider(id: "openai-api", model: targetModel)
@@ -383,6 +435,7 @@ public final class CloudglideViewModel: ObservableObject {
             return
         }
         openAIAPIKeyInput = ""
+        keychainMutationEpoch &+= 1
         hasOpenAIAPIKey = APIKeyKeychainStore.resolveOpenAIKey() != nil
         if selectedProviderID == "openai-api" {
             stopOrPause()
@@ -409,6 +462,7 @@ public final class CloudglideViewModel: ObservableObject {
                     loginMessage = "Could not save the key in Keychain."
                     return
                 }
+                keychainMutationEpoch &+= 1
                 storedDirectKeys.insert(id)
                 directKeyDrafts.removeValue(forKey: id)
                 selectProvider(id: id, model: model)
@@ -429,6 +483,7 @@ public final class CloudglideViewModel: ObservableObject {
             loginMessage = "Could not remove the key from Keychain."
             return
         }
+        keychainMutationEpoch &+= 1
         storedDirectKeys.remove(id)
         directKeyDrafts.removeValue(forKey: id)
         if selectedProviderID == id {
@@ -460,6 +515,7 @@ public final class CloudglideViewModel: ObservableObject {
                     return
                 }
                 goKeyInput = ""
+                keychainMutationEpoch &+= 1
                 hasGoKey = true
                 selectProvider(id: OpenCodeGoProvider.id, model: OpenCodeGoProvider.defaultModel)
                 if onboarding && showingWelcome { advanceAfterAgentSelection() }
@@ -477,6 +533,7 @@ public final class CloudglideViewModel: ObservableObject {
             loginMessage = "Could not remove the Go key from Keychain."
             return
         }
+        keychainMutationEpoch &+= 1
         hasGoKey = APIKeyKeychainStore.load(account: OpenCodeGoProvider.id) != nil
         guard !hasGoKey else { loginMessage = "Could not remove the Go key."; return }
         goKeyInput = ""
@@ -734,10 +791,20 @@ public final class CloudglideViewModel: ObservableObject {
         liveVisionTask = nil
         observationCount = 0
         observationAttempts = 0
-        Task { [engine, screenService] in
+        let stoppedEpoch = visionEpoch
+        Task { [weak self, engine, screenService] in
             await engine.stopLiveObservation()
+            if let self, self.visionEpoch != stoppedEpoch { return }
             await screenService.stopContinuousCapture()
         }
+    }
+
+    // A one-shot voice request can still need the last frames after the mic closes.
+    // Only the last owner (decode, then possibly a turn) releases the stream.
+    private func finishOneShotVisionIfNeeded() {
+        guard !live, !isListening, decodeTask == nil, turn == nil, liveVisionTask != nil else { return }
+        sharing = false
+        stopLiveVision()
     }
 
     @Published public var microphoneStarting = false
@@ -865,6 +932,8 @@ public final class CloudglideViewModel: ObservableObject {
 
     @Published public private(set) var live = false
     private var partialJob: Task<Void, Never>?
+    private var heldSpeech: (samples: [Float], end: Double)?
+    private var holdExceededLimit = false
     private var speechID = 0
     private var speculationUtterance: UInt64 = 0
     private var endpointCandidate: EndpointCandidate?
@@ -957,6 +1026,22 @@ public final class CloudglideViewModel: ObservableObject {
         beginMic()
     }
 
+    private static func normalizedVoiceHotkeyMode(_ raw: String?) -> String {
+        switch raw {
+        case "pushToTalk": "pushToTalk"
+        case "toggle": "toggle"
+        default: "hybrid"
+        }
+    }
+
+    public func setVoiceHotkeyMode(_ raw: String) {
+        let normalized = Self.normalizedVoiceHotkeyMode(raw)
+        guard normalized != voiceHotkeyModeRaw else { return }
+        voiceHotkeyModeRaw = normalized
+        UserDefaults.standard.set(normalized, forKey: "voiceHotkeyMode")
+        onVoiceHotkeyModeChanged?(normalized)
+    }
+
     public func toggleVoiceListening() {
         // If user presses Ctrl+Space right as they finish speaking, immediately flush & send their utterance
         // instead of discarding it; pressing again while idle stops listening cleanly.
@@ -964,39 +1049,144 @@ public final class CloudglideViewModel: ObservableObject {
             return
         }
         if live || microphoneStarting || isListening { stopOrPause(); return }
+        startVoiceSession(forPushToTalk: false)
+    }
+
+    public func beginPushToTalk() {
+        guard !isPushToTalkActive else { return }
+        if isListening {
+            isPushToTalkActive = true
+            enteredViaPushToTalk = false
+            if isExpanded { collapseComposer() }
+            SoundFeedback.shared.playPushToTalkStart()
+            return
+        }
+        if microphoneStarting {
+            isPushToTalkActive = true
+            enteredViaPushToTalk = true
+            return
+        }
+        startVoiceSession(forPushToTalk: true)
+    }
+
+    private func startVoiceSession(forPushToTalk: Bool) {
         refreshAccess()
         clearConsentState()
         cancelWork()
+        if forPushToTalk {
+            isPushToTalkActive = true
+            enteredViaPushToTalk = true
+        }
         live = true
         if remembersVision && permissions.screenRecording && permissions.accessibility && signingIn == nil {
             sharing = true
         }
-        beginMic()
+        beginMic(forPushToTalk: forPushToTalk)
     }
 
-    private func beginMic() {
+    private func receiveUtterance(_ samples: [Float], end: Double) {
+        // The VAD can finish a phrase during a pause with the key still down.
+        // Keep it until release, bounded by the same limit as a single utterance.
+        guard !holdExceededLimit else { return }
+        guard isPushToTalkActive || heldSpeech != nil else {
+            decode(samples, end: end)
+            return
+        }
+        if (heldSpeech?.samples.count ?? 0) + samples.count > SpeechVADEngine.maxUtteranceSamples {
+            // Never send a truncated command or close a borrowed continuous session.
+            heldSpeech = nil
+            holdExceededLimit = true
+        } else if heldSpeech == nil {
+            heldSpeech = (samples, end)
+        } else {
+            heldSpeech?.samples.append(contentsOf: samples)
+            heldSpeech?.end = end
+        }
+    }
+
+    public func endPushToTalk() {
+        guard isPushToTalkActive || enteredViaPushToTalk else { return }
+        let shouldStopMic = enteredViaPushToTalk
+        isPushToTalkActive = false
+        enteredViaPushToTalk = false
+        if microphoneStarting {
+            micStart?.cancel()
+            micStart = nil
+            microphoneStarting = false
+            SoundFeedback.shared.playPushToTalkEnd()
+            if shouldStopMic {
+                endLive()
+                stopListening(silent: true)
+                state = .idle
+            }
+            return
+        }
+        SoundFeedback.shared.playPushToTalkEnd()
+        // finishUtterance delivers the final clip synchronously. Closing the
+        // input must leave that decode, its generation and speculation intact.
+        let flushed = audioCapture.finishUtterance()
+        let buffered = heldSpeech
+        heldSpeech = nil
+        if let buffered { decode(buffered.samples, end: buffered.end) }
+        if shouldStopMic {
+            stopCapture()
+            live = false
+        }
+        if holdExceededLimit || (shouldStopMic && !flushed && buffered == nil) {
+            partialJob?.cancel()
+            partialJob = nil
+            decodeTask?.cancel()
+            decodeTask = nil
+            cancelSpeculation()
+            partialTranscript = ""
+            if shouldStopMic {
+                sharing = false
+                stopLiveVision()
+                if case .listening = state { state = .idle }
+            }
+            if holdExceededLimit {
+                holdExceededLimit = false
+                fail("That recording was too long. Try a shorter request.")
+            }
+        }
+    }
+
+    private func beginMic(forPushToTalk: Bool = false) {
         let token = generation
         if isExpanded { collapseComposer() }
         microphoneStarting = true
         state = .thinking(label: "Starting microphone")
         micStart = Task { [weak self] in
             guard let self else { return }
-            if await engine.currentState() != .idle { await engine.interrupt(reason: "New instruction") }
-            guard token == generation else { return }
-            defer { if token == generation { microphoneStarting = false } }
-            guard await sttProvider.isAvailable(), generation == token else {
-                if generation == token {
-                    endLive()
-                    fail("Voice model missing. Press ⌘⇧J to type.")
+            defer {
+                if token == generation && !Task.isCancelled {
+                    microphoneStarting = false
+                    micStart = nil
+                    if !isListening { resetPushToTalk() }
                 }
+            }
+            let currentState = await engine.currentState()
+            guard token == generation, !Task.isCancelled else { return }
+            if currentState != .idle { await engine.interrupt(reason: "New instruction") }
+            guard token == generation, !Task.isCancelled else { return }
+            let available = await sttProvider.isAvailable()
+            guard token == generation, !Task.isCancelled else { return }
+            guard available else {
+                endLive()
+                fail("Voice model missing. Press ⌘⇧J to type.")
                 return
             }
             refreshAccess()
             if permissions.microphone == "notDetermined" {
                 _ = await PermissionsManager.requestMicrophone()
+                guard token == generation, !Task.isCancelled else { return }
                 refreshAccess()
             }
-            guard token == generation else { return }
+            if (forPushToTalk || enteredViaPushToTalk) && !isPushToTalkActive {
+                endLive()
+                state = .idle
+                return
+            }
             guard permissions.microphone == "authorized" else {
                 endLive()
                 fail("Allow microphone access in System Settings.")
@@ -1008,19 +1198,20 @@ public final class CloudglideViewModel: ObservableObject {
                     onAudioLevel: { [weak self] level in
                         guard let self else { return }
                         if !self.hasAudio { self.hasAudio = true }
-                        let effective: Float = level < 0.03 ? 0 : level
-                        if abs(self.audioLevel - effective) >= 0.012 || (effective == 0 && self.audioLevel != 0) {
-                            self.audioLevel = effective
-                        }
+                        self.audioMeter.update(level)
                     },
                     onSpeechStart: { [weak self] in self?.userBeganSpeaking() },
                     onPreview: { [weak self] samples in self?.preview(samples) },
                     onEndpointCandidate: { [weak self] samples in self?.startEndpointCandidate(samples) },
                     onEndpointCandidateRevoked: { [weak self] in self?.discardEndpointCandidate() },
-                    onUtteranceAudioReady: { [weak self] samples, end in self?.decode(samples, end: end) }
+                    onUtteranceAudioReady: { [weak self] samples, end in self?.receiveUtterance(samples, end: end) }
                 ))
                 isListening = true
-                SoundFeedback.shared.playVoiceStart()
+                if forPushToTalk || enteredViaPushToTalk {
+                    SoundFeedback.shared.playPushToTalkStart()
+                } else {
+                    SoundFeedback.shared.playVoiceStart()
+                }
                 state = .listening(partialTranscript: "")
                 startLiveVision()
             } catch {
@@ -1146,7 +1337,10 @@ public final class CloudglideViewModel: ObservableObject {
         decodeTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if currentSpeechID == self.speechID { self.decodeTask = nil }
+                if currentSpeechID == self.speechID && !Task.isCancelled {
+                    self.decodeTask = nil
+                    self.finishOneShotVisionIfNeeded()
+                }
             }
             do {
                 let early = await withTaskCancellationHandler {
@@ -1265,6 +1459,7 @@ public final class CloudglideViewModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, currentSpeechID == self.speechID, self.generation == token else { return }
                 self.cancelSpeculation()
+                self.partialTranscript = ""
                 if self.pendingConfirmation == nil {
                     self.fail("I couldn't hear that clearly. Try again.")
                 }
@@ -1278,19 +1473,39 @@ public final class CloudglideViewModel: ObservableObject {
         stopLiveVision()
     }
 
-    public func stopListening() {
-        let wasListening = isListening
+    private func resetPushToTalk() {
+        if isPushToTalkActive { isPushToTalkActive = false }
+        enteredViaPushToTalk = false
+        heldSpeech = nil
+        holdExceededLimit = false
+    }
+
+    private func stopCapture() {
         partialJob?.cancel()
         partialJob = nil
-        decodeTask?.cancel()
-        decodeTask = nil
         audioCapture.stop()
-        cancelSpeculation()
         isListening = false
         hasAudio = false
-        audioLevel = 0
+        audioMeter.reset()
+    }
+
+    public func stopListening() {
+        endLive()
+        stopListening(silent: false)
+    }
+
+    private func stopListening(silent: Bool) {
+        let wasListening = isListening
+        resetPushToTalk()
+        micStart?.cancel()
+        micStart = nil
+        microphoneStarting = false
+        stopCapture()
+        decodeTask?.cancel()
+        decodeTask = nil
+        cancelSpeculation()
         partialTranscript = ""
-        if wasListening { SoundFeedback.shared.playVoiceStop() }
+        if wasListening && !silent { SoundFeedback.shared.playVoiceStop() }
         if case .listening = state { state = .idle }
     }
 
@@ -1306,9 +1521,10 @@ public final class CloudglideViewModel: ObservableObject {
         pendingConfirmationGeneration = nil
         onClearOverlay?()
         state = isListening ? .listening(partialTranscript: "") : .idle
+        finishOneShotVisionIfNeeded()
     }
 
-    private func cancelWork(keepMic: Bool = false) {
+    private func cancelWork(keepMic: Bool = false, completingDecode: Bool = false) {
         holdActivityLabel(nil)
         generation &+= 1
         micStart?.cancel()
@@ -1321,8 +1537,12 @@ public final class CloudglideViewModel: ObservableObject {
         lastOverlayReply = nil
         pendingConfirmation = nil
         pendingConfirmationGeneration = nil
-        if !keepMic {
-            stopListening()
+        if completingDecode {
+            // The one-shot mic is already closed. Let the final transcript's
+            // speculative work finish while ownership passes to the turn.
+            decodeTask = nil
+        } else if !keepMic {
+            stopListening(silent: false)
         } else {
             partialJob?.cancel()
             partialJob = nil
@@ -1474,7 +1694,7 @@ public final class CloudglideViewModel: ObservableObject {
     private func send(_ text: String, voiceMs: Double? = nil, fromVoice: Bool = false, resuming: String? = nil) {
         prefersSpanishUI = ConfirmationIntentClassifier.looksSpanish(text)
         confirmationNeedsClarification = false
-        cancelWork(keepMic: live)
+        cancelWork(keepMic: live, completingDecode: fromVoice && !live && decodeTask != nil)
         clearConsentState()
         let token = generation
         lastTurnWasVoice = fromVoice
@@ -1490,6 +1710,7 @@ public final class CloudglideViewModel: ObservableObject {
                     turn = nil
                     localExecutionActive = false
                     activeEngineTurnGeneration = nil
+                    finishOneShotVisionIfNeeded()
                 }
             }
             if await engine.currentState() != .idle { await engine.interrupt(reason: "New instruction") }
@@ -1617,16 +1838,7 @@ public final class CloudglideViewModel: ObservableObject {
                 guard let application = await resolvedBox.get() else {
                     throw InputControlError.appLaunchFailed(resolved.displayName)
                 }
-                let running = try await inputController.launchVerifiedApplication(application)
-                return await MainActor.run {
-                    DirectedDesktopRunningApp(
-                        pid: running.processIdentifier,
-                        displayName: running.localizedName ?? resolved.displayName,
-                        bundleID: running.bundleIdentifier ?? "",
-                        isActive: running.isActive,
-                        isTerminated: running.isTerminated
-                    )
-                }
+                return try await inputController.launchSnapshot(application, fallbackName: resolved.displayName)
             },
             frontmostApp: {
                 await MainActor.run {
@@ -1744,9 +1956,9 @@ public final class CloudglideViewModel: ObservableObject {
             let app = application.url.deletingPathExtension().lastPathComponent
             state = .acting(label: "Opening \(app)")
             try Task.checkCancellation()
-            let running = try await inputController.launchVerifiedApplication(application)
+            let running = try await inputController.launchSnapshot(application, fallbackName: app)
             try Task.checkCancellation()
-            return "\(running.localizedName ?? app) is active"
+            return "\(running.displayName) is active"
         }
     }
 
@@ -1956,7 +2168,9 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func modelsForProvider(_ item: SubscriptionProviderItem) -> [String] {
         if let discovered = providerHealth(for: item.id)?.capabilities.availableModels, !discovered.isEmpty {
-            return discovered
+            guard item.id == "codex-subscription" else { return discovered }
+            var seen = Set<String>()
+            return (discovered + ["gpt-6.3-astra"]).filter { seen.insert($0).inserted }
         }
         return item.fallbackModels
     }
@@ -1970,8 +2184,8 @@ public final class CloudglideViewModel: ObservableObject {
         )
         guard epoch == providerEpoch else { return }
         self.providerHealths = healths
+        if hasCheckedDiagnostics { refreshKeychainFlags() }
         self.hasCheckedDiagnostics = true
-        self.hasOpenAIAPIKey = APIKeyKeychainStore.resolveOpenAIKey() != nil
         self.refreshVoiceModels()
         self.sttAvailable = await sttProvider.isAvailable()
         self.metrics = await engine.metricsSnapshot()
@@ -2259,9 +2473,25 @@ public final class CloudglideViewModel: ObservableObject {
 
     private func appendActivity(role: String, text: String, detail: String? = nil) {
         activity.append(ActivityEntry(role: role, text: text, detail: detail))
-        if activity.count > 40 {
-            activity.removeFirst(activity.count - 40)
+        if activity.count > Self.maxActivityEntries {
+            activity.removeFirst(activity.count - Self.maxActivityEntries)
         }
+    }
+}
+
+// NSRunningApplication isn't Sendable in the macOS 14 SDK. Return a value
+// snapshot from the same actor that verified the application.
+private extension MacOSInputController {
+    func launchSnapshot(_ application: InstalledApplicationIndex.Application,
+                        fallbackName: String) async throws -> DirectedDesktopRunningApp {
+        let running = try await launchVerifiedApplication(application)
+        return DirectedDesktopRunningApp(
+            pid: running.processIdentifier,
+            displayName: running.localizedName ?? fallbackName,
+            bundleID: running.bundleIdentifier ?? "",
+            isActive: running.isActive,
+            isTerminated: running.isTerminated
+        )
     }
 }
 
