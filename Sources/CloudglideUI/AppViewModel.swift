@@ -10,7 +10,7 @@ public enum CloudglideTab: String, CaseIterable, Identifiable {
     case access = "Permissions"
     case live = "Live"
     case models = "Agent"
-    case position = "Position"
+    case general = "General"
     case memory = "Memory"
 
     public var id: String { rawValue }
@@ -19,7 +19,7 @@ public enum CloudglideTab: String, CaseIterable, Identifiable {
         case .access: return "lock"
         case .live: return "waveform"
         case .models: return "sparkles"
-        case .position: return "rectangle.inset.filled"
+        case .general: return "gearshape"
         case .memory: return "brain"
         }
     }
@@ -86,6 +86,10 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     @Published public var isExpanded: Bool = false
+    @Published public var updateButtonTitle = "Check for Updates…"
+    @Published public var checkingForUpdates = false
+    public var onCheckForUpdates: (() -> Void)?
+    public var onAutomaticUpdatesChanged: ((Bool) -> Void)?
     @Published public var selectedTab: CloudglideTab = .live
     @Published public var isListening: Bool = false
     @Published public var audioLevel: Float = 0
@@ -131,6 +135,8 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var customACPCommand: String = UserDefaults.standard.string(forKey: "customACPCommand") ?? ""
     @Published public var customACPName: String = "ACP Agent"
     @Published public var openAIAPIKeyInput: String = ""
+    @Published public var goKeyInput = ""
+    @Published public private(set) var hasGoKey = APIKeyKeychainStore.load(account: OpenCodeGoProvider.id) != nil
     @Published public var hasOpenAIAPIKey: Bool = APIKeyKeychainStore.resolveOpenAIKey() != nil
     @Published public var permissions: PermissionStatus = PermissionsManager.currentStatus()
 
@@ -367,6 +373,47 @@ public final class CloudglideViewModel: ObservableObject {
         loginMessage = "Removed OpenAI API key from Keychain."
     }
 
+    public func connectGo(onboarding: Bool) {
+        let key = goKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard signingIn == nil, !key.isEmpty else { return }
+        signingIn = OpenCodeGoProvider.id
+        loginMessage = "Checking your Go subscription…"
+        let epoch = providerEpoch
+        loginTask = Task { [weak self] in
+            do {
+                try await OpenCodeGoProvider(key: key).verifySubscription()
+                guard let self, !Task.isCancelled else { return }
+                signingIn = nil
+                guard providerEpoch == epoch else { loginMessage = nil; return }
+                guard APIKeyKeychainStore.save(key, account: OpenCodeGoProvider.id) else {
+                    loginMessage = "Could not save the Go key in Keychain."
+                    return
+                }
+                goKeyInput = ""
+                hasGoKey = true
+                selectProvider(id: OpenCodeGoProvider.id, model: OpenCodeGoProvider.defaultModel)
+                if onboarding && showingWelcome { advanceAfterAgentSelection() }
+                await refreshDiagnostics()
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                signingIn = nil
+                loginMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func removeGoKey() {
+        APIKeyKeychainStore.delete(account: OpenCodeGoProvider.id)
+        hasGoKey = APIKeyKeychainStore.load(account: OpenCodeGoProvider.id) != nil
+        guard !hasGoKey else { loginMessage = "Could not remove the Go key."; return }
+        goKeyInput = ""
+        if selectedProviderID == OpenCodeGoProvider.id {
+            stopOrPause()
+            selectProvider(id: OpenCodeGoProvider.id, model: selectedModel)
+        }
+        loginMessage = "Go key removed. Choose another agent or reconnect."
+    }
+
     private func advanceAfterAgentSelection() {
         refreshAccess()
         if !allCorePermissionsGranted {
@@ -594,6 +641,7 @@ public final class CloudglideViewModel: ObservableObject {
             return item.title
         }
         if selectedProviderID == "openai-api" { return "OpenAI API" }
+        if selectedProviderID == OpenCodeGoProvider.id { return "OpenCode Go" }
         return selectedProviderID == "acp-custom" ? (customACPName.isEmpty ? "Custom ACP" : customACPName) : "Agent"
     }
 
@@ -1774,10 +1822,12 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func refreshDiagnostics() async {
         refreshAccess()
+        let epoch = providerEpoch
         let (best, healths) = await ProviderRegistry.selectBestProvider(
             preferredID: selectedProviderID,
             preferredModel: selectedModel
         )
+        guard epoch == providerEpoch else { return }
         self.providerHealths = healths
         self.hasCheckedDiagnostics = true
         self.hasOpenAIAPIKey = APIKeyKeychainStore.resolveOpenAIKey() != nil
@@ -1790,6 +1840,8 @@ public final class CloudglideViewModel: ObservableObject {
         let currentAvailable = healths.first(where: { $0.providerID == selectedProviderID })?.available ?? false
         let bestHealth = healths.first(where: { $0.providerID == best.capabilities.providerID })
         if !showingWelcome,
+           epoch == providerEpoch,
+           selectedProviderID != OpenCodeGoProvider.id,
            !currentAvailable,
            !changingProvider,
            signingIn == nil,
@@ -1835,7 +1887,9 @@ public final class CloudglideViewModel: ObservableObject {
                 sharing = true
                 startLiveVision()
             }
-            loginMessage = "Now using " + model
+            loginMessage = id == OpenCodeGoProvider.id && !hasGoKey
+                ? "Go key removed. Choose another agent or reconnect."
+                : "Now using " + model
         }
     }
 

@@ -12,9 +12,9 @@ A native macOS assistant for Apple Silicon that lets you control your Mac by voi
 
 ## Installation
 
-1. Download `Cloudglide-0.4.0-macos-arm64.dmg` (~7.6 MB) from **Releases**.
-2. Open the disk image and drag **Cloudglide.app** into **Applications**.
-3. Open Cloudglide to finish the three-step setup inside the floating island:
+1. Download the Apple Silicon DMG from [the latest release](https://github.com/zqkra/cloudglide/releases/latest).
+2. Open the disk image and drag **Cloudglide.app** into **Applications**. Starting with 0.5.0, you can also open the app on the disk image and choose **Install and Open**. To replace an older copy, quit it first, then drag the new app to Applications.
+3. Launch Cloudglide from Applications and complete setup.
    - **Agent:** Confirm a compatible signed-in CLI detected on your Mac, or connect one manually (including an OpenAI API key stored in Keychain or a local Custom ACP binary).
    - **Permissions:** Grant Screen Recording, Accessibility, and Microphone access in System Settings.
    - **Voice:** Download **Cohere Transcribe 2 Nano** (default) or pick another supported local model. Voice models are downloaded on first run rather than bundled inside the DMG.
@@ -24,20 +24,33 @@ A native macOS assistant for Apple Silicon that lets you control your Mac by voi
   <img src="assets/screenshots/voice-models-menu.png" width="49%" alt="Cloudglide local voice models">
 </p>
 
+## Dock and updates
+
+Cloudglide appears in the Dock while running. Click its icon to bring back the island. To leave only the menu bar icon, open **Settings → General → Hide Dock icon**. The menu bar also lets you restore it.
+
+Starting with 0.5.0, Cloudglide checks GitHub Releases at launch and every six hours. Choose **Check for Updates…** in the Cloudglide menu or **Settings → General** for an immediate check. Turn on **Install updates automatically** in General to opt in. It waits for two idle minutes, a closed editor and no active session. Updates must match the release checksum, signing team, bundle identifier and version. A read-only installation may require a manual update.
+
 ## Bring Your Own Subscriptions
 
 Cloudglide checks standard macOS paths (`Homebrew`, `~/.local/bin`, `~/.opencode/bin`, `~/.bun/bin`, `nvm`, `volta`, and `mise`) for signed-in CLIs and uses them directly. Credentials stay with your CLI tools or macOS Keychain.
 
 - **ChatGPT / Codex** (`codex`)
 - **Claude Code** (`claude`)
-- **OpenCode** (`opencode`)
+- **OpenCode Go** (subscription API key, no CLI needed)
+- **OpenCode** (`opencode` over ACP)
 - **Antigravity** (`agy`)
 - **Cursor** (`cursor-agent`)
 - **Devin** (`devin`)
 - **OpenAI API** (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gpt-4o-mini` via Keychain)
 - **Custom ACP** (any local ACP-compatible agent binary)
 
-Open the composer with `Command + Shift + J`, or right-click the floating island to open **Settings** (`Agent`, `Position`, `Permissions`, `Memory`). The island can be dragged freely anywhere on screen and snaps magnetically to center.
+### OpenCode Go
+
+Open **Settings → Agent → OpenCode Go** or **Configure manually** in setup. Paste the API key from the workspace with your [Go subscription](https://opencode.ai/docs/console/go/) and choose **Connect**. Cloudglide verifies access using the Go usage endpoint before saving the key in macOS Keychain. The check sends no screenshot. Choose a vision model from the menu or leave Kimi K3 selected. **Remove** deletes the saved key. Access and quotas depend on the workspace. Check its **Use balance** setting if you want to avoid charges beyond the included allowance.
+
+The integration uses the Go chat endpoint, identifies Cloudglide and keeps a session identifier for each task. Screen-based requests send the selected display and context to the provider. Local commands can run without a model request.
+
+Open the composer with `Command + Shift + J`, or right-click the floating island to open **Settings** (`Agent`, `General`, `Permissions`, `Memory`). The island can be dragged freely anywhere on screen and snaps magnetically to center.
 
 <p align="center">
   <img src="assets/screenshots/island-settings-morph.png" width="100%" alt="Cloudglide floating island and settings">
@@ -74,9 +87,9 @@ Requires macOS 14+ on Apple Silicon and Swift 6 (macOS 26 SDK for native Liquid 
 
 ```sh
 ./scripts/build-app.sh release
-./scripts/build-dmg.sh 0.4.0
+./scripts/build-dmg.sh 0.5.0
 codesign --verify --deep --strict dist/Cloudglide.app
-codesign --verify dist/Cloudglide-0.4.0-macos-arm64.dmg
+codesign --verify dist/Cloudglide-0.5.0-macos-arm64.dmg
 ```
 
 Run the test suite and environment check:

@@ -285,6 +285,8 @@ public enum ProviderRegistry {
             return ACPProvider.cursor(model: resolvedModel ?? "default")
         case "acp-devin":
             return ACPProvider.devin(model: resolvedModel ?? "default")
+        case OpenCodeGoProvider.id:
+            return OpenCodeGoProvider(model: resolvedModel ?? OpenCodeGoProvider.defaultModel)
         case "openai-api":
             return OpenAICompatibleProvider(
                 providerID: "openai-api",
@@ -317,7 +319,8 @@ public enum ProviderRegistry {
             ACPProvider.openCode(model: "opencode/nemotron-3.5-super-vl-free"),
             ACPProvider.antigravity(model: "gemini-4-neon-low"),
             ACPProvider.cursor(model: "default"),
-            ACPProvider.devin(model: "default")
+            ACPProvider.devin(model: "default"),
+            OpenCodeGoProvider()
         ]
 
         let env = ProcessInfo.processInfo.environment

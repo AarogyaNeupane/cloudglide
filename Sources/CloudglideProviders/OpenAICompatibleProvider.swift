@@ -14,7 +14,8 @@ public enum APIKeyKeychainStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
+        let update = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if update != errSecItemNotFound { return update == errSecSuccess }
         var attrs = query
         attrs[kSecValueData as String] = data
         attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -156,6 +157,10 @@ public final class OpenAICompatibleProvider: ModelProvider, Sendable {
             throw ProviderError.processFailed(Int32(status), text)
         }
 
+        return try Self.parseCompletion(data)
+    }
+
+    static func parseCompletion(_ data: Data) throws -> ModelDecision {
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = obj["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any],

@@ -47,7 +47,12 @@ if [[ ! -x "$BIN_PATH" ]]; then
   BIN_PATH="$(swift build -c "$BUILD_CONFIG" --show-bin-path)/cloudglide"
 fi
 
-rm -rf "$APP_BUNDLE"
+# Keep the previous verified app intact if the timestamp service is unavailable.
+FINAL_BUNDLE="$APP_BUNDLE"
+mkdir -p "$DIST_DIR"
+STAGING="$(mktemp -d "$DIST_DIR/.cloudglide-build.XXXXXX")"
+trap 'rm -rf "$STAGING"' EXIT
+APP_BUNDLE="$STAGING/$APP_NAME.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Cloudglide"
 chmod +x "$APP_BUNDLE/Contents/MacOS/Cloudglide"
@@ -81,13 +86,13 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.4.0</string>
+  <string>0.5.0</string>
   <key>CFBundleVersion</key>
-  <string>4</string>
+  <string>5</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
-  <key>LSUIElement</key>
-  <true/>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
@@ -115,5 +120,16 @@ fi
 
 codesign --verify --deep --strict "$APP_BUNDLE"
 
+if [[ -e "$FINAL_BUNDLE" ]]; then
+  mv "$FINAL_BUNDLE" "$STAGING/previous.app"
+fi
+if ! mv "$APP_BUNDLE" "$FINAL_BUNDLE"; then
+  if [[ -d "$STAGING/previous.app" ]]; then
+    trap - EXIT
+    mv "$STAGING/previous.app" "$FINAL_BUNDLE"
+  fi
+  exit 1
+fi
+APP_BUNDLE="$FINAL_BUNDLE"
 echo "Built standalone app bundle: $APP_BUNDLE"
 echo "Launch with: open \"$APP_BUNDLE\""
