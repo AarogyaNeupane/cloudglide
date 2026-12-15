@@ -144,12 +144,16 @@ public final class FloatingIslandWindowController {
     private var wasSnappedCenterDuringDrag = false
 
     private static let panelWidth: CGFloat = 568
-    private static let collapsedHeight: CGFloat = 152
+    private static let collapsedHeight: CGFloat = 216
     private static let expandedHeight: CGFloat = 368
-    // Visual dimensions of the collapsed pill centered at the bottom of the transparent host panel.
-    private static let collapsedVisualWidth: CGFloat = 248
-    private static let collapsedVisualHeight: CGFloat = 44
-    private static let collapsedBottomPadding: CGFloat = 6
+    // Visual dimensions of the collapsed pill inside the 216pt host panel:
+    // 86pt transparent headroom below + 40pt pill + 90pt transparent headroom above.
+    // This symmetric buffer lets the Living Constellation bloom cleanly ABOVE or BELOW
+    // the pill with zero clipping and zero pixel jump when crossing the top-edge threshold.
+    private static let collapsedVisualWidth: CGFloat = 240
+    private static let collapsedVisualHeight: CGFloat = 40
+    private static let collapsedBottomPadding: CGFloat = 86
+    private static let topEdgeFlipThreshold: CGFloat = 96
     private static var collapsedHorizontalInset: CGFloat { (panelWidth - collapsedVisualWidth) / 2 }
 
     private static let edgePadding: CGFloat = 10
@@ -204,6 +208,8 @@ public final class FloatingIslandWindowController {
             self?.handleNativeDragEnded()
         }
 
+        updateNearTopEdge(panelOrigin: initialOrigin, in: screenFrame, expanded: false)
+
         vm.onExpandStateChanged = { [weak self] expanded in
             self?.updatePanelPresentation(expanded: expanded)
         }
@@ -231,6 +237,7 @@ public final class FloatingIslandWindowController {
             screenFrame: screenFrame,
             expanded: expanded
         )
+        updateNearTopEdge(panelOrigin: origin, in: screenFrame, expanded: expanded)
         panel.setFrame(NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: height)), display: true)
         panel.orderFrontRegardless()
     }
@@ -256,6 +263,7 @@ public final class FloatingIslandWindowController {
             expanded: expanded
         )
         let target = NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: height))
+        updateNearTopEdge(panelOrigin: origin, in: screenFrame, expanded: expanded)
         panel.setFrame(target, display: true, animate: animated)
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
         panel.orderFrontRegardless()
@@ -271,6 +279,7 @@ public final class FloatingIslandWindowController {
             expanded: expanded
         )
         let target = NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: height))
+        updateNearTopEdge(panelOrigin: origin, in: screenFrame, expanded: expanded)
         panel.setFrame(target, display: true, animate: animated)
         if preset == .bottomCenter || preset == .topCenter {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
@@ -316,7 +325,23 @@ public final class FloatingIslandWindowController {
         }
 
         let clamped = Self.clampedCollapsedOrigin(NSPoint(x: rawX, y: rawY), in: screenFrame)
+        updateNearTopEdge(panelOrigin: clamped, in: screenFrame, expanded: false)
         panel.setFrameOrigin(clamped)
+    }
+
+    private func updateNearTopEdge(panelOrigin: NSPoint, in screenFrame: NSRect, expanded: Bool) {
+        let nearTop: Bool
+        if expanded {
+            let collapsed = Self.resolvedOrigin(preset: vm.islandPosition, screenFrame: screenFrame, expanded: false)
+            let pillTopY = collapsed.y + Self.collapsedBottomPadding + Self.collapsedVisualHeight
+            nearTop = (screenFrame.maxY - pillTopY) < Self.topEdgeFlipThreshold
+        } else {
+            let pillTopY = panelOrigin.y + Self.collapsedBottomPadding + Self.collapsedVisualHeight
+            nearTop = (screenFrame.maxY - pillTopY) < Self.topEdgeFlipThreshold
+        }
+        if vm.islandNearTopEdge != nearTop {
+            vm.islandNearTopEdge = nearTop
+        }
     }
 
     private func handleNativeDragEnded() {
@@ -425,14 +450,15 @@ public final class FloatingIslandWindowController {
         let collapsed = clampedCollapsedOrigin(collapsedRaw, in: screenFrame)
         guard expanded else { return collapsed }
 
-        let pillMidY = collapsed.y + collapsedBottomPadding + collapsedVisualHeight / 2
+        let pillBottomY = collapsed.y + collapsedBottomPadding
+        let pillTopY = pillBottomY + collapsedVisualHeight
+        let pillMidY = pillBottomY + collapsedVisualHeight / 2
         let isUpperHalf = pillMidY > screenFrame.midY
         let expandedY: CGFloat
         if isUpperHalf {
-            let pillTop = collapsed.y + collapsedBottomPadding + collapsedVisualHeight
-            expandedY = pillTop - expandedHeight + collapsedBottomPadding
+            expandedY = pillTopY - expandedHeight + 6
         } else {
-            expandedY = collapsed.y
+            expandedY = pillBottomY - 6
         }
         return clampedExpandedOrigin(NSPoint(x: collapsed.x, y: expandedY), in: screenFrame)
     }
@@ -468,6 +494,7 @@ public final class FloatingIslandWindowController {
             }
             panel.allowKeyFocus = true
             let origin = Self.resolvedOrigin(preset: vm.islandPosition, screenFrame: screenFrame, expanded: true)
+            updateNearTopEdge(panelOrigin: origin, in: screenFrame, expanded: true)
             panel.setFrame(NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: Self.expandedHeight)), display: true)
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
@@ -479,6 +506,7 @@ public final class FloatingIslandWindowController {
                 guard let self, self.resizeGeneration == generation, !self.vm.isExpanded else { return }
                 let screen = self.currentPanelScreenVisibleFrame()
                 let origin = Self.resolvedOrigin(preset: self.vm.islandPosition, screenFrame: screen, expanded: false)
+                self.updateNearTopEdge(panelOrigin: origin, in: screen, expanded: false)
                 self.panel.setFrame(NSRect(origin: origin, size: NSSize(width: Self.panelWidth, height: Self.collapsedHeight)), display: false)
             }
             if panel.isVisible {

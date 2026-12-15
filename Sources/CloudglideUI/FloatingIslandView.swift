@@ -73,14 +73,26 @@ public struct FloatingIslandView: View {
     }
 
     public var body: some View {
+        GeometryReader { panel in
+            // AppKit keeps the expanded host during the collapse animation.
+            dock(panelHeight: panel.size.height)
+        }
+    }
+
+    private func dock(panelHeight: CGFloat) -> some View {
+        let nearTop = vm.islandNearTopEdge
+        let anchor: Alignment = nearTop ? .top : .bottom
+        // Keep the 44 pt active dock centered on the 40 pt launcher.
+        let extra = simpleDock ? (height - 40) / 2 : 0
+        let inset: CGFloat = vm.isExpanded || panelHeight > 216 ? 6 : (nearTop ? 90 : 86)
         let animation: Animation? = reduceMotion ? nil : .smooth(duration: 0.32)
         let snapped = vm.isDraggingIsland && vm.isSnappedToCenter
-        ZStack(alignment: .bottom) {
+        return ZStack(alignment: anchor) {
             Group {
                 if vm.isExpanded {
                     editor
-                        .frame(width: 544, height: height, alignment: .bottom)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
+                        .frame(width: 544, height: height, alignment: anchor)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: nearTop ? -8 : 8)))
                 } else {
                     compact.frame(width: width, height: height).transition(.opacity)
                 }
@@ -97,14 +109,13 @@ public struct FloatingIslandView: View {
                             .allowsHitTesting(false)
                     }
             }
-            .overlay(alignment: .bottom) {
+            .overlay(alignment: .center) {
                 if simpleDock {
                     // This layer never changes parent as the dock contracts.
-                    // The artwork can rise above the glass without clipping.
                     IslandMark(active: active || vm.sharing || hovering, listening: vm.isListening,
                                level: vm.audioLevel, floating: true, working: working)
                         .scaleEffect(launcher ? 0.72 : 1)
-                        .offset(x: launcher ? 24 - width / 2 : 0, y: working ? -46 : 32 - height / 2)
+                        .offset(x: launcher ? 24 - width / 2 : 0, y: working ? (nearTop ? 56 : -56) : 0)
                         .animation(reduceMotion ? nil : .smooth(duration: 0.48), value: working)
                         .allowsHitTesting(false)
                         .transition(.opacity)
@@ -120,8 +131,8 @@ public struct FloatingIslandView: View {
         .animation(animation, value: vm.sharing)
         .animation(animation, value: compactConfirmation?.id)
         .animation(animation, value: compactConsent)
-        .frame(minWidth: 240, minHeight: 50, alignment: .bottom)
-        .overlay(alignment: .topLeading) {
+        .frame(minWidth: 240, minHeight: 50, alignment: anchor)
+        .overlay(alignment: nearTop ? .bottomLeading : .topLeading) {
             if launcher && (hovering || (voiceOver && !vm.isDraggingIsland)) {
                 Button { vm.hideToBackground() } label: {
                     Image(systemName: "xmark")
@@ -160,8 +171,8 @@ public struct FloatingIslandView: View {
             guard inside != vm.hovered else { return }
             vm.hovered = inside
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: anchor)
+        .padding(nearTop ? .top : .bottom, inset - extra)
         .preferredColorScheme(.dark)
         .tint(.white)
         .foregroundStyle(.white)

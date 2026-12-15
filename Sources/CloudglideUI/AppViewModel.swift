@@ -100,6 +100,7 @@ public final class CloudglideViewModel: ObservableObject {
     }()
     @Published public var isDraggingIsland: Bool = false
     @Published public var isSnappedToCenter: Bool = false
+    @Published public var islandNearTopEdge: Bool = false
     @Published public var activeTaskTitle: String = "Cloudglide"
     @Published public var ambientToast: String?
     @Published public var pendingConfirmation: PendingConfirmation?
