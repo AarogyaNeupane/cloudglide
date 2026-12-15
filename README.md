@@ -1,74 +1,93 @@
-<img src="assets/icon.svg" width="72" height="72" alt="Cloudglide">
+<p align="left">
+  <img src="assets/icon.svg" width="64" height="64" alt="Cloudglide">
+</p>
 
 # Cloudglide
 
-A native, voice-first, model-agnostic desktop assistant for macOS (Apple Silicon), written in Swift 6 + Metal with on-device Cohere Transcribe 2 Nano speech recognition.
+A native macOS assistant for Apple Silicon that lets you control your Mac by voice or text using the AI subscriptions you already pay for. Built in Swift 6 and Metal with on-device speech recognition.
 
-Cloudglide floats cleanly over your desktop, understands natural voice and text commands in English and Spanish, annotates your screen with live spatial ink, and executes desktop actions using whatever AI subscription CLI you already have signed in on your Mac.
+<p align="center">
+  <img src="assets/screenshots/macbook-demo-overview.png" width="100%" alt="Cloudglide running on macOS">
+</p>
 
-## Download
+## Installation
 
-Download the latest signed Apple Silicon release (`Cloudglide-0.3.0-macos-arm64.zip`) from the **Releases** tab, unzip it, and move `Cloudglide.app` to `/Applications`.
+1. Download `Cloudglide-0.4.0-macos-arm64.dmg` (~7.6 MB) from **Releases**.
+2. Open the disk image and drag **Cloudglide.app** into **Applications**.
+3. Open Cloudglide to finish the three-step setup inside the floating island:
+   - **Agent:** Confirm a compatible signed-in CLI detected on your Mac, or connect one manually (including an OpenAI API key stored in Keychain or a local Custom ACP binary).
+   - **Permissions:** Grant Screen Recording, Accessibility, and Microphone access in System Settings.
+   - **Voice:** Download **Cohere Transcribe 2 Nano** (default) or pick another supported local model. Voice models are downloaded on first run rather than bundled inside the DMG.
 
-## Zero-Setup Subscription Auto-Detection
+<p align="center">
+  <img src="assets/screenshots/welcome-onboarding.png" width="49%" alt="Cloudglide Welcome Assistant">
+  <img src="assets/screenshots/voice-models-menu.png" width="49%" alt="Cloudglide local voice models">
+</p>
 
-When you open Cloudglide, it automatically scans your Mac for already authenticated subscription CLIs (including Homebrew, `~/.local/bin`, `~/.opencode/bin`, `~/.bun/bin`, `nvm`, `volta`, and `mise`) and selects the first ready subscription automatically. You do not need to click **Connect** if you are already signed in from your terminal.
+## Bring Your Own Subscriptions
 
-Supported subscription transports (compatible with T3 Code):
+Cloudglide checks standard macOS paths (`Homebrew`, `~/.local/bin`, `~/.opencode/bin`, `~/.bun/bin`, `nvm`, `volta`, and `mise`) for signed-in CLIs and uses them directly. Credentials stay with your CLI tools or macOS Keychain.
 
-- **ChatGPT / Codex** (`codex app-server`, persistent warm JSON-RPC session)
-- **Claude Code** (`claude -p --input-format stream-json`, persistent warm session with `--strict-mcp-config`)
-- **OpenCode** (`opencode acp`, automatic `plan` mode + dynamic `opencode models` discovery for free and connected providers)
-- **Antigravity** (`agy acp`, Gemini 4 and Claude models)
-- **Cursor** (`cursor-agent acp`, with `cursor_login` authentication)
-- **Devin** (`devin acp`)
-- **Custom ACP** (any ACP-compatible binary such as Kiro, Gemini CLI, or Muse)
+- **ChatGPT / Codex** (`codex`)
+- **Claude Code** (`claude`)
+- **OpenCode** (`opencode`)
+- **Antigravity** (`agy`)
+- **Cursor** (`cursor-agent`)
+- **Devin** (`devin`)
+- **OpenAI API** (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gpt-4o-mini` via Keychain)
+- **Custom ACP** (any local ACP-compatible agent binary)
 
-Open the composer (`Command + Shift + J`) and click the sliders icon to switch providers, pick models, or connect an additional account.
+Open the composer with `Command + Shift + J`, or right-click the floating island to open **Settings** (`Agent`, `Position`, `Permissions`, `Memory`). The island can be dragged freely anywhere on screen and snaps magnetically to center.
 
-## Quick Start
+<p align="center">
+  <img src="assets/screenshots/island-settings-morph.png" width="100%" alt="Cloudglide floating island and settings">
+</p>
 
-1. Open `Cloudglide.app` and grant **Screen Recording**, **Accessibility**, and **Microphone** in macOS System Settings when prompted.
-2. Press **Control + Space** (or click the floating mark) to start a live voice session.
-3. Speak naturally in English or Spanish. Interrupt any action at any time by speaking again, moving the mouse deliberately, or pressing **Escape**.
-4. **Instant zero-token voice controls:**
-   - **Confirm consequential actions:** say `"yes"`, `"go ahead"`, `"do it"`, `"send it"`, `"dale hazlo"`, `"sí"`, or `"envíalo"` (or `"no"`, `"wait"`, `"cancel"`, `"mejor no"` to deny).
-   - **Turn off voice mode:** say `"turn off"`, `"stop listening"`, `"go to sleep"`, `"mute yourself"`, `"apágate"`, `"quita el modo de voz"`, or `"deja de escuchar"`.
+## Controls & Shortcuts
 
-## Local Speech-to-Text Model
+| Action | Shortcut or Command |
+|---|---|
+| Talk | `Control + Space` or click the mic button |
+| Type | `Command + Shift + J` or click the island |
+| Stop or interrupt | Press `Escape`, move the mouse deliberately, or speak again |
+| Turn off voice mode | `"stop listening"`, `"turn off"`, `"apágate"`, `"deja de escuchar"` |
+| Find on page | `"find X on this page"`, `"busca la palabra X en esta página"` (native `⌘F`) |
+| Smooth zoom | `"zoom in"`, `"zoom out"`, `"acerca"`, `"aleja"` (smooth scroll zoom at cursor) |
+| Tabs & navigation | `"new tab"`, `"close tab"`, `"reload"`, `"go back"`, `"save"`, `"undo"`, `"copy"` |
 
-Cloudglide runs [Cohere Transcribe 2 Nano Q8_0](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/tree/e964315c3683c5c767418452ccce0819f455ac11) locally on your Mac with zero cloud audio uploads. Place the model file at:
+Routine prompts sent to the active chat execute directly. Sensitive or destructive actions (such as deleting files, sending external mail, broadcasts, or payments) ask for confirmation first (`"yes"`, `"sí, dale"` to allow; `"no"`, `"cancel"` to stop).
 
-```text
-~/Library/Application Support/Cloudglide/Models/cohere-transcribe-2.0-nano-Q8_0.gguf
-```
+## On-Device Speech Recognition
 
-Expected size: `527,797,280` bytes (SHA-256 `2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89`).
+Speech recognition runs locally on Apple Silicon Metal through [CTranscribe 0.6.0](https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0). Audio is never uploaded to the cloud. Models are saved in `~/Library/Application Support/Cloudglide/Models/` and verified by SHA-256 on download.
 
-## Build From Source (Apple Silicon)
+| Model | Notes | Size | Languages |
+|---|---|---|---|
+| **Cohere Transcribe 2 Nano (Q8_0)** | Default | ~503 MB | 14 (auto-detect) |
+| **NVIDIA Parakeet TDT v3 (Q5_K_M)** | Fastest | ~524 MB | 25 |
+| **Whisper Large v3 Turbo (Q5_K_M)** | Broadest coverage | ~591 MB | 99+ |
+| **Moonshine Streaming Small (Q8_0)** | Lightest | ~189 MB | English |
 
-Requires Swift 6 and macOS 14+ SDK (macOS 26+ SDK for native Liquid Glass). SwiftPM fetches the pinned [CTranscribe 0.6.0](https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0) framework automatically.
+## Building From Source
+
+Requires macOS 14+ on Apple Silicon and Swift 6 (macOS 26 SDK for native Liquid Glass). SwiftPM fetches `CTranscribe 0.6.0` automatically.
 
 ```sh
 ./scripts/build-app.sh release
+./scripts/build-dmg.sh 0.4.0
 codesign --verify --deep --strict dist/Cloudglide.app
-open dist/Cloudglide.app
+codesign --verify dist/Cloudglide-0.4.0-macos-arm64.dmg
 ```
 
-## Verify Locally
+Run the test suite and environment check:
 
 ```sh
 swift run cloudglide-tests
 .build/release/cloudglide doctor
 ```
 
-CLI commands that transmit screen context (`run`, `demo`, `benchmark`) require explicit `--share-screen`.
+CLI commands that send screen context (`run`, `demo`, `benchmark`) require `--share-screen`.
 
-## Architecture & Notes
+## Documentation
 
-- [Architecture, measurements and limitations](docs/ARCHITECTURE.md)
-- [Permissions and human priority](docs/PERMISSIONS_REA.md)
-- [Cursor and annotation notes](docs/CURSOR_REA.md)
-- [Codex UI and focus notes](docs/CODEX_UI_REA.md)
-- [Memory, transport and subscriptions](docs/SKYDIVE_REA_FINDINGS.md)
-- [Revyl verification notes](docs/REVYL.md)
+- [Architecture & Measurements](docs/ARCHITECTURE.md)

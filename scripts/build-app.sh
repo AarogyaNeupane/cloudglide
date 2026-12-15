@@ -81,9 +81,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.0</string>
+  <string>0.4.0</string>
   <key>CFBundleVersion</key>
-  <string>3</string>
+  <string>4</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -101,14 +101,15 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 PLIST
 
 # Sign with the resolved stable signing identity when available so macOS preserves
-# Screen Recording / Accessibility / Microphone permissions across rebuilds; fallback to ad-hoc
-# only when no prior stable signature exists (or CLOUDGLIDE_ALLOW_ADHOC=1).
-codesign --force --timestamp=none --sign "${SIGN_IDENTITY:--}" "$APP_BUNDLE/Contents/Frameworks/CTranscribe.framework"
+# Screen Recording / Accessibility / Microphone permissions across rebuilds and passes
+# Apple notarization (which requires secure timestamps + hardened runtime on every binary).
 if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "Signing with identity: $SIGN_IDENTITY"
-  codesign --force --deep --options runtime --entitlements "$ROOT_DIR/scripts/Cloudglide.entitlements" --sign "$SIGN_IDENTITY" "$APP_BUNDLE" 2>/dev/null || codesign --force --deep --entitlements "$ROOT_DIR/scripts/Cloudglide.entitlements" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+  codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Frameworks/CTranscribe.framework"
+  codesign --force --deep --timestamp --options runtime --entitlements "$ROOT_DIR/scripts/Cloudglide.entitlements" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
   echo "No stable signing identity found; using ad-hoc signature"
+  codesign --force --timestamp=none --sign - "$APP_BUNDLE/Contents/Frameworks/CTranscribe.framework"
   codesign --force --deep --entitlements "$ROOT_DIR/scripts/Cloudglide.entitlements" --sign - "$APP_BUNDLE"
 fi
 
