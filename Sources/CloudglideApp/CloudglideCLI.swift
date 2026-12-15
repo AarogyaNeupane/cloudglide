@@ -96,20 +96,24 @@ struct CloudglideCLI {
     @MainActor
     static func launchGUI(args: [String]) {
         if DiskImageInstall.openInstalledCopyIfRequested() { return }
-        if let pidStr = flagValue("--after-restart", in: args),
-           let oldPID = pid_t(pidStr),
-           oldPID > 0,
-           oldPID != ProcessInfo.processInfo.processIdentifier {
-            let deadline = Date().addingTimeInterval(1.5)
-            while Date() < deadline {
-                guard let previous = NSRunningApplication(processIdentifier: oldPID),
-                      !previous.isTerminated else {
-                    break
-                }
-                Thread.sleep(forTimeInterval: 0.05)
-            }
+        let app = NSApplication.shared
+        DockVisibility.shared.restore(in: app)
+        let delegate: any NSApplicationDelegate
+        if let pid = flagValue("--after-restart", in: args).flatMap(pid_t.init),
+           pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
+           let previous = NSRunningApplication(processIdentifier: pid),
+           let id = Bundle.main.bundleIdentifier, previous.bundleIdentifier == id,
+           !previous.isTerminated {
+            delegate = RelaunchGate(previous: previous) { makeDelegate(args: args) }
+        } else {
+            delegate = makeDelegate(args: args)
         }
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
 
+    @MainActor
+    private static func makeDelegate(args: [String]) -> CloudglideAppDelegate {
         let preferredProvider = nonEmpty(flagValue("--provider", in: args) ?? UserDefaults.standard.string(forKey: "provider"))
         let preferredModel = nonEmpty(flagValue("--model", in: args) ?? UserDefaults.standard.string(forKey: "model"))
         let savedCustomACP = UserDefaults.standard.string(forKey: "customACPCommand") ?? ""
@@ -132,12 +136,7 @@ struct CloudglideCLI {
             exit(1)
         }
 
-        let app = NSApplication.shared
-        DockVisibility.shared.restore(in: app)
-
-        let delegate = CloudglideAppDelegate(memoryStore: memoryStore, provider: provider)
-        app.delegate = delegate
-        withExtendedLifetime(delegate) { app.run() }
+        return CloudglideAppDelegate(memoryStore: memoryStore, provider: provider)
     }
 
     // MARK: - Doctor

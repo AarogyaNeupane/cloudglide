@@ -71,6 +71,7 @@ public actor ACPPersistentSession {
     private var stdoutBuffer = Data()
     private var sessionID: String?
     private var supportsImages: Bool = true
+    private var processGeneration = 0
     private var nextRequestID: Int = 1
     private var turnsOnCurrentSession: Int = 0
     private let maxTurnsPerSession: Int = 14
@@ -107,6 +108,7 @@ public actor ACPPersistentSession {
     }
 
     public func shutdown() {
+        processGeneration &+= 1
         failAllPending(ProviderError.cancelled)
         handle.tearDown()
         stdoutBuffer = Data()
@@ -202,15 +204,11 @@ public actor ACPPersistentSession {
             ]
         ]
 
-        let resultBox = try await withTaskCancellationHandler {
-            try await sendPreparedRequest(id: reqID, method: "session/prompt", request: req, timeoutSeconds: timeoutSeconds)
-        } onCancel: {
-            Task { [weak self] in
-                await self?.cancelActivePrompt()
-            }
-        }
-
-        activePromptRequestID = nil
+        defer { if activePromptRequestID == reqID { activePromptRequestID = nil } }
+        let resultBox = try await sendPreparedRequest(
+            id: reqID, method: "session/prompt", request: req, timeoutSeconds: timeoutSeconds
+        )
+        try Task.checkCancellation()
         turnsOnCurrentSession += 1
         let usage = Self.parseUsage(from: resultBox.value)
         return PromptResult(text: activeCollectedText, usage: usage)
@@ -254,6 +252,8 @@ public actor ACPPersistentSession {
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe
 
+        try Task.checkCancellation()
+        try CancellableProcess.prepareInput(stdinPipe)
         try proc.run()
         stdoutBuffer = Data()
 
@@ -263,10 +263,11 @@ public actor ACPPersistentSession {
 
         let outFD = stdoutPipe.fileHandleForReading.fileDescriptor
         let source = DispatchSource.makeReadSource(fileDescriptor: outFD, queue: DispatchQueue.global(qos: .userInitiated))
+        let generation = processGeneration
         source.setEventHandler { [weak self] in
             let chunk = stdoutPipe.fileHandleForReading.availableData
             Task { [weak self] in
-                await self?.handleStdoutChunk(chunk)
+                await self?.handleStdoutChunk(chunk, generation: generation)
             }
         }
         source.setCancelHandler {
@@ -430,20 +431,40 @@ public actor ACPPersistentSession {
         request: [String: Any],
         timeoutSeconds: Double
     ) async throws -> ACPObjectBox {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ACPObjectBox, Error>) in
-            self.pendingRPC[id] = continuation
-            do {
-                try self.writeJSONLine(request)
-            } catch {
-                self.pendingRPC.removeValue(forKey: id)
-                continuation.resume(throwing: error)
-                return
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ACPObjectBox, Error>) in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.pendingRPC[id] = continuation
+                do {
+                    try self.writeJSONLine(request)
+                } catch {
+                    self.pendingRPC.removeValue(forKey: id)
+                    continuation.resume(throwing: error)
+                    return
+                }
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    await self?.timeoutRPCIfNeeded(id: id, method: method)
+                }
             }
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.timeoutRPCIfNeeded(id: id, method: method)
-            }
+        } onCancel: {
+            Task { await self.cancelPendingRequest(id) }
         }
+    }
+
+    private func cancelPendingRequest(_ id: Int) {
+        guard pendingRPC[id] != nil else { return }
+        if activePromptRequestID == id {
+            cancelActivePrompt()
+            return
+        }
+        // An interrupted handshake or unacknowledged turn cannot be reused.
+        pendingRPC.removeValue(forKey: id)?.resume(throwing: CancellationError())
+        shutdown()
     }
 
     private func timeoutRPCIfNeeded(id: Int, method: String) {
@@ -453,7 +474,8 @@ public actor ACPPersistentSession {
         }
     }
 
-    private func handleStdoutChunk(_ chunk: Data) {
+    private func handleStdoutChunk(_ chunk: Data, generation: Int) {
+        guard generation == processGeneration else { return }
         if chunk.isEmpty {
             failAllPending(ProviderError.processFailed(-1, "ACP agent disconnected"))
             handle.tearDown()
@@ -705,7 +727,7 @@ public final class ACPProvider: ModelProvider, Sendable {
 
             // Prioritize vision-capable models and user-connected subscriptions at the top of the list.
             let sorted = Self.sortOpenCodeModels(discovered)
-            let models = sorted.isEmpty ? capabilities.availableModels : sorted
+            let models = sorted
             let caps = ProviderCapabilities(
                 providerID: capabilities.providerID,
                 displayName: capabilities.displayName,
@@ -728,7 +750,7 @@ public final class ACPProvider: ModelProvider, Sendable {
                 : "OpenCode returned no models; run opencode auth login"
             return ProviderHealth(providerID: caps.providerID, available: available, reason: reason, capabilities: caps)
         } catch {
-            return ProviderHealth(providerID: capabilities.providerID, available: true, reason: "OpenCode ACP ready at \(commandPath)", capabilities: capabilities)
+            return ProviderHealth(providerID: capabilities.providerID, available: false, reason: "Could not check OpenCode models.", capabilities: capabilities)
         }
     }
 

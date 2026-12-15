@@ -1,4 +1,5 @@
 import Foundation
+import os
 import CloudglideCore
 
 public enum DecisionPrompt {
@@ -490,6 +491,14 @@ public enum CancellableProcess {
         public let stderr: String
     }
 
+    // A CLI can close its input at any point, including halfway through an image.
+    // Keep the signal policy local to this descriptor, not the whole application.
+    static func prepareInput(_ pipe: Pipe) throws {
+        guard fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     public static func run(
         executablePath: String,
         arguments: [String],
@@ -497,6 +506,7 @@ public enum CancellableProcess {
         environment: [String: String]? = nil,
         timeoutSeconds: Double = 60.0
     ) async throws -> Output {
+        try Task.checkCancellation()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executablePath)
         proc.arguments = arguments
@@ -522,16 +532,22 @@ public enum CancellableProcess {
 
         let inPipe = Pipe()
         if stdinData != nil {
+            try prepareInput(inPipe)
             proc.standardInput = inPipe
         } else {
             proc.standardInput = FileHandle.nullDevice
         }
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Output, Error>) in
+        // Dispatch workers do not inherit the calling task's cancellation state.
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let output: Output = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Output, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
                     do {
+                        if cancelled.withLock({ $0 }) { throw CancellationError() }
                         try proc.run()
+                        if cancelled.withLock({ $0 }), proc.isRunning { proc.terminate() }
                         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                         timer.schedule(deadline: .now() + timeoutSeconds)
                         timer.setEventHandler {
@@ -556,19 +572,22 @@ public enum CancellableProcess {
                             group.leave()
                         }
 
+                        var writeFailed = false
                         if let stdinData {
-                            inPipe.fileHandleForWriting.write(stdinData)
-                            try? inPipe.fileHandleForWriting.close()
+                            defer { try? inPipe.fileHandleForWriting.close() }
+                            do { try inPipe.fileHandleForWriting.write(contentsOf: stdinData) }
+                            catch {
+                                writeFailed = true
+                                if proc.isRunning { proc.terminate() }
+                            }
                         }
 
                         proc.waitUntilExit()
                         timer.cancel()
                         group.wait()
 
-                        if Task.isCancelled {
-                            continuation.resume(throwing: ProviderError.cancelled)
-                            return
-                        }
+                        if cancelled.withLock({ $0 }) { throw CancellationError() }
+                        if writeFailed { throw ProviderError.processFailed(-1, "Provider closed its input.") }
                         continuation.resume(returning: Output(
                             exitCode: proc.terminationStatus,
                             stdout: String(data: outData, encoding: .utf8) ?? "",
@@ -580,10 +599,11 @@ public enum CancellableProcess {
                 }
             }
         } onCancel: {
-            if proc.isRunning {
-                proc.terminate()
-            }
+            cancelled.withLock { $0 = true }
+            if proc.isRunning { proc.terminate() }
         }
+        try Task.checkCancellation()
+        return output
     }
 
     public static func standardSearchPaths(home: String = NSHomeDirectory()) -> [String] {

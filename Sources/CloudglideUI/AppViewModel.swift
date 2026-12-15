@@ -264,6 +264,10 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func openComposer(tab: CloudglideTab = .live) {
+        if showingWelcome && onboardingStep == .permissions {
+            restorePermissionsStep()
+            return
+        }
         if showingWelcome && !canCompleteWelcome {
             onboardingStep = .voice
             return
@@ -315,6 +319,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func openWelcome(step: OnboardingStep = .agent, preferManual: Bool = false) {
+        pendingPermissionPane = nil
         onboardingStep = step
         onboardingPreferManual = preferManual
         showingWelcome = true
@@ -369,12 +374,18 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func removeOpenAIAPIKey() {
-        APIKeyKeychainStore.delete(account: "openai-api")
-        hasOpenAIAPIKey = APIKeyKeychainStore.resolveOpenAIKey() != nil
-        if selectedProviderID == "openai-api" && !hasOpenAIAPIKey {
-            Task { await refreshDiagnostics() }
+        guard APIKeyKeychainStore.delete(account: "openai-api") else {
+            loginMessage = "Could not remove the OpenAI key from Keychain."
+            return
         }
-        loginMessage = "Removed OpenAI API key from Keychain."
+        openAIAPIKeyInput = ""
+        hasOpenAIAPIKey = APIKeyKeychainStore.resolveOpenAIKey() != nil
+        if selectedProviderID == "openai-api" {
+            stopOrPause()
+            selectProvider(id: "openai-api", model: selectedModel)
+        }
+        loginMessage = hasOpenAIAPIKey ? "Keychain entry removed. OPENAI_API_KEY is still set."
+                                     : "Removed OpenAI API key from Keychain."
     }
 
     public func connectDirectAPI(_ provider: DirectAPI, onboarding: Bool) {
@@ -410,8 +421,7 @@ public final class CloudglideViewModel: ObservableObject {
     public func removeDirectKey(_ provider: DirectAPI) {
         let id = provider.rawValue
         if signingIn == id { cancelLogin() }
-        APIKeyKeychainStore.delete(account: id)
-        guard APIKeyKeychainStore.load(account: id) == nil else {
+        guard APIKeyKeychainStore.delete(account: id) else {
             loginMessage = "Could not remove the key from Keychain."
             return
         }
@@ -459,7 +469,10 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func removeGoKey() {
-        APIKeyKeychainStore.delete(account: OpenCodeGoProvider.id)
+        guard APIKeyKeychainStore.delete(account: OpenCodeGoProvider.id) else {
+            loginMessage = "Could not remove the Go key from Keychain."
+            return
+        }
         hasGoKey = APIKeyKeychainStore.load(account: OpenCodeGoProvider.id) != nil
         guard !hasGoKey else { loginMessage = "Could not remove the Go key."; return }
         goKeyInput = ""
@@ -685,6 +698,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func hideToBackground() {
+        pendingPermissionPane = nil
         stopOrPause()
         clearConsentState()
         hovered = false
@@ -800,6 +814,12 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func refreshAccess() {
         let status = PermissionsManager.currentStatus()
+        if let pane = pendingPermissionPane,
+           (pane == "Privacy_Accessibility" && status.accessibility) ||
+           (pane == "Privacy_ScreenCapture" && status.screenRecording) ||
+           (pane == "Privacy_Microphone" && status.microphone == "authorized") {
+            restorePermissionsStep()
+        }
         guard status != permissions else { return }
         let changedAX = permissions.accessibility != status.accessibility
         permissions = status
@@ -845,16 +865,35 @@ public final class CloudglideViewModel: ObservableObject {
         }
     }
 
+    private var pendingPermissionPane: String?
+
+    private func restorePermissionsStep() {
+        pendingPermissionPane = nil
+        guard showingWelcome, onboardingStep == .permissions, !isExpanded else { return }
+        isExpanded = true
+        onExpandStateChanged?(true)
+    }
+
     public func requestAccess(_ pane: String) {
-        // A floating panel otherwise obscures the system authorization sheet.
-        if isExpanded { collapseComposer() }
+        // Yield space to TCC without treating Allow as completion or dismissal.
+        if showingWelcome && onboardingStep == .permissions {
+            pendingPermissionPane = pane
+            isExpanded = false
+            onExpandStateChanged?(false)
+        } else if isExpanded {
+            collapseComposer()
+        }
         refreshAccess()
         if pane == "Privacy_ScreenCapture", !permissions.screenRecording {
             PermissionsManager.requestScreenRecording()
         } else if pane == "Privacy_Accessibility", !permissions.accessibility {
             PermissionsManager.requestAccessibilityPrompt()
         } else if pane == "Privacy_Microphone", permissions.microphone == "notDetermined" {
-            Task { _ = await PermissionsManager.requestMicrophone(); refreshAccess() }
+            Task {
+                _ = await PermissionsManager.requestMicrophone()
+                refreshAccess()
+                if pendingPermissionPane == pane { restorePermissionsStep() }
+            }
             return
         }
         PermissionsManager.openPrivacyPane(pane)
@@ -1948,6 +1987,10 @@ public final class CloudglideViewModel: ObservableObject {
             }
             if let api = DirectAPI(rawValue: id), !storedDirectKeys.contains(id), !usesEnvironmentKey(api) {
                 loginMessage = api.title + " disconnected. Choose another agent or reconnect."
+            } else if id == "openai-api" && !hasOpenAIAPIKey {
+                loginMessage = "OpenAI disconnected. Choose another agent or reconnect."
+            } else if id == "openai-api" && ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?.isEmpty == false {
+                loginMessage = "OpenAI is using OPENAI_API_KEY from the environment."
             } else if id == OpenCodeGoProvider.id && !hasGoKey {
                 loginMessage = "Go key removed. Choose another agent or reconnect."
             } else {

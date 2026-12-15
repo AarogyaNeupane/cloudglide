@@ -63,11 +63,11 @@ final class ReleaseUpdater: NSObject {
     @objc func checkNow() { check(initiatedByUser: true) }
 
     private func check(initiatedByUser: Bool) {
-        if initiatedByUser { manual = true }
         guard !checking,
               let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
         deferredCheck?.cancel()
         deferredCheck = nil
+        manual = initiatedByUser
         checking = true
         setTitle("Checking for Updates…")
         Task {
@@ -79,7 +79,7 @@ final class ReleaseUpdater: NSObject {
             do {
                 let data = try await ReleaseDownload.fetch(ReleaseUpdate.latestURL, limit: 2_000_000)
                 guard let update = try ReleaseUpdate.available(in: data, current: version) else {
-                    if manual { alert("You’re up to date", "Cloudglide \(version) is the latest stable release.") }
+                    if manual { await alert("You’re up to date", "Cloudglide \(version) is the latest stable release.") }
                     return
                 }
                 let reminder = "updateLater.\(update.version)"
@@ -98,7 +98,7 @@ final class ReleaseUpdater: NSObject {
                     prompt.addButton(withTitle: "Install and Restart")
                     prompt.addButton(withTitle: "Later").keyEquivalent = "\u{1b}"
                     if manual { NSApp.activate(ignoringOtherApps: true) }
-                    guard prompt.runModal() == .alertFirstButtonReturn else {
+                    guard await present(prompt) == .alertFirstButtonReturn else {
                         UserDefaults.standard.set(Date().addingTimeInterval(86400), forKey: reminder)
                         return
                     }
@@ -114,7 +114,7 @@ final class ReleaseUpdater: NSObject {
                         manualInstallVersion = update.version
                         return
                     }
-                    reveal(image)
+                    await reveal(image)
                 case .staged(let backup, let image):
                     // Keep the final activity check and atomic exchange in one MainActor turn.
                     // The mount has already been detached. No asynchronous work precedes swap.
@@ -129,7 +129,7 @@ final class ReleaseUpdater: NSObject {
                         if unattended {
                             try? FileManager.default.removeItem(at: image.deletingLastPathComponent())
                             manualInstallVersion = update.version
-                        } else { reveal(image) }
+                        } else { await reveal(image) }
                         return
                     }
                     defer { try? FileManager.default.removeItem(at: image.deletingLastPathComponent()) }
@@ -152,7 +152,7 @@ final class ReleaseUpdater: NSObject {
                 if manual {
                     let message = (error as? ReleaseUpdate.Failure)?.errorDescription
                         ?? "Check your connection and try again, or download the latest release from GitHub."
-                    alert("Update unavailable", message)
+                    await alert("Update unavailable", message)
                 }
             }
         }
@@ -160,21 +160,30 @@ final class ReleaseUpdater: NSObject {
 
     private var manualInstallVersion: String?
 
-    private func reveal(_ image: URL) {
+    private func reveal(_ image: URL) async {
         NSWorkspace.shared.activateFileViewerSelecting([image])
-        alert("Update verified", "Open the disk image in Finder. Quit Cloudglide, then drag Cloudglide to Applications and reopen it.")
+        await alert("Update verified", "Open the disk image in Finder. Quit Cloudglide, then drag Cloudglide to Applications and reopen it.")
     }
 
     private func setTitle(_ title: String) {
-        items.forEach { $0.title = title }
+        items.forEach { $0.title = title; $0.isEnabled = !checking }
         onStatus?(title, checking)
     }
 
-    private func alert(_ title: String, _ message: String) {
+    // AppKit may start a nested run loop. Let the current main-queue job return first.
+    private func present(_ prompt: NSAlert) async -> NSApplication.ModalResponse {
+        await withCheckedContinuation { continuation in
+            RunLoop.main.perform {
+                MainActor.assumeIsolated { continuation.resume(returning: prompt.runModal()) }
+            }
+        }
+    }
+
+    private func alert(_ title: String, _ message: String) async {
         let prompt = NSAlert()
         prompt.messageText = title
         prompt.informativeText = message
-        prompt.runModal()
+        _ = await present(prompt)
     }
 }
 
@@ -251,7 +260,7 @@ private final class ReleaseDownload: NSObject, URLSessionTaskDelegate {
         try execute("/usr/bin/codesign", ["--verify", "--strict", "-R=" + developer, image.path])
         let mount = folder.appendingPathComponent("volume")
         try execute("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount.path, image.path])
-        defer { try? execute("/usr/bin/hdiutil", ["detach", mount.path]) }
+        defer { detach(mount) }
 
         let source = mount.appendingPathComponent("Cloudglide.app")
         try verify(source, version: update.version)
@@ -296,6 +305,15 @@ private final class ReleaseDownload: NSObject, URLSessionTaskDelegate {
         guard let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               info["CFBundleIdentifier"] as? String == appID,
               info["CFBundleShortVersionString"] as? String == version else { throw Failure.verification }
+    }
+
+    // A private read-only image can briefly remain busy while Finder inspects it.
+    private static func detach(_ mount: URL) {
+        for attempt in 0..<3 {
+            if (try? execute("/usr/bin/hdiutil", ["detach", mount.path])) != nil { return }
+            if attempt < 2 { Thread.sleep(forTimeInterval: 0.15) }
+        }
+        NSLog("Cloudglide could not detach the temporary update volume.")
     }
 
     private static func execute(_ path: String, _ arguments: [String]) throws {

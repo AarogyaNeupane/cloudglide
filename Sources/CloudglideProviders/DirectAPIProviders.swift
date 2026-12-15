@@ -151,7 +151,7 @@ public enum DirectAPI: String, CaseIterable, Sendable {
 }
 
 /// Sanitized user-facing errors for direct API adapters. Never includes raw server payloads or secrets.
-public enum DirectAPIError: Error, LocalizedError, Equatable, Sendable {
+public enum DirectAPIError: UserFacingProviderError, Equatable, Sendable {
     case invalidKey(DirectAPI)
     case billingOrAccess(DirectAPI)
     case rateLimited(DirectAPI)

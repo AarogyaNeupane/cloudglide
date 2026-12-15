@@ -132,6 +132,7 @@ public actor ClaudePersistentSession {
 
         var lineData = try JSONSerialization.data(withJSONObject: payload)
         lineData.append(0x0A)
+        try Task.checkCancellation()
         try handle.write(lineData)
 
         let result: TurnResult = try await withTaskCancellationHandler {
@@ -212,6 +213,8 @@ public actor ClaudePersistentSession {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
+        try Task.checkCancellation()
+        try CancellableProcess.prepareInput(inPipe)
         try proc.run()
         self.stdoutBuffer = Data()
         self.turnsOnCurrentProcess = 0

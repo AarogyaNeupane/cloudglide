@@ -118,6 +118,7 @@ public actor MemoryStore {
 
     private static func bootstrapSchema(db: OpaquePointer?) throws {
         let sql = """
+        PRAGMA busy_timeout = 2000;
         PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
 
