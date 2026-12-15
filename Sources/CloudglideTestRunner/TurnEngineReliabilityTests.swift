@@ -1347,6 +1347,27 @@ public enum TurnEngineReliabilityTests {
             try checkEqual(await provider.callCount, 2, "Exactly one decision after the budget is spent, to observe the final screen")
         }
 
+        // Subcase H2: A wait cut short by the budget cannot report success, even when the decision claims done.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = LongExportDesktop(requiredTicks: .max)
+            let provider = RecordingContextProvider(decisions: [
+                ModelDecision(spokenReply: "Done.", actions: [DesktopAction(kind: .wait, durationMs: 400, reason: "Wait")], needsVerification: false, done: true)
+            ])
+            let engine = TurnEngine(
+                provider: provider,
+                screen: desktop,
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 0, maxWaitPerTurnMs: 50, progressPollMs: 1)
+            )
+
+            let result = await engine.submitInstruction("Wait for the export")
+            try check(!result.succeeded, "A shortened wait must not be accepted as completion")
+            try checkEqual(result.finalReply, TurnEngine.stillWaitingReply)
+            try checkEqual(await desktop.executedActions.count, 1)
+        }
+
         // Subcase I: Streamed waits run in the turn, so a wait never lets a dependent click run without a fresh observation.
         do {
             let store = try MemoryStore(databasePath: ":memory:")
@@ -1388,7 +1409,13 @@ public enum TurnEngineReliabilityTests {
             )
 
             let turn = Task { await engine.submitInstruction("Export the video") }
-            try await Task.sleep(nanoseconds: 60_000_000)
+            var waitStarted = false
+            for _ in 0..<500 where !waitStarted {
+                try await Task.sleep(nanoseconds: 5_000_000)
+                waitStarted = await desktop.executedKinds.contains(.wait)
+            }
+            try check(waitStarted, "The turn must reach the wait before the interrupt")
+            try await Task.sleep(nanoseconds: 20_000_000)
             _ = await engine.interrupt(reason: "User stopped")
             let result = await turn.value
             try check(result.cancelled, "Interrupted wait must report cancellation, got: \(result.finalReply)")

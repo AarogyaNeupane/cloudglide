@@ -92,7 +92,7 @@ public struct TurnEngineConfig: Sendable {
     /// Wall-clock budget (ms) per turn for steps that only wait on a long-running operation (export, render, download).
     /// Waiting steps do not consume `maxStepsPerTurn`; once this budget is spent the turn ends with a resumable reply.
     public let maxWaitPerTurnMs: Double
-    /// Delay (ms) before re-observing when the model asks to look again without acting, so asynchronous progress can show.
+    /// Delay (ms) between re-observations while the screen shows an operation still progressing.
     public let progressPollMs: UInt64
 
     public init(
@@ -575,6 +575,7 @@ public actor TurnEngine {
         var step = -1
         var budgetedSteps = 0
         var waitingMs: Double = 0
+        var waitBudgetExhausted = false
         var lastEmptyStepFrame: FrameStateSnapshot?
 
         while budgetedSteps < config.maxStepsPerTurn {
@@ -770,7 +771,7 @@ public actor TurnEngine {
                 } ?? false
                 lastEmptyStepFrame = currentFrameSnapshot
                 if screenProgressed {
-                    if waitingMs >= config.maxWaitPerTurnMs {
+                    if waitBudgetExhausted || waitingMs >= config.maxWaitPerTurnMs {
                         if isCancelled(epoch: epoch) {
                             cancelledTurns += 1
                             return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
@@ -791,7 +792,9 @@ public actor TurnEngine {
                     await setState(.idle)
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: inconclusiveReply, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
-                let reobserveDelayMs = max(config.verificationSettleMs, config.progressPollMs)
+                let reobserveDelayMs = stepWasWaiting
+                    ? min(max(config.verificationSettleMs, config.progressPollMs), UInt64(max(0, config.maxWaitPerTurnMs - waitingMs - (MonotonicClock.nowMs() - stepStartMs))))
+                    : config.verificationSettleMs
                 if reobserveDelayMs > 0 {
                     await setState(.verifying)
                     try? await Task.sleep(nanoseconds: reobserveDelayMs * 1_000_000)
@@ -806,7 +809,7 @@ public actor TurnEngine {
             // A step that only waits on a long-running operation spends the wait budget instead of the step budget.
             let plannedActions = decision.actions.prefix { $0.kind != .finish }
             if !plannedActions.isEmpty && plannedActions.allSatisfy({ $0.kind == .wait }) {
-                if waitingMs >= config.maxWaitPerTurnMs {
+                if waitBudgetExhausted || waitingMs >= config.maxWaitPerTurnMs {
                     if isCancelled(epoch: epoch) {
                         cancelledTurns += 1
                         return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
@@ -823,6 +826,7 @@ public actor TurnEngine {
             var executedMutatingAction = false
             var executedAnyStepAction = false
             var lastExecutedKindInStep: DesktopActionKind? = nil
+            var waitBudgetSpentInStep = false
             var stepInlineAnnotations: [ScreenAnnotation] = alreadyStreamedAnnotations.isEmpty ? decision.annotations : alreadyStreamedAnnotations
 
             for (actionIndex, action) in decision.actions.enumerated() {
@@ -889,12 +893,16 @@ public actor TurnEngine {
                 var action = action
                 if stepWasWaiting && action.kind == .wait {
                     let remainingMs = config.maxWaitPerTurnMs - waitingMs - (MonotonicClock.nowMs() - stepStartMs)
-                    if remainingMs <= 0 {
+                    if waitBudgetSpentInStep || remainingMs < Double(Self.minimumWaitMs) {
+                        waitBudgetSpentInStep = true
+                        waitBudgetExhausted = true
                         break
                     }
                     let requestedMs = action.durationMs ?? 250
-                    if Double(requestedMs) > remainingMs {
-                        action = DesktopAction(id: action.id, kind: .wait, durationMs: max(1, Int(remainingMs)), reason: action.reason)
+                    if Double(requestedMs) >= remainingMs {
+                        action = DesktopAction(id: action.id, kind: .wait, durationMs: Int(remainingMs), reason: action.reason)
+                        waitBudgetSpentInStep = true
+                        waitBudgetExhausted = true
                     }
                 }
 
@@ -951,7 +959,7 @@ public actor TurnEngine {
 
                 // Respect user physical input quiet period before pointer/keyboard writes
                 let sincePhysicalMs = MonotonicClock.nowMs() - lastUserPhysicalInputMs
-                if lastUserPhysicalInputMs > 0 && sincePhysicalMs < config.userInterventionQuietMs {
+                if action.kind != .wait && lastUserPhysicalInputMs > 0 && sincePhysicalMs < config.userInterventionQuietMs {
                     let waitMs = UInt64(max(0, config.userInterventionQuietMs - sincePhysicalMs))
                     try? await Task.sleep(nanoseconds: waitMs * 1_000_000)
                     if isCancelled(epoch: epoch) {
@@ -1244,8 +1252,11 @@ public actor TurnEngine {
             if executedMutatingAction {
                 await setState(.verifying)
                 let verifyStartMs = MonotonicClock.nowMs()
-                if config.verificationSettleMs > 0 {
-                    try? await Task.sleep(nanoseconds: config.verificationSettleMs * 1_000_000)
+                let settleMs = stepWasWaiting
+                    ? min(config.verificationSettleMs, UInt64(max(0, config.maxWaitPerTurnMs - waitingMs - (verifyStartMs - stepStartMs))))
+                    : config.verificationSettleMs
+                if settleMs > 0 {
+                    try? await Task.sleep(nanoseconds: settleMs * 1_000_000)
                 }
                 if !isCancelled(epoch: epoch) {
                     guard (try? await screen.captureFreshFrame()) != nil else {
@@ -1287,7 +1298,7 @@ public actor TurnEngine {
             }
 
             let stepCompletedCleanly = !needsReobserveDueToStale && !needsReplanAfterAction
-            if decision.done && !decision.needsVerification && stepCompletedCleanly {
+            if decision.done && !decision.needsVerification && stepCompletedCleanly && !waitBudgetSpentInStep {
                 try? await memory.updateTask(id: taskRecord.id, state: "completed", summary: finalReply)
                 succeededTurns += 1
                 await setState(.idle)
@@ -1311,6 +1322,8 @@ public actor TurnEngine {
         return TurnResult(turnID: turnID, taskID: taskID, succeeded: false, cancelled: false, finalReply: Self.stillWaitingReply, outcomes: outcomes, stepsExecuted: stepsExecuted)
     }
 
+    /// Shortest wait worth dispatching; macOS input clamps shorter waits up to this value.
+    private static let minimumWaitMs = 10
     private static let maxConsecutiveEmptySteps = 2
     private static let maxConsecutiveDuplicateSteps = 2
     private static let maxTotalDuplicateSteps = 2
