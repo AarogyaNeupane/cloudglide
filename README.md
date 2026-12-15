@@ -91,3 +91,7 @@ CLI commands that send screen context (`run`, `demo`, `benchmark`) require `--sh
 ## Documentation
 
 - [Architecture & Measurements](docs/ARCHITECTURE.md)
+
+## License
+
+MIT. See [LICENSE](LICENSE).
