@@ -110,11 +110,17 @@ struct IslandSurface: View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let highContrast = contrast == .increased
         ZStack {
+            #if compiler(>=6.2)
             if #available(macOS 26, *), !opaque {
                 Color.clear.glassEffect(.regular, in: shape)
             } else if !opaque {
                 shape.fill(.ultraThinMaterial)
             }
+            #else
+            if !opaque {
+                shape.fill(.ultraThinMaterial)
+            }
+            #endif
             shape.fill(Color(white: 0.068).opacity(opaque ? 1 : 0.79))
                 .shadow(color: .black.opacity(0.16), radius: 3, y: 1)
             if highContrast {

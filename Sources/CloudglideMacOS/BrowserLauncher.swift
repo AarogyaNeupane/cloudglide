@@ -317,7 +317,7 @@ private final class LiveBrowserLaunchEnvironment: BrowserLaunchEnvironment {
         BrowserActivationTracker.shared.record(processIdentifier: processIdentifier)
     }
 
-    private static func snapshot(from app: NSRunningApplication) -> RunningBrowserSnapshot {
+    private nonisolated static func snapshot(from app: NSRunningApplication) -> RunningBrowserSnapshot {
         RunningBrowserSnapshot(
             processIdentifier: app.processIdentifier,
             bundleIdentifier: app.bundleIdentifier,

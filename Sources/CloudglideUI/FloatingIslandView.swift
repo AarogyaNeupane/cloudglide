@@ -527,7 +527,7 @@ public struct FloatingIslandView: View {
                     positionTile(preset)
                 }
             }
-            Toggle(isOn: Binding(get: { dockVisibility.isHidden }, set: dockVisibility.setHidden)) {
+            Toggle(isOn: Binding(get: { dockVisibility.isHidden }, set: { dockVisibility.setHidden($0) })) {
                 Text("Hide Dock icon")
                     .font(.system(size: 13, weight: .medium))
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -901,12 +901,17 @@ public struct FloatingIslandView: View {
             .padding(.horizontal, 12)
             .frame(height: onboarding ? 36 : 30)
             .background {
+                #if compiler(>=6.2)
                 if #available(macOS 26, *), !reduceTransparency && contrast != .increased {
                     Color.clear.glassEffect(.regular.interactive(), in: Capsule())
                 } else {
                     Capsule().fill(Color(white: 0.19))
                         .overlay(Capsule().strokeBorder(.white.opacity(contrast == .increased ? 0.75 : 0.18)))
                 }
+                #else
+                Capsule().fill(Color(white: 0.19))
+                    .overlay(Capsule().strokeBorder(.white.opacity(contrast == .increased ? 0.75 : 0.18)))
+                #endif
             }
             .contentShape(Capsule())
         }

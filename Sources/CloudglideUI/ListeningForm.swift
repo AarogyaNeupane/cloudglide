@@ -147,7 +147,7 @@ private struct FilmInputs {
 }
 
 /// Only the ink is shaded. Devices without Metal keep the same animated silhouette.
-private final class FilmRenderer: Sendable {
+private final class FilmRenderer: @unchecked Sendable {
     static let shared = Task.detached(priority: .userInitiated) { try? FilmRenderer() }
     let device: any MTLDevice
     let queue: any MTLCommandQueue

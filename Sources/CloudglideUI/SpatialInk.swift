@@ -464,6 +464,7 @@ private final class AnswerCard: NSView {
         let solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let radius = min(bounds.height / 2, compact ? 12 : 15)
         if !solid {
+            #if compiler(>=6.2)
             if #available(macOS 26, *) {
                 let glass = NSGlassEffectView(frame: bounds)
                 glass.style = .regular
@@ -480,6 +481,17 @@ private final class AnswerCard: NSView {
                 frost.layer?.masksToBounds = true
                 addSubview(frost)
             }
+            #else
+            let frost = NSVisualEffectView(frame: bounds)
+            frost.blendingMode = .behindWindow
+            frost.state = .active
+            frost.material = .hudWindow
+            frost.wantsLayer = true
+            frost.layer?.cornerRadius = radius
+            frost.layer?.cornerCurve = .continuous
+            frost.layer?.masksToBounds = true
+            addSubview(frost)
+            #endif
             layer?.shadowColor = NSColor.black.cgColor
             layer?.shadowOffset = CGSize(width: 0, height: -3)
             layer?.shadowOpacity = 0.24

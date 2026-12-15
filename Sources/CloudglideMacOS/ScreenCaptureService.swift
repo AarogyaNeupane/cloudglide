@@ -4,7 +4,7 @@ import CoreGraphics
 import CoreImage
 import CoreMedia
 import CoreVideo
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import ImageIO
 import UniformTypeIdentifiers
 import os

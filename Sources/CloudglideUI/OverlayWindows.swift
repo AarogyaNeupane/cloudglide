@@ -591,10 +591,20 @@ public final class AnnotationOverlayController {
         panel.orderFrontRegardless()
     }
 
+    #if compiler(>=6.2)
     isolated deinit {
         // A running display link can retain the canvas beyond its controller.
         canvas.hidePointerGuide()
     }
+    #else
+    deinit {
+        // A running display link can retain the canvas beyond its controller.
+        let canvas = self.canvas
+        Task { @MainActor in
+            canvas.hidePointerGuide()
+        }
+    }
+    #endif
 
     public var windowID: CGWindowID { CGWindowID(panel.windowNumber) }
 
