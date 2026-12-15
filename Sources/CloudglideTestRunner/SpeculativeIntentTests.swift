@@ -12,12 +12,14 @@ enum SpeculativeIntentTests {
 
         func resolveApplication(_ name: String) async -> Bool {
             if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
+            guard !Task.isCancelled else { return false }
             resolvedApps.append(name)
             return true
         }
 
         func resolveHost(_ host: String) async -> Bool {
             if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
+            guard !Task.isCancelled else { return false }
             resolvedHosts.append(host)
             return true
         }
@@ -115,7 +117,14 @@ enum SpeculativeIntentTests {
         let elapsed = MonotonicClock.nowMs() - start
         try expect(elapsed < 100, "Observing and finalizing must not wait for slow effects (took \(elapsed) ms)")
         await controller.drain()
-        try expectEqual(await effects.resolvedApps, ["Chess"])
+        try expectEqual(await effects.resolvedApps, [], "A lookup for a target the final transcript dropped is cancelled")
+        try expectEqual(await effects.resolvedHosts, ["github.com"], "The confirmed target's lookup completes")
+
+        await controller.beginUtterance(2)
+        await controller.observePartial("Open Chess", utterance: 2)
+        await controller.cancel(utterance: 2)
+        await controller.drain()
+        try expectEqual(await effects.resolvedApps, [], "Cancelling an utterance cancels its pending lookups")
     }
 
     static func controllerRejectsLateAndOutOfOrderMessages() async throws {
@@ -129,10 +138,14 @@ enum SpeculativeIntentTests {
         _ = await controller.finalize("Open Chess", utterance: 2)
         try expect(await controller.observePartial("Open Chess", utterance: 2).isEmpty, "A finalized utterance accepts no partials")
 
-        await controller.beginUtterance(4)
-        await controller.beginUtterance(3)
-        try expect(await controller.observePartial("Open Chess", utterance: 3).isEmpty, "A late begin cannot reopen an older utterance")
-        try expectEqual(await controller.observePartial("Open Chess", utterance: 4).count, 1, "The newest utterance stays open")
+        await controller.cancel(utterance: 5)
+        await controller.beginUtterance(5)
+        try expect(await controller.observePartial("Open Chess", utterance: 5).isEmpty, "A cancel delivered before its begin keeps the utterance closed")
+
+        await controller.beginUtterance(7)
+        await controller.beginUtterance(6)
+        try expect(await controller.observePartial("Open Chess", utterance: 6).isEmpty, "A late begin cannot reopen an older utterance")
+        try expectEqual(await controller.observePartial("Open Chess", utterance: 7).count, 1, "The newest utterance stays open")
         await controller.drain()
         try expectEqual(await effects.resolvedApps, ["Chess"])
     }

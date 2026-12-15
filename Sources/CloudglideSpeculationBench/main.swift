@@ -264,18 +264,23 @@ func measureLaunch(appName: String, runs: Int) async -> [LaunchSample] {
         print("skip \(appName): not installed"); return []
     }
     let previous = NSWorkspace.shared.frontmostApplication
-    let visible = NSWorkspace.OpenConfiguration()
-    visible.activates = true
-    visible.addsToRecentItems = false
+    let fresh = NSWorkspace.OpenConfiguration()
+    fresh.activates = true
+    fresh.addsToRecentItems = false
+    fresh.createsNewApplicationInstance = true
     let hidden = NSWorkspace.OpenConfiguration()
     hidden.activates = false
     hidden.hides = true
     hidden.addsToRecentItems = false
+    hidden.createsNewApplicationInstance = true
+    let reopen = NSWorkspace.OpenConfiguration()
+    reopen.activates = true
+    reopen.addsToRecentItems = false
     var samples: [LaunchSample] = []
     for _ in 0..<runs {
         guard !isRunning(app.bundleID) else { print("skip \(appName): a user instance is running"); break }
         let t0 = MonotonicClock.nowMs()
-        let cold = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: visible)
+        let cold = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: fresh)
         _ = await waitUntil(5_000) { cold?.isActive == true || NSWorkspace.shared.frontmostApplication?.processIdentifier == cold?.processIdentifier }
         let coldMs = MonotonicClock.nowMs() - t0
         await terminateOwned(cold)
@@ -292,7 +297,7 @@ func measureLaunch(appName: String, runs: Int) async -> [LaunchSample] {
         let t2 = MonotonicClock.nowMs()
         prepared.unhide()
         prepared.activate(options: [.activateAllWindows])
-        _ = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: visible)
+        _ = try? await NSWorkspace.shared.openApplication(at: app.url, configuration: reopen)
         _ = await waitUntil(5_000) { prepared.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == prepared.processIdentifier }
         let warmMs = MonotonicClock.nowMs() - t2
         await terminateOwned(prepared)

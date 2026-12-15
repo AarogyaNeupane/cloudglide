@@ -1207,7 +1207,11 @@ public final class CloudglideViewModel: ObservableObject {
                 if currentSpeechID == self.speechID { self.decodeTask = nil }
             }
             do {
-                let early = await candidateJob?.value
+                let early = await withTaskCancellationHandler {
+                    await candidateJob?.value
+                } onCancel: {
+                    candidateJob?.cancel()
+                }
                 let result: STTResult
                 if let early {
                     result = early
@@ -1382,6 +1386,7 @@ public final class CloudglideViewModel: ObservableObject {
             partialJob = nil
             decodeTask?.cancel()
             decodeTask = nil
+            cancelSpeculation()
             partialTranscript = ""
         }
         dismissToast()

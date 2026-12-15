@@ -357,6 +357,7 @@ public actor SpeculationController {
     private let effects: any SpeculationEffects
 
     private var utterance: UInt64 = 0
+    private var highestClosed: UInt64 = 0
     private var isOpen = false
     private var lastKey: String?
     private var stable = 0
@@ -364,7 +365,7 @@ public actor SpeculationController {
     private var dispatchedTargets: [String: SpeculativeTarget] = [:]
     private var actionsPerTarget: [String: Int] = [:]
     private var nextEffectID: UInt64 = 0
-    private var pendingEffects: [UInt64: Task<Void, Never>] = [:]
+    private var pendingEffects: [UInt64: (key: String, task: Task<Void, Never>)] = [:]
     public private(set) var ledger = SpeculationLedger()
 
     public init(predictor: SpeculativeIntentPredictor = SpeculativeIntentPredictor(), policy: SpeculationPolicy = SpeculationPolicy(), effects: any SpeculationEffects) {
@@ -373,10 +374,11 @@ public actor SpeculationController {
         self.effects = effects
     }
 
-    /// Opens a new utterance. Identifiers at or below the current one are ignored.
+    /// Opens a new utterance. Identifiers at or below the current or any closed one are ignored,
+    /// including one whose `finalize` or `cancel` arrived before its `beginUtterance`.
     public func beginUtterance(_ id: UInt64) {
-        guard id > utterance else { return }
-        closeCurrent()
+        guard id > utterance, id > highestClosed else { return }
+        closeCurrent(keeping: nil)
         utterance = id
         isOpen = true
         ledger.utterances += 1
@@ -407,20 +409,23 @@ public actor SpeculationController {
         dispatchedTargets[key] = prediction.target
         actionsPerTarget[key, default: 0] += 1
         ledger.actionsDispatched += 1
-        run(action)
+        run(action, key: key)
         return [Dispatch(action: action, target: prediction.target, confidence: confidence)]
     }
 
     /// Closes the utterance and classifies what was prepared against the final transcript.
     public func finalize(_ text: String, utterance id: UInt64) -> SpeculationVerdict {
-        guard isOpen, id == utterance else { return .idle }
-        defer { closeCurrent() }
-        guard !dispatchedTargets.isEmpty else {
-            ledger.idle += 1
+        guard isOpen, id == utterance else {
+            highestClosed = max(highestClosed, id)
             return .idle
         }
         let final = predictor.predict(text)?.target
         let finalKey = final?.key
+        defer { closeCurrent(keeping: finalKey) }
+        guard !dispatchedTargets.isEmpty else {
+            ledger.idle += 1
+            return .idle
+        }
         let hitTarget = finalKey.flatMap { dispatchedTargets[$0] }
         let wrong = dispatchedTargets.filter { $0.key != finalKey }
         ledger.wastedActions += wrong.keys.reduce(0) { $0 + (actionsPerTarget[$1] ?? 0) }
@@ -434,10 +439,14 @@ public actor SpeculationController {
         return .miss(predicted: Array(wrong.values), final: final)
     }
 
-    /// New speech, a decode failure or a stopped session: close the utterance without a verdict.
+    /// A decode failure, an abandoned decode or a stopped session: close the utterance without a
+    /// verdict and cancel its lookups that have not started. A closed utterance is left alone.
     public func cancel(utterance id: UInt64) {
-        guard id == utterance else { return }
-        closeCurrent()
+        guard id == utterance, isOpen else {
+            highestClosed = max(highestClosed, id)
+            return
+        }
+        closeCurrent(keeping: nil)
     }
 
     /// Effects still running. Completed effects are released as soon as they finish.
@@ -445,32 +454,37 @@ public actor SpeculationController {
 
     /// Waits for effects that are still running. Benchmarks and tests only.
     public func drain() async {
-        while let (_, task) = pendingEffects.first {
-            await task.value
+        while let (_, entry) = pendingEffects.first {
+            await entry.task.value
         }
     }
 
-    private func run(_ action: PrewarmAction) {
+    private func run(_ action: PrewarmAction, key: String) {
         let effects = effects
         nextEffectID &+= 1
         let id = nextEffectID
-        pendingEffects[id] = Task(priority: .utility) { [weak self] in
+        pendingEffects[id] = (key, Task(priority: .utility) { [weak self] in
             switch action {
             case .resolveApplication(let name): _ = await effects.resolveApplication(name)
             case .resolveHost(let host): _ = await effects.resolveHost(host)
             }
             await self?.effectFinished(id)
-        }
+        })
     }
 
     private func effectFinished(_ id: UInt64) {
         pendingEffects[id] = nil
     }
 
-    private func closeCurrent() {
+    /// Cancels lookups for every target except `keeping`. Lookups already issued complete.
+    private func closeCurrent(keeping key: String?) {
         if !dispatchedTargets.isEmpty {
             ledger.wastedActions += actionsPerTarget.values.reduce(0, +)
         }
+        for (_, entry) in pendingEffects where entry.key != key {
+            entry.task.cancel()
+        }
+        if isOpen { highestClosed = max(highestClosed, utterance) }
         isOpen = false
         lastKey = nil
         stable = 0

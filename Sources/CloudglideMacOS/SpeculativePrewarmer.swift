@@ -13,12 +13,13 @@ public struct SpeculativePrewarmer: SpeculationEffects {
 
     /// Refreshes the installed-app index (60 s TTL) so the committed launch skips the rescan.
     public func resolveApplication(_ name: String) async -> Bool {
-        (try? await index.resolveFlexible(name)) != nil
+        guard !Task.isCancelled else { return false }
+        return (try? await index.resolveFlexible(name)) != nil
     }
 
     /// Resolves through the system resolver, whose cache the browser shares.
     public func resolveHost(_ host: String) async -> Bool {
-        guard Self.isPlainHostname(host) else { return false }
+        guard Self.isPlainHostname(host), !Task.isCancelled else { return false }
         return await Task.detached(priority: .utility) {
             var hints = addrinfo()
             hints.ai_family = AF_UNSPEC
