@@ -17,10 +17,12 @@ public struct SpeculativePrewarmer: SpeculationEffects {
         return (try? await index.resolveFlexible(name)) != nil
     }
 
-    /// Resolves through the system resolver, whose cache the browser shares.
+    /// Resolves through the system resolver, whose cache the browser shares. Cancellation reaches
+    /// the blocking worker, which checks it immediately before the query.
     public func resolveHost(_ host: String) async -> Bool {
         guard Self.isPlainHostname(host), !Task.isCancelled else { return false }
-        return await Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .utility) { () -> Bool in
+            guard !Task.isCancelled else { return false }
             var hints = addrinfo()
             hints.ai_family = AF_UNSPEC
             hints.ai_socktype = SOCK_STREAM
@@ -28,7 +30,12 @@ public struct SpeculativePrewarmer: SpeculationEffects {
             let status = getaddrinfo(host, "443", &hints, &result)
             if let result { freeaddrinfo(result) }
             return status == 0
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     package static func isPlainHostname(_ host: String) -> Bool {
