@@ -92,15 +92,15 @@ Measured on an Apple M4 with Cohere Transcribe 2 Nano Q8 on Metal, using `swift 
 
 | Measure | Result |
 | --- | --- |
-| Final transcript ready after the endpoint, before → after | p50 44.9 ms → 0 ms, p95 77.5 ms → 0 ms (candidate reused 72/72) |
-| Correct target prepared before the final transcript | 48 of 57 utterances with a target (84%), median lead 791 ms, minimum 158 ms |
+| Final transcript ready after the endpoint, before → after | p50 41–45 ms → 0 ms, p95 57–78 ms → 0 ms (candidate reused 72/72 in each of two runs) |
+| Correct target prepared before the final transcript | 48 of 57 utterances with a target (84%), median lead 791–798 ms, minimum 158 ms |
 | Preparation with a wrong target (invisible lookups only) | 3 utterances per run with a superseded guess, 2 of 5 no-action utterances per run |
-| Predictor cost | 44 µs per transcript |
+| Predictor cost | 14–44 µs per transcript |
 | App index resolve, stale → prepared | 32–55 ms → 0.2–0.5 ms |
 | DNS for YouTube Studio, YouTube Music and Gmail, first → cached | 28–155 ms → 1–51 ms |
 | Not shipped: open Chess, Dictionary or Font Book, normal launch → after a hidden prelaunch | 68–209 ms → 11–23 ms |
 
-`say` speech has no hesitations, and real users will revoke more candidates. Each revocation costs at most one extra local decode (about 40 ms of GPU time). A revoked candidate that has not started yet is cancelled. The final decode can only queue behind one that is already running if the utterance ends within one decode time of the revocation. Two scenarios with a 300–350 ms pause were split into two utterances by the existing 420 ms endpoint. That is existing behavior. This measurement does not cover microphone capture or model inference.
+`say` speech has no hesitations, and real users will revoke more candidates. Each revocation costs at most one extra local decode (about 40 ms of GPU time). A revoked candidate that has not started yet is cancelled. The final decode can only queue behind one that is already running if the utterance ends within one decode time of the revocation. That requires a manual finish or the 25 s cap, since the silence endpoint is at least 420 ms away. Preview decodes on the same recognizer already have this bound. Two scenarios with a 300–350 ms pause were split into two utterances by the existing 420 ms endpoint. That is existing behavior. This measurement does not cover microphone capture or model inference.
 
 ## Design references and limits
 
