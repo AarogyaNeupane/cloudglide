@@ -319,6 +319,7 @@ struct CloudglideTestRunner {
             ("ACPPersistentSession warm session/new multi-turn reuse", testACPPersistentWarmReuse),
             ("ACP auth, mode/model config, thought filtering & usage parsing", testACPSubscriptionsAuthConfigAndThoughtFiltering),
             ("StreamingDecisionParser & TurnEngine live streaming dispatch overlap", testStreamingActionDispatchStartsBeforeTurnCompletes),
+            ("SpeechVADEngine rejects background noise/clicks while preserving natural pauses", testSpeechVADNoiseRejectionAndNaturalPauses),
             ("DecisionPrompt parses Spanish & English annotation requests", testAnnotationDecisionParsing)
         ]
 
@@ -1981,6 +1982,117 @@ struct CloudglideTestRunner {
         try expectEqual(executed.count, 1, "Streamed action must execute exactly once without duplicate replay")
         let metrics = await engine.metricsSnapshot()
         try expect(metrics.intentToFirstAction.p50Ms < 250.0, "TTFA (\(metrics.intentToFirstAction.p50Ms)ms) must fire BEFORE the 450ms trailing token stream finishes")
+    }
+
+    static func testSpeechVADNoiseRejectionAndNaturalPauses() async throws {
+        // Deterministic pseudo-random generator for reproducible synthetic broadband noise
+        var seed: UInt64 = 0x5EED_CAFE_1234_5678
+        func nextNoise(_ amp: Float) -> Float {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            let u = Float((seed >> 33) & 0xFFFF) / 32768.0 - 1.0
+            return u * amp
+        }
+
+        // Synthetic human vowel waveform (155 Hz fundamental + formants at 465 Hz & 930 Hz) + optional room noise
+        func makeSpeechFrames(count: Int, voiceAmp: Float, noiseAmp: Float, startIdx: Int) -> [[Float]] {
+            var frames: [[Float]] = []
+            for f in 0..<count {
+                var buf = [Float](repeating: 0, count: SpeechVADEngine.frameSamples)
+                for i in 0..<SpeechVADEngine.frameSamples {
+                    let t = Float((startIdx + f) * SpeechVADEngine.frameSamples + i) / 16000.0
+                    let v = sin(2 * .pi * 155 * t) * 0.50
+                          + sin(2 * .pi * 465 * t) * 0.35
+                          + sin(2 * .pi * 930 * t) * 0.15
+                    buf[i] = v * voiceAmp + nextNoise(noiseAmp)
+                }
+                frames.append(buf)
+            }
+            return frames
+        }
+
+        func makeNoiseFrames(count: Int, noiseAmp: Float) -> [[Float]] {
+            (0..<count).map { _ in (0..<SpeechVADEngine.frameSamples).map { _ in nextNoise(noiseAmp) } }
+        }
+
+        // Case 1: Speech followed by steady elevated background noise (AC/fan ~0.025) MUST finalize promptly (no hang!)
+        do {
+            var vad = SpeechVADEngine()
+            var started = 0
+            var completedAtMs: Double?
+            let frames = makeNoiseFrames(count: 30, noiseAmp: 0.015)
+                       + makeSpeechFrames(count: 100, voiceAmp: 0.14, noiseAmp: 0.015, startIdx: 30)
+                       + makeNoiseFrames(count: 160, noiseAmp: 0.032) // loud steady room/fan noise after speaking!
+            for (idx, f) in frames.enumerated() {
+                let ts = Double(idx) * 10.0
+                let (_, evs) = vad.processFrame(f[...], timestampMs: ts)
+                for ev in evs {
+                    if case .speechStarted = ev { started += 1 }
+                    if case .utteranceCompleted = ev { completedAtMs = ts }
+                }
+            }
+            try expectEqual(started, 1, "Must trigger once on clear speech")
+            try expect(completedAtMs != nil, "Elevated background noise after speaking must NEVER hang the utterance")
+            let endMs = completedAtMs!
+            // Speech ended at frame 130 (1300 ms); must finalize within 850 ms (<= 2150 ms)
+            try expect(endMs <= 2150.0, "Utterance must end promptly after speech ends despite background noise (got \(endMs)ms)")
+        }
+
+        // Case 2: Loud 20 ms keyboard click during trailing silence MUST NOT reset the countdown
+        do {
+            var vad = SpeechVADEngine()
+            var completedAtMs: Double?
+            let clickFrames = makeNoiseFrames(count: 2, noiseAmp: 0.25)
+            let frames = makeNoiseFrames(count: 20, noiseAmp: 0.005)
+                       + makeSpeechFrames(count: 90, voiceAmp: 0.14, noiseAmp: 0.005, startIdx: 20)
+                       + makeNoiseFrames(count: 20, noiseAmp: 0.005)
+                       + clickFrames
+                       + makeNoiseFrames(count: 80, noiseAmp: 0.005)
+            for (idx, f) in frames.enumerated() {
+                let ts = Double(idx) * 10.0
+                let (_, evs) = vad.processFrame(f[...], timestampMs: ts)
+                for ev in evs {
+                    if case .utteranceCompleted = ev { completedAtMs = ts }
+                }
+            }
+            try expect(completedAtMs != nil, "20ms keyboard click must not hang utterance")
+            let endMs = completedAtMs!
+            // Speech ended at 1100 ms; even with 20 ms click at 1300 ms, should finalize by ~1550 ms
+            try expect(endMs <= 1650.0, "Keyboard click must not reset trailing silence countdown (got \(endMs)ms)")
+        }
+
+        // Case 3: Natural 280 ms mid-sentence pause MUST stay ONE single utterance (never cut off!)
+        do {
+            var vad = SpeechVADEngine()
+            var utterances = 0
+            let frames = makeNoiseFrames(count: 20, noiseAmp: 0.004)
+                       + makeSpeechFrames(count: 80, voiceAmp: 0.13, noiseAmp: 0.004, startIdx: 20)
+                       + makeNoiseFrames(count: 28, noiseAmp: 0.004) // 280 ms natural pause
+                       + makeSpeechFrames(count: 80, voiceAmp: 0.13, noiseAmp: 0.004, startIdx: 128)
+                       + makeNoiseFrames(count: 80, noiseAmp: 0.004)
+            for (idx, f) in frames.enumerated() {
+                let (_, evs) = vad.processFrame(f[...], timestampMs: Double(idx) * 10.0)
+                for ev in evs {
+                    if case .utteranceCompleted = ev { utterances += 1 }
+                }
+            }
+            try expectEqual(utterances, 1, "Natural 280ms mid-sentence pause must stay one intact utterance")
+        }
+
+        // Case 4: Pure broadband fan/room noise + clicks with NO speech MUST NOT falsely trigger
+        do {
+            var vad = SpeechVADEngine()
+            var falseTriggers = 0
+            let frames = makeNoiseFrames(count: 100, noiseAmp: 0.025)
+                       + makeNoiseFrames(count: 2, noiseAmp: 0.22)
+                       + makeNoiseFrames(count: 120, noiseAmp: 0.030)
+            for (idx, f) in frames.enumerated() {
+                let (_, evs) = vad.processFrame(f[...], timestampMs: Double(idx) * 10.0)
+                for ev in evs {
+                    if case .speechStarted = ev { falseTriggers += 1 }
+                }
+            }
+            try expectEqual(falseTriggers, 0, "Broadband background noise and clicks must never falsely trigger speech")
+        }
     }
 
     static func testAnnotationDecisionParsing() async throws {

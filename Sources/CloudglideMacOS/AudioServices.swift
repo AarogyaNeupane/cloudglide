@@ -106,42 +106,19 @@ public final class AudioCaptureService {
         }
     }
 
-    // 16 kHz mono PCM timing and VAD parameters
-    private static let sampleRate: Double = 16_000
-    private static let frameSamples: Int = 160              // 10 ms analysis frame
-    private static let frameDurationMs: Double = 10.0
-    private static let leadInSamples: Int = 4_800           // 300 ms pre-roll
-    private static let maxUtteranceSamples: Int = 400_000   // exact 25.0 s ceiling
-    private static let maxTrailingSilenceSamples: Int = 3_200 // 200 ms acoustic tail kept for STT
+    // 16 kHz mono PCM timing delegated to SpeechVADEngine
+    private static let sampleRate: Double = SpeechVADEngine.sampleRate
+    private static let frameSamples: Int = SpeechVADEngine.frameSamples
+    private static let frameDurationMs: Double = SpeechVADEngine.frameDurationMs
     private static let maxQueuedSamples: Int = 32_000       // 2.0 s backpressure bound
-
-    private static let hpfAlpha: Float = 0.955              // ~120 Hz 1st-order HPF for VAD energy
-    private static let initialNoiseFloor: Float = 0.0025
-    private static let minNoiseFloor: Float = 0.0008
-    private static let maxNoiseFloor: Float = 0.045
-    private static let minStartThreshold: Float = 0.010
-    private static let minHoldThreshold: Float = 0.0065
-
-    private static let triggerVoicedFrames: Int = 12        // 120 ms voiced speech
-    private static let triggerConsecutiveFrames: Int = 7    // 70 ms unbroken speech (rejects clicks/typing)
-    private static let triggerStrongFrames: Int = 4         // 40 ms clearly above start threshold
-    private static let preTriggerAbortSilenceFrames: Int = 18 // 180 ms silence cancels false start
-    private static let preTriggerMaxFrames: Int = 80        // 800 ms cap on unconfirmed candidate
-
-    private static let shortSpeechCutoffFrames: Int = 250   // 2.5 s threshold between short and long commands
-    private static let shortSilenceEndpointFrames: Int = 32 // 320 ms crisp endpoint for short commands
-    private static let longSilenceEndpointFrames: Int = 44  // 440 ms endpoint for longer utterances
-    private static let previewIntervalFrames: Int = 95      // 950 ms before first preview and between previews
-    private static let maxPreviewTrailingSilenceFrames: Int = 2 // never start a preview once silence begins
-    private static let noiseWindowFrames: Int = 40          // 400 ms minimum-energy window while in speech
     private static let audioLevelIntervalMs: Double = 33.0  // ~30 Hz UI level updates
-    private static let resumeSpeechConfirmFrames: Int = 3   // 30 ms sustained voice required to cancel trailing silence
-    private static let busyBargeInVoicedFrames: Int = 22    // 220 ms clear speech required to interrupt an active turn
-    private static let busyBargeInConsecutiveFrames: Int = 12 // 120 ms unbroken speech when assistant is busy
 
     /// Raised while Cloudglide is actively thinking/acting so room noise, breathing, or speaker cues
     /// never accidentally abort an in-flight turn, while clear human speech still interrupts immediately.
-    public var assistantBusy: Bool = false
+    public var assistantBusy: Bool {
+        get { vad.assistantBusy }
+        set { vad.assistantBusy = newValue }
+    }
 
     private var engine: AVAudioEngine?
     private var tapInstalled = false
@@ -153,31 +130,10 @@ public final class AudioCaptureService {
     private var callbacks = Callbacks()
     private var generation = 0
 
-    // Streaming audio & VAD state (16 kHz mono float)
+    // Streaming audio buffer & SpeechVADEngine
     private var pendingSamples: [Float] = []
-    private var leadIn: [Float] = []
-    private var speechSamples: [Float] = []
-    private var inSpeech = false
-    private var triggered = false
-    private var activeSpeechFrames = 0
-    private var voicedFrames = 0
-    private var strongOnsetFrames = 0
-    private var consecutiveVoicedFrames = 0
-    private var maxConsecutiveVoicedFrames = 0
-    private var trailingSilenceFrames = 0
-    private var silenceBreakVoicedFrames = 0
-    private var speechPeakEnergy: Float = 0
-    private var lastPreviewAudioFrames = 0
-    private var lastVoiceSampleCount = 0
-    private var lastVoiceAtMs: Double = 0
+    private var vad = SpeechVADEngine()
     private var lastAudioLevelAtMs: Double = 0
-
-    // Adaptive noise floor & HPF state (VAD only; stored PCM stays untouched)
-    private var noiseFloor: Float = AudioCaptureService.initialNoiseFloor
-    private var windowMinEnergy: Float = .greatestFiniteMagnitude
-    private var windowFrameCount = 0
-    private var hpfPrevX: Float = 0
-    private var hpfPrevY: Float = 0
 
     public init() {}
 
@@ -300,7 +256,7 @@ public final class AudioCaptureService {
         drainAudioQueue(expectedToken: expectedToken)
         guard !Task.isCancelled, isListening, generation == expectedToken else { return }
 
-        if inSpeech, triggered {
+        if vad.inSpeech, vad.triggered {
             _ = finishUtteranceInternal(flushPending: true)
             guard !Task.isCancelled, isListening, generation == expectedToken else { return }
         }
@@ -424,234 +380,42 @@ public final class AudioCaptureService {
     }
 
     private func processFrame(_ frame: ArraySlice<Float>, timestampMs: Double, expectedToken: Int) -> Float {
-        let energy = highPassEnergy(frame)
-        let normalizedLevel = min(1.0, max(0.0, energy * 10.0))
-
-        let startBoost: Float = assistantBusy ? 1.45 : 1.0
-        let startThreshold = max(Self.minStartThreshold, noiseFloor * 2.6 + 0.004) * startBoost
-        let baseHold = max(Self.minHoldThreshold, noiseFloor * 1.8 + 0.0025)
-        // Track speaker voice loudness so dropping to room tone immediately counts as silence.
-        let relativeHold = min(speechPeakEnergy * 0.22, 0.032)
-        let holdThreshold = max(baseHold, relativeHold)
-
-        if !inSpeech {
-            leadIn.append(contentsOf: frame)
-            if leadIn.count > Self.leadInSamples {
-                leadIn.removeFirst(leadIn.count - Self.leadInSamples)
-            }
-            if energy < startThreshold {
-                updateIdleNoiseFloor(energy: energy)
-                return normalizedLevel
-            }
-
-            inSpeech = true
-            triggered = false
-            speechSamples = leadIn
-            leadIn.removeAll(keepingCapacity: true)
-            activeSpeechFrames = 0
-            voicedFrames = 0
-            strongOnsetFrames = 0
-            consecutiveVoicedFrames = 0
-            maxConsecutiveVoicedFrames = 0
-            trailingSilenceFrames = 0
-            silenceBreakVoicedFrames = 0
-            speechPeakEnergy = energy
-            lastPreviewAudioFrames = 0
-            lastVoiceSampleCount = speechSamples.count
-            lastVoiceAtMs = timestampMs
-            windowMinEnergy = energy
-            windowFrameCount = 0
-        } else {
-            let remaining = Self.maxUtteranceSamples - speechSamples.count
-            if remaining > 0 {
-                if frame.count <= remaining {
-                    speechSamples.append(contentsOf: frame)
-                } else {
-                    speechSamples.append(contentsOf: frame.prefix(remaining))
-                }
-            }
-        }
-
-        activeSpeechFrames += 1
-        updateInSpeechNoiseFloor(energy: energy)
-
-        let isStrong = energy >= startThreshold
-        let isVoiced = energy >= holdThreshold
-        if isVoiced {
-            if energy > speechPeakEnergy {
-                speechPeakEnergy = speechPeakEnergy * 0.65 + energy * 0.35
-            } else {
-                speechPeakEnergy = speechPeakEnergy * 0.992 + energy * 0.008
-            }
-            voicedFrames += 1
-            if isStrong { strongOnsetFrames += 1 }
-            consecutiveVoicedFrames += 1
-            if consecutiveVoicedFrames > maxConsecutiveVoicedFrames {
-                maxConsecutiveVoicedFrames = consecutiveVoicedFrames
-            }
-            if trailingSilenceFrames > 0 {
-                // Reject 10-20 ms breaths/clicks so they never reset the end-of-speech countdown.
-                silenceBreakVoicedFrames += 1
-                if silenceBreakVoicedFrames >= Self.resumeSpeechConfirmFrames || isStrong {
-                    trailingSilenceFrames = 0
-                    silenceBreakVoicedFrames = 0
-                    lastVoiceSampleCount = speechSamples.count
-                    lastVoiceAtMs = timestampMs
-                } else {
-                    trailingSilenceFrames += 1
-                }
-            } else {
-                lastVoiceSampleCount = speechSamples.count
-                lastVoiceAtMs = timestampMs
-            }
-        } else {
-            consecutiveVoicedFrames = 0
-            silenceBreakVoicedFrames = 0
-            trailingSilenceFrames += 1
-        }
-
-        if !triggered {
-            let reqVoiced = assistantBusy ? Self.busyBargeInVoicedFrames : Self.triggerVoicedFrames
-            let reqConsec = assistantBusy ? Self.busyBargeInConsecutiveFrames : Self.triggerConsecutiveFrames
-            let reqStrong = assistantBusy ? max(Self.triggerStrongFrames + 3, 7) : Self.triggerStrongFrames
-            if voicedFrames >= reqVoiced,
-               maxConsecutiveVoicedFrames >= reqConsec,
-               strongOnsetFrames >= reqStrong {
-                triggered = true
-                lastPreviewAudioFrames = 0
+        let (level, events) = vad.processFrame(frame, timestampMs: timestampMs)
+        for event in events {
+            guard isListening, generation == expectedToken else { return level }
+            switch event {
+            case .speechStarted:
                 callbacks.onSpeechStart()
-                guard isListening, generation == expectedToken else { return normalizedLevel }
-            } else if trailingSilenceFrames >= Self.preTriggerAbortSilenceFrames ||
-                      activeSpeechFrames >= Self.preTriggerMaxFrames ||
-                      speechSamples.count >= Self.maxUtteranceSamples {
-                abortCandidateSpeech()
-                return normalizedLevel
+            case .previewReady(let samples):
+                callbacks.onPreview(samples)
+            case .utteranceCompleted(let samples, let voiceEndMs):
+                callbacks.onUtteranceAudioReady(samples, voiceEndMs)
             }
         }
-
-        if triggered,
-           activeSpeechFrames - lastPreviewAudioFrames >= Self.previewIntervalFrames,
-           trailingSilenceFrames < Self.maxPreviewTrailingSilenceFrames {
-            lastPreviewAudioFrames = activeSpeechFrames
-            callbacks.onPreview(speechSamples)
-            guard isListening, generation == expectedToken else { return normalizedLevel }
-        }
-
-        let endpointSilenceFrames = activeSpeechFrames <= Self.shortSpeechCutoffFrames
-            ? Self.shortSilenceEndpointFrames
-            : Self.longSilenceEndpointFrames
-
-        if (triggered && trailingSilenceFrames >= endpointSilenceFrames) ||
-           speechSamples.count >= Self.maxUtteranceSamples {
-            _ = finishUtteranceInternal(flushPending: false)
-        }
-
-        return normalizedLevel
-    }
-
-    private func highPassEnergy(_ frame: ArraySlice<Float>) -> Float {
-        var sumSq: Float = 0
-        var prevX = hpfPrevX
-        var prevY = hpfPrevY
-        for raw in frame {
-            let x = raw.isFinite ? raw : 0
-            let y = Self.hpfAlpha * (prevY + x - prevX)
-            prevX = x
-            prevY = y
-            sumSq += y * y
-        }
-        hpfPrevX = prevX
-        hpfPrevY = prevY
-        return sqrt(sumSq / Float(frame.count))
-    }
-
-    private func updateIdleNoiseFloor(energy: Float) {
-        let rate: Float = energy < noiseFloor ? 0.08 : 0.015
-        let updated = noiseFloor + (energy - noiseFloor) * rate
-        noiseFloor = min(Self.maxNoiseFloor, max(Self.minNoiseFloor, updated))
-    }
-
-    private func updateInSpeechNoiseFloor(energy: Float) {
-        if energy < windowMinEnergy {
-            windowMinEnergy = energy
-        }
-        windowFrameCount += 1
-        guard windowFrameCount >= Self.noiseWindowFrames else { return }
-        // Steady elevated noise (fans, AC) has no syllable dips; track its floor so utterances never hang.
-        if windowMinEnergy > noiseFloor * 1.25 {
-            let updated = noiseFloor + (windowMinEnergy - noiseFloor) * 0.45
-            noiseFloor = min(Self.maxNoiseFloor, max(Self.minNoiseFloor, updated))
-        }
-        windowMinEnergy = .greatestFiniteMagnitude
-        windowFrameCount = 0
-    }
-
-    private func abortCandidateSpeech() {
-        let keepCount = min(Self.leadInSamples, speechSamples.count)
-        if keepCount > 0 {
-            leadIn = Array(speechSamples.suffix(keepCount))
-        }
-        resetUtteranceState()
+        return level
     }
 
     @discardableResult
     private func finishUtteranceInternal(flushPending: Bool) -> Bool {
-        guard isListening, inSpeech else { return false }
-        if flushPending, !pendingSamples.isEmpty, speechSamples.count < Self.maxUtteranceSamples {
-            let remaining = Self.maxUtteranceSamples - speechSamples.count
-            speechSamples.append(contentsOf: pendingSamples.prefix(remaining))
+        guard isListening, vad.inSpeech else { return false }
+        let extra: [Float]
+        if flushPending, !pendingSamples.isEmpty {
+            extra = pendingSamples
             pendingSamples.removeAll(keepingCapacity: true)
-        }
-
-        let wasTriggered = triggered
-        let voiceEndMs = lastVoiceAtMs
-        let captured: [Float]
-        if wasTriggered {
-            let cappedCount = min(speechSamples.count, Self.maxUtteranceSamples)
-            let trimEnd = min(cappedCount, lastVoiceSampleCount + Self.maxTrailingSilenceSamples)
-            if trimEnd > 0, trimEnd < speechSamples.count {
-                captured = Array(speechSamples.prefix(trimEnd))
-            } else if cappedCount < speechSamples.count {
-                captured = Array(speechSamples.prefix(cappedCount))
-            } else {
-                captured = speechSamples
-            }
         } else {
-            captured = []
+            extra = []
         }
-
-        resetUtteranceState()
-        guard wasTriggered, !captured.isEmpty else { return false }
+        guard let event = vad.finishUtterance(extraSamples: extra),
+              case .utteranceCompleted(let captured, let voiceEndMs) = event else {
+            return false
+        }
         callbacks.onUtteranceAudioReady(captured, voiceEndMs)
         return true
     }
 
-    private func resetUtteranceState() {
-        speechSamples.removeAll(keepingCapacity: true)
-        inSpeech = false
-        triggered = false
-        activeSpeechFrames = 0
-        voicedFrames = 0
-        strongOnsetFrames = 0
-        consecutiveVoicedFrames = 0
-        maxConsecutiveVoicedFrames = 0
-        trailingSilenceFrames = 0
-        silenceBreakVoicedFrames = 0
-        speechPeakEnergy = 0
-        lastPreviewAudioFrames = 0
-        lastVoiceSampleCount = 0
-        lastVoiceAtMs = 0
-        windowMinEnergy = .greatestFiniteMagnitude
-        windowFrameCount = 0
-    }
-
     private func resetAudioPipelineState() {
         pendingSamples.removeAll(keepingCapacity: true)
-        leadIn.removeAll(keepingCapacity: true)
-        resetUtteranceState()
+        vad.resetAll()
         lastAudioLevelAtMs = 0
-        noiseFloor = Self.initialNoiseFloor
-        hpfPrevX = 0
-        hpfPrevY = 0
     }
 }
