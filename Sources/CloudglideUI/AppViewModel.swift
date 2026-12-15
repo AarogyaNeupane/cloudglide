@@ -875,7 +875,7 @@ public final class CloudglideViewModel: ObservableObject {
         config.createsNewApplicationInstance = true
         config.arguments = ["gui", "--after-restart", String(ProcessInfo.processInfo.processIdentifier)]
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, _ in
-            if app != nil { Task { @MainActor in NSApp.terminate(nil) } }
+            if app != nil { terminateAfterRelaunch() }
         }
     }
 
