@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import ApplicationServices
 import Carbon
+import os
 import CloudglideCore
 
 public enum SensitiveCaptureReason: Error, Sendable, Equatable {
@@ -37,8 +38,365 @@ public struct ActiveAppSnapshot: Sendable, Equatable {
     }
 }
 
+/// Keeps the original slot indices even when AX reports an error for a single attribute.
+struct AXBatch {
+    private let values: [AnyObject?]
+    var succeeded: Bool { !values.isEmpty }
+
+    init(_ element: AXUIElement, _ attributes: [String]) {
+        // A timeout set on an application element need not carry over to its children.
+        AXUIElementSetMessagingTimeout(element, AccessibilityService.axMessagingTimeoutSeconds)
+        var result: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(
+            element, attributes as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &result
+        )
+        guard status == .success, let slots = result as? [AnyObject], slots.count == attributes.count else {
+            values = []
+            return
+        }
+        // A single AX request necessarily receives all slots at once. Drop sensitive
+        // content here, before a caller can retain it in a desktop or tree snapshot.
+        var decoded: [AnyObject?] = slots
+        if let valueIndex = attributes.firstIndex(of: kAXValueAttribute) {
+            for index in attributes.indices where attributes[index] == kAXSubroleAttribute || attributes[index] == kAXRoleAttribute {
+                if (slots[index] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == kAXSecureTextFieldSubrole {
+                    decoded[valueIndex] = nil
+                    if let selected = attributes.firstIndex(of: kAXSelectedTextAttribute) { decoded[selected] = nil }
+                    break
+                }
+            }
+        }
+        values = decoded
+    }
+
+    init(rawValues: [AnyObject?]) {
+        values = rawValues
+    }
+
+    subscript(index: Int) -> AnyObject? {
+        guard values.indices.contains(index), let object = values[index] else { return nil }
+        let type = CFGetTypeID(object)
+        if type == CFNullGetTypeID() { return nil }
+        if type == AXValueGetTypeID(), AXValueGetType(object as! AXValue) == .axError { return nil }
+        return object
+    }
+
+    func string(_ index: Int) -> String? {
+        (self[index] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func bool(_ index: Int) -> Bool? {
+        (self[index] as? NSNumber)?.boolValue
+    }
+
+    func element(_ index: Int) -> AXUIElement? {
+        guard let value = self[index], CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    func elements(_ index: Int, limit: Int = .max) -> [AXUIElement] {
+        guard let array = self[index] as? [AnyObject] else { return [] }
+        return array.prefix(limit).compactMap { object in
+            guard CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+            return (object as! AXUIElement)
+        }
+    }
+
+    private func axValue(_ index: Int, type: AXValueType) -> AXValue? {
+        guard let object = self[index], CFGetTypeID(object) == AXValueGetTypeID() else { return nil }
+        let value = object as! AXValue
+        return AXValueGetType(value) == type ? value : nil
+    }
+
+    func point(_ index: Int) -> CGPoint? {
+        var point = CGPoint.zero
+        guard let value = axValue(index, type: .cgPoint), AXValueGetValue(value, .cgPoint, &point) else { return nil }
+        return point
+    }
+
+    func size(_ index: Int) -> CGSize? {
+        var size = CGSize.zero
+        guard let value = axValue(index, type: .cgSize), AXValueGetValue(value, .cgSize, &size) else { return nil }
+        return size
+    }
+}
+
+/// The caller must supply the live privacy decision on every lookup, including cache hits.
+package final class FrontmostSnapshotCache: Sendable {
+    package struct Key: Equatable, Sendable {
+        let pid: pid_t
+        let bundleID: String
+        let windowNumber: CGWindowID?
+        let secureEventInput: Bool
+        let maxElements: Int
+        let maxDepth: Int
+        let focusGeneration: UInt64
+
+        package init(pid: pid_t, bundleID: String, windowNumber: CGWindowID?, secureEventInput: Bool,
+                     maxElements: Int, maxDepth: Int, focusGeneration: UInt64) {
+            self.pid = pid
+            self.bundleID = bundleID
+            self.windowNumber = windowNumber
+            self.secureEventInput = secureEventInput
+            self.maxElements = maxElements
+            self.maxDepth = maxDepth
+            self.focusGeneration = focusGeneration
+        }
+
+        var isSensitive: Bool {
+            secureEventInput || AccessibilityService.isForbiddenBundleID(bundleID)
+        }
+    }
+
+    private struct State: Sendable {
+        var entry: (key: Key, snapshot: ActiveAppSnapshot, storedMs: Double)?
+        var revision: UInt64 = 0
+
+        mutating func invalidate() {
+            revision &+= 1
+            entry = nil
+        }
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    package init() {}
+
+    func readRevision() -> UInt64 { state.withLock { $0.revision } }
+
+    package func invalidate() { state.withLock { $0.invalidate() } }
+
+    package func lookup(key: Key, sensitiveReason: SensitiveCaptureReason?, nowMs: Double) -> ActiveAppSnapshot? {
+        state.withLock { state in
+            guard sensitiveReason == nil, !key.isSensitive else {
+                state.invalidate()
+                return nil
+            }
+            guard let entry = state.entry else { return nil }
+            guard entry.key == key, (0..<60).contains(nowMs - entry.storedMs) else {
+                state.invalidate()
+                return nil
+            }
+            return entry.snapshot
+        }
+    }
+
+    package func store(_ snapshot: ActiveAppSnapshot, key: Key, sensitiveReason: SensitiveCaptureReason?,
+                       nowMs: Double, expectedRevision: UInt64? = nil) {
+        state.withLock { state in
+            guard sensitiveReason == nil, !key.isSensitive,
+                  snapshot.pid == key.pid, snapshot.bundleID == key.bundleID else {
+                state.invalidate()
+                return
+            }
+            // Don't repopulate a cache invalidated while a tree walk was in flight.
+            if let expectedRevision, expectedRevision != state.revision { return }
+            state.entry = (key, snapshot, nowMs)
+            state.revision &+= 1
+        }
+    }
+}
+
+struct StreamFocusStamp: Equatable, Sendable {
+    let pid: pid_t
+    let bundleID: String
+    let focusGeneration: UInt64
+}
+
+enum ActiveFocusTracker {
+    private struct State: Sendable {
+        var focus = StreamFocusStamp(pid: 0, bundleID: "", focusGeneration: 0)
+        var hooks: [UUID: @Sendable () -> Void] = [:]
+    }
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+
+    // NotificationCenter retains this process-lifetime observer. Install it off the frame callback.
+    private static let observeActivations: Void = {
+        _ = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
+        ) { notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            _ = update(app ?? NSWorkspace.shared.frontmostApplication, observedGeneration: nil)
+        }
+    }()
+
+    static func fastFocus() -> StreamFocusStamp { state.withLock { $0.focus } }
+    static var currentGeneration: UInt64 { fastFocus().focusGeneration }
+
+    static func syncFromWorkspace() -> StreamFocusStamp {
+        _ = observeActivations
+        let generation = currentGeneration
+        return update(NSWorkspace.shared.frontmostApplication, observedGeneration: generation)
+    }
+
+    private static func update(_ app: NSRunningApplication?, observedGeneration: UInt64?) -> StreamFocusStamp {
+        let pid = app?.processIdentifier ?? 0
+        let bundleID = app?.bundleIdentifier ?? ""
+        let change = state.withLock { state -> (StreamFocusStamp, [@Sendable () -> Void]?) in
+            let old = state.focus
+            // A workspace read must never overwrite a more recent activation notification.
+            if let observedGeneration,
+               observedGeneration != old.focusGeneration || (pid == old.pid && bundleID == old.bundleID) {
+                return (old, nil)
+            }
+            state.focus = StreamFocusStamp(pid: pid, bundleID: bundleID, focusGeneration: old.focusGeneration &+ 1)
+            return (state.focus, Array(state.hooks.values))
+        }
+        if let hooks = change.1 {
+            for hook in hooks { hook() }
+            AccessibilityService.invalidateCaches()
+        }
+        return change.0
+    }
+
+    static func addInvalidationHook(_ hook: @escaping @Sendable () -> Void) -> UUID {
+        _ = syncFromWorkspace()
+        let token = UUID()
+        state.withLock { $0.hooks[token] = hook }
+        return token
+    }
+
+    static func removeInvalidationHook(_ token: UUID) {
+        state.withLock { $0.hooks[token] = nil }
+    }
+}
+
 /// Inspects the frontmost macOS application's Accessibility tree cleanly and boundedly.
 public enum AccessibilityService {
+    package static let axMessagingTimeoutSeconds: Float = 0.18
+
+    private static func createApplicationElement(pid: pid_t) -> AXUIElement {
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
+        return element
+    }
+
+    private static func createSystemWideElement() -> AXUIElement {
+        let element = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
+        return element
+    }
+
+    package struct WindowListEntry: Sendable, Equatable {
+        package let windowID: CGWindowID
+        package let ownerPID: pid_t
+        package let layer: Int
+        package let alpha: Double
+        package let height: Double
+    }
+
+    private struct WindowListState: Sendable {
+        var entries: [WindowListEntry] = []
+        var refreshedMs: Double?
+        var refreshCount: UInt64 = 0
+    }
+
+    private static let windowList = OSAllocatedUnfairLock(initialState: WindowListState())
+    package static var windowListRefreshCount: UInt64 { windowList.withLock { $0.refreshCount } }
+    package static let snapshotCache = FrontmostSnapshotCache()
+
+    package static func invalidateCaches() {
+        snapshotCache.invalidate()
+        windowList.withLock {
+            $0.entries = []
+            $0.refreshedMs = nil
+        }
+    }
+
+    package static func cachedOnScreenWindowList(forceRefresh: Bool = false) -> [WindowListEntry] {
+        // Serialize misses so concurrent AX and capture work share a single WindowServer query.
+        windowList.withLock { state in
+            if !forceRefresh, let time = state.refreshedMs, MonotonicClock.nowMs() - time < 40 {
+                return state.entries
+            }
+            let windows = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+            ) as? [[String: Any]] ?? []
+            state.entries = windows.compactMap { info in
+                guard let owner = info[kCGWindowOwnerPID as String] as? NSNumber, owner.int32Value > 0 else { return nil }
+                let bounds = info[kCGWindowBounds as String] as? [String: Any]
+                return WindowListEntry(
+                    windowID: (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0,
+                    ownerPID: owner.int32Value,
+                    layer: (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0,
+                    alpha: (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1,
+                    height: (bounds?["Height"] as? NSNumber)?.doubleValue ?? .infinity
+                )
+            }
+            state.refreshedMs = MonotonicClock.nowMs()
+            state.refreshCount &+= 1
+            return state.entries
+        }
+    }
+
+    package static func topWindowNumber(
+        for pid: pid_t, excluding excludedWindowIDs: Set<CGWindowID>, forceRefresh: Bool = false
+    ) -> CGWindowID? {
+        guard pid > 0 else { return nil }
+        return topWindowNumber(for: pid, excluding: excludedWindowIDs, in: cachedOnScreenWindowList(forceRefresh: forceRefresh))
+    }
+
+    private static func topWindowNumber(
+        for pid: pid_t, excluding excludedWindowIDs: Set<CGWindowID>, in windows: [WindowListEntry]
+    ) -> CGWindowID? {
+        windows.first {
+            $0.ownerPID == pid && $0.layer == 0 && $0.alpha > 0.01 &&
+                $0.windowID != 0 && !excludedWindowIDs.contains($0.windowID)
+        }?.windowID
+    }
+
+    private static func onScreenOverlayPIDs(in windows: [WindowListEntry]) -> Set<pid_t> {
+        // Exclude tiny menu bar icons, retaining popovers and alerts.
+        Set(windows.lazy.filter { $0.alpha > 0.01 && !($0.height <= 28 && $0.layer >= 24) }.map(\.ownerPID))
+    }
+
+    package struct BatchedElementAttributes: Sendable, Equatable {
+        package let role: String
+        package let subrole: String
+        package let isSecure: Bool
+        package let title: String
+        package let description: String
+        package let shortValue: String
+        package let frameSummary: String?
+    }
+
+    private static let elementAttributes = [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute
+    ]
+    private static let treeAttributes = elementAttributes + [kAXChildrenAttribute]
+
+    package static func decodeBatchedElementAttributes(
+        rawValues: [AnyObject?], roleOverride: String? = nil
+    ) -> BatchedElementAttributes {
+        decode(AXBatch(rawValues: rawValues), roleOverride: roleOverride)
+    }
+
+    private static func decode(_ batch: AXBatch, roleOverride: String? = nil) -> BatchedElementAttributes {
+        let rawRole = batch.string(0) ?? ""
+        let role = roleOverride ?? rawRole
+        let subrole = batch.string(1) ?? ""
+        let secure = role == kAXSecureTextFieldSubrole || rawRole == kAXSecureTextFieldSubrole ||
+            subrole == kAXSecureTextFieldSubrole
+        var value = ""
+        if !secure {
+            if let text = batch[4] as? String {
+                value = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let number = batch[4] as? NSNumber {
+                value = number.stringValue
+            }
+        }
+        var frame: String?
+        if let p = batch.point(5), let s = batch.size(6), s.width > 0, s.height > 0,
+           let x = Int(exactly: p.x.rounded(.towardZero)), let y = Int(exactly: p.y.rounded(.towardZero)),
+           let width = Int(exactly: s.width.rounded(.towardZero)), let height = Int(exactly: s.height.rounded(.towardZero)) {
+            frame = "@(\(x),\(y) \(width)x\(height)pt)"
+        }
+        return BatchedElementAttributes(
+            role: role, subrole: subrole, isSecure: secure, title: batch.string(2) ?? "",
+            description: batch.string(3) ?? "", shortValue: value, frameSummary: frame
+        )
+    }
+
     private static let forbiddenBundleIDsLowercased: Set<String> = Set(
         SafetyPolicy().forbiddenBundleIDs.map { $0.lowercased() }
     )
@@ -73,16 +431,24 @@ public enum AccessibilityService {
     }
 
     public static func sensitiveCaptureReason(bundleID: String, pid: pid_t) -> SensitiveCaptureReason? {
+        sensitiveCaptureReason(bundleID: bundleID, pid: pid, secureEventInput: IsSecureEventInputEnabled())
+    }
+
+    private static func sensitiveCaptureReason(
+        bundleID: String, pid: pid_t, secureEventInput: Bool
+    ) -> SensitiveCaptureReason? {
+        let reason: SensitiveCaptureReason
         if isForbiddenBundleID(bundleID) {
-            return .forbiddenApplication(bundleID: bundleID)
+            reason = .forbiddenApplication(bundleID: bundleID)
+        } else if secureEventInput {
+            reason = .secureEventInputActive
+        } else if isFocusedElementSecure(pid: pid) {
+            reason = .secureTextFieldFocused
+        } else {
+            return nil
         }
-        if IsSecureEventInputEnabled() {
-            return .secureEventInputActive
-        }
-        if isFocusedElementSecure(pid: pid) {
-            return .secureTextFieldFocused
-        }
-        return nil
+        snapshotCache.invalidate()
+        return reason
     }
 
     public static func captureFrontmostSnapshot(maxElements: Int = 45, maxDepth: Int = 5) -> ActiveAppSnapshot {
@@ -105,40 +471,49 @@ public enum AccessibilityService {
         maxElements: Int = 45,
         maxDepth: Int = 5
     ) -> Result<ActiveAppSnapshot, SensitiveCaptureReason> {
-        let app = NSWorkspace.shared.frontmostApplication
-        let appName = app?.localizedName ?? "Desktop"
-        let bundleID = app?.bundleIdentifier ?? ""
-        let pid = app?.processIdentifier ?? 0
-
-        if let reason = sensitiveCaptureReason(bundleID: bundleID, pid: pid) {
+        let focus = ActiveFocusTracker.syncFromWorkspace()
+        let pid = focus.pid
+        let bundleID = focus.bundleID
+        let secureEventInput = IsSecureEventInputEnabled()
+        if let reason = sensitiveCaptureReason(bundleID: bundleID, pid: pid, secureEventInput: secureEventInput) {
             return .failure(reason)
         }
 
+        let appName = pid > 0 ? NSRunningApplication(processIdentifier: pid)?.localizedName ?? "Desktop" : "Desktop"
         guard pid > 0, AXIsProcessTrusted() else {
+            snapshotCache.invalidate()
             return .success(ActiveAppSnapshot(appName: appName, bundleID: bundleID, pid: pid, windowTitle: "", axSummary: ""))
         }
 
-        let axApp = AXUIElementCreateApplication(pid)
-        var focusedWindowRef: CFTypeRef?
-        let winStatus = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedWindowRef)
-        let focusedWindowEl: AXUIElement? = (winStatus == .success && focusedWindowRef != nil && CFGetTypeID(focusedWindowRef!) == AXUIElementGetTypeID())
-            ? (focusedWindowRef as! AXUIElement)
-            : nil
-        let windowTitle = focusedWindowEl.flatMap { copyStringAttr($0, kAXTitleAttribute as CFString) } ?? ""
+        let windows = cachedOnScreenWindowList()
+        let key = FrontmostSnapshotCache.Key(
+            pid: pid, bundleID: bundleID, windowNumber: topWindowNumber(for: pid, excluding: [], in: windows),
+            secureEventInput: secureEventInput, maxElements: maxElements, maxDepth: maxDepth, focusGeneration: focus.focusGeneration
+        )
+        if let hit = snapshotCache.lookup(key: key, sensitiveReason: nil, nowMs: MonotonicClock.nowMs()),
+           ActiveFocusTracker.currentGeneration == focus.focusGeneration {
+            return .success(hit)
+        }
+        let revision = snapshotCache.readRevision()
+        let axApp = createApplicationElement(pid: pid)
+        let appInfo = AXBatch(axApp, [kAXFocusedWindowAttribute, kAXMenuBarAttribute])
+        let focusedWindowEl = appInfo.element(0)
+        let windowInfo = focusedWindowEl.map {
+            AXBatch($0, [kAXTitleAttribute, kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute, "AXSheets"])
+        }
+        let windowTitle = windowInfo?.string(0) ?? ""
 
         var lines: [String] = []
         var counter = 0
         let totalBudget = max(maxElements, 65)
 
-        func describeElement(_ element: AXUIElement, depth: Int, roleOverride: String? = nil) {
-            guard counter < totalBudget else { return }
-            let role = roleOverride ?? (copyStringAttr(element, kAXRoleAttribute as CFString) ?? "")
-            if role == kAXSecureTextFieldSubrole { return }
-            let isSecure = Self.isSecureSubrole(element)
-            let title = copyStringAttr(element, kAXTitleAttribute as CFString) ?? ""
-            let desc = copyStringAttr(element, kAXDescriptionAttribute as CFString) ?? ""
-            let subrole = copyStringAttr(element, kAXSubroleAttribute as CFString) ?? ""
-            let value = isSecure ? "" : copyShortValue(element)
+        func describeElement(_ attributes: BatchedElementAttributes, depth: Int) {
+            guard counter < totalBudget, !attributes.isSecure else { return }
+            let role = attributes.role
+            let title = attributes.title
+            let desc = attributes.description
+            let subrole = attributes.subrole
+            let value = attributes.shortValue
 
             let fallbackSubroleLabel: String = {
                 switch subrole {
@@ -156,111 +531,99 @@ public enum AccessibilityService {
             var parts = ["[\(counter)] \(shortRole)"]
             if !label.isEmpty { parts.append("\"\(label.prefix(60))\"") }
             if !value.isEmpty && value != label { parts.append("val=\"\(value.prefix(50))\"") }
-            if let frameStr = copyFrameSummary(element) {
+            if let frameStr = attributes.frameSummary {
                 parts.append(frameStr)
             }
             lines.append(indent + parts.joined(separator: " "))
             counter += 1
         }
 
-        func walk(_ element: AXUIElement, depth: Int, limit: Int) {
+        func walk(_ element: AXUIElement, depth: Int, limit: Int, prefetched: AXBatch? = nil) {
             guard counter < limit, depth <= maxDepth else { return }
-            let role = copyStringAttr(element, kAXRoleAttribute as CFString) ?? ""
-            if role == kAXSecureTextFieldSubrole { return }
-
-            if Self.interestingRoles.contains(role) {
-                let isSecure = Self.isSecureSubrole(element)
-                describeElement(element, depth: depth, roleOverride: role)
-                if isSecure { return }
+            let node = prefetched ?? AXBatch(element, depth < maxDepth ? treeAttributes : elementAttributes)
+            let attributes = decode(node)
+            guard !attributes.isSecure else { return }
+            if interestingRoles.contains(attributes.role) {
+                describeElement(attributes, depth: depth)
             }
-
-            var childrenRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-               let children = childrenRef as? [AXUIElement] {
-                for child in children.prefix(32) {
-                    if counter >= limit { break }
-                    walk(child, depth: depth + 1, limit: limit)
-                }
+            guard depth < maxDepth, counter < limit else { return }
+            for child in node.elements(7, limit: 32) {
+                if counter >= limit { break }
+                walk(child, depth: depth + 1, limit: limit)
             }
         }
 
         // 1. Active native macOS system overlays / popups / sheets (CoreServicesUIAgent, Control Center, Spotlight, alerts).
         // Pre-filter with CGWindowListCopyWindowInfo (~0.1 ms) so we pay zero cross-process AX IPC when no system popup is visible.
-        let activeOverlayPIDs = Self.onScreenOverlayPIDs()
+        let activeOverlayPIDs = Self.onScreenOverlayPIDs(in: windows)
         if !activeOverlayPIDs.isEmpty {
             for sysBundle in Self.nativeSystemOverlayBundleIDs {
                 if counter >= totalBudget { break }
                 guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: sysBundle).first,
                       running.processIdentifier != pid,
                       activeOverlayPIDs.contains(running.processIdentifier) else { continue }
-                let sysApp = AXUIElementCreateApplication(running.processIdentifier)
+                let sysApp = createApplicationElement(pid: running.processIdentifier)
                 var sysWinsRef: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(sysApp, kAXWindowsAttribute as CFString, &sysWinsRef) == .success,
                       let sysWins = sysWinsRef as? [AXUIElement], !sysWins.isEmpty else { continue }
                 var addedHeader = false
                 for win in sysWins.prefix(3) {
                     if counter >= min(totalBudget, 18) { break }
-                    guard copyFrameSummary(win) != nil else { continue }
+                    let info = AXBatch(win, treeAttributes)
+                    guard decode(info).frameSummary != nil else { continue }
                     if !addedHeader {
                         lines.append("[Native macOS Popup: \(running.localizedName ?? sysBundle)]")
                         addedHeader = true
                     }
-                    walk(win, depth: 0, limit: min(totalBudget, counter + 14))
+                    walk(win, depth: 0, limit: min(totalBudget, counter + 14), prefetched: info)
                 }
             }
         }
 
         // 2. Open menus or sheets/popovers on the frontmost app (prioritized so open dropdowns & dialogs are always visible)
-        var menuBarRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
-           let menuBarObj = menuBarRef,
-           CFGetTypeID(menuBarObj) == AXUIElementGetTypeID() {
-            let menuBar = menuBarObj as! AXUIElement
-            var menuItemsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &menuItemsRef) == .success,
-               let barItems = menuItemsRef as? [AXUIElement] {
-                var openMenus: [AXUIElement] = []
-                for item in barItems.prefix(16) {
-                    var subRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &subRef) == .success,
-                       let subs = subRef as? [AXUIElement] {
-                        for sub in subs {
-                            if copyStringAttr(sub, kAXRoleAttribute as CFString) == "AXMenu" {
-                                openMenus.append(sub)
-                            }
+        if let menuBar = appInfo.element(1) {
+            let bar = AXBatch(menuBar, [kAXChildrenAttribute])
+            if bar[0] != nil {
+                var items: [BatchedElementAttributes] = []
+                var openMenus: [(AXUIElement, AXBatch)] = []
+                for item in bar.elements(0, limit: 16) {
+                    let info = AXBatch(item, treeAttributes)
+                    if items.count < 12 {
+                        items.append(decode(info, roleOverride: "AXMenuBarItem"))
+                    }
+                    for child in info.elements(7) {
+                        let menu = AXBatch(child, treeAttributes)
+                        if menu.string(0) == "AXMenu" {
+                            openMenus.append((child, menu))
+                            if openMenus.count == 2 { break }
                         }
                     }
+                    if openMenus.count == 2 { break }
                 }
                 if !openMenus.isEmpty {
                     lines.append("[Open Menu]")
-                    for menu in openMenus.prefix(2) {
-                        walk(menu, depth: 0, limit: min(totalBudget, counter + 18))
+                    for (menu, info) in openMenus {
+                        walk(menu, depth: 0, limit: min(totalBudget, counter + 18), prefetched: info)
                     }
                 } else {
                     lines.append("[Menu Bar]")
-                    for item in barItems.prefix(12) {
+                    for item in items {
                         if counter >= min(totalBudget, 24) { break }
-                        describeElement(item, depth: 0, roleOverride: "AXMenuBarItem")
+                        describeElement(item, depth: 0)
                     }
                 }
             }
         }
 
         // 3. Focused window sheets / alerts / popovers + window traffic-light buttons + window contents
-        if let windowEl = focusedWindowEl {
-            // Expose window close / minimize / zoom buttons explicitly
-            for btnAttr in [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute] {
-                var btnRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(windowEl, btnAttr as CFString, &btnRef) == .success,
-                   let btnObj = btnRef,
-                   CFGetTypeID(btnObj) == AXUIElementGetTypeID() {
-                    describeElement(btnObj as! AXUIElement, depth: 0)
+        if let windowEl = focusedWindowEl, let windowInfo {
+            for index in 1...3 {
+                if let button = windowInfo.element(index) {
+                    describeElement(decode(AXBatch(button, elementAttributes)), depth: 0)
                 }
             }
-            // Expose attached modal sheets first (e.g. Save / Don't Save / Print / Native alerts)
-            var sheetsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(windowEl, "AXSheets" as CFString, &sheetsRef) == .success,
-               let sheets = sheetsRef as? [AXUIElement], !sheets.isEmpty {
+            let sheets = windowInfo.elements(4)
+            if !sheets.isEmpty {
                 lines.append("[Active Sheet / Dialog]")
                 for sheet in sheets.prefix(2) {
                     walk(sheet, depth: 0, limit: min(totalBudget, counter + 16))
@@ -278,10 +641,6 @@ public enum AccessibilityService {
             }
         }
 
-        if let reason = sensitiveCaptureReason() {
-            return .failure(reason)
-        }
-
         // Expose currently running regular GUI app names (excluding credential/forbidden apps) so the model
         // always knows exact installed titles like "T3 Code (Nightly)" and corrects voice STT typos effortlessly.
         let openAppNames = NSWorkspace.shared.runningApplications
@@ -297,13 +656,19 @@ public enum AccessibilityService {
             lines.insert("[Open Apps] " + unique.joined(separator: ", "), at: 0)
         }
 
-        return .success(ActiveAppSnapshot(
-            appName: appName,
-            bundleID: bundleID,
-            pid: pid,
-            windowTitle: windowTitle,
-            axSummary: lines.joined(separator: "\n")
-        ))
+        let after = ActiveFocusTracker.syncFromWorkspace()
+        if let reason = sensitiveCaptureReason(bundleID: after.bundleID, pid: after.pid) {
+            return .failure(reason)
+        }
+        let snapshot = ActiveAppSnapshot(
+            appName: appName, bundleID: bundleID, pid: pid,
+            windowTitle: windowTitle, axSummary: lines.joined(separator: "\n")
+        )
+        if appInfo.succeeded, windowInfo?.succeeded != false, after == focus,
+           ActiveFocusTracker.currentGeneration == focus.focusGeneration {
+            snapshotCache.store(snapshot, key: key, sensitiveReason: nil, nowMs: MonotonicClock.nowMs(), expectedRevision: revision)
+        }
+        return .success(snapshot)
     }
 
     /// Assists clicks on stubborn native macOS menu bar items or pop-up buttons that sometimes require
@@ -312,7 +677,7 @@ public enum AccessibilityService {
     @discardableResult
     public static func assistNativeMenuOrPopupIfClosed(at cgPoint: CGPoint) -> Bool {
         guard AXIsProcessTrusted(), sensitiveCaptureReason() == nil else { return false }
-        let systemWide = AXUIElementCreateSystemWide()
+        let systemWide = createSystemWideElement()
         var elRef: AXUIElement?
         guard AXUIElementCopyElementAtPosition(systemWide, Float(cgPoint.x), Float(cgPoint.y), &elRef) == .success,
               let el = elRef else {
@@ -324,16 +689,14 @@ public enum AccessibilityService {
            isForbiddenBundleID(bid) {
             return false
         }
-        guard !isSecureElement(el) else { return false }
-        let role = copyStringAttr(el, kAXRoleAttribute as CFString) ?? ""
+        let info = AXBatch(el, [kAXSubroleAttribute, kAXRoleAttribute, kAXChildrenAttribute])
+        guard !isSecure(info) else { return false }
+        let role = info.string(1) ?? ""
         guard role == "AXMenuBarItem" || role == "AXPopUpButton" || role == "AXMenuButton" else {
             return false
         }
         // Only assist if the menu did not already open from the CGEvent click
-        var childrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-           let children = childrenRef as? [AXUIElement],
-           children.contains(where: { copyStringAttr($0, kAXRoleAttribute as CFString) == "AXMenu" }) {
+        if info.elements(2).contains(where: { copyStringAttr($0, kAXRoleAttribute as CFString) == "AXMenu" }) {
             return false
         }
         if AXUIElementPerformAction(el, kAXShowMenuAction as CFString) == .success {
@@ -346,7 +709,7 @@ public enum AccessibilityService {
     /// (works across normal apps, menu bar extras, Dock, alerts, sheets, and Notification Center).
     public static func elementSummaryAt(cgPoint: CGPoint) -> String? {
         guard AXIsProcessTrusted(), sensitiveCaptureReason() == nil else { return nil }
-        let systemWide = AXUIElementCreateSystemWide()
+        let systemWide = createSystemWideElement()
         var elRef: AXUIElement?
         guard AXUIElementCopyElementAtPosition(systemWide, Float(cgPoint.x), Float(cgPoint.y), &elRef) == .success,
               let el = elRef else {
@@ -358,9 +721,10 @@ public enum AccessibilityService {
            isForbiddenBundleID(bid) {
             return nil
         }
-        guard !isSecureElement(el) else { return nil }
-        let role = copyStringAttr(el, kAXRoleAttribute as CFString) ?? ""
-        let title = copyStringAttr(el, kAXTitleAttribute as CFString) ?? copyStringAttr(el, kAXDescriptionAttribute as CFString) ?? ""
+        let info = AXBatch(el, [kAXSubroleAttribute, kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute])
+        guard info.succeeded, !isSecure(info) else { return nil }
+        let role = info.string(1) ?? ""
+        let title = info.string(2) ?? info.string(3) ?? ""
         return "\(role) \(title)".trimmingCharacters(in: .whitespaces)
     }
 
@@ -374,14 +738,15 @@ public enum AccessibilityService {
         guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else {
             return nil
         }
-        let axApp = AXUIElementCreateApplication(running.processIdentifier)
+        let axApp = createApplicationElement(pid: running.processIdentifier)
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focused = focusedRef,
            CFGetTypeID(focused) == AXUIElementGetTypeID() {
             let el = focused as! AXUIElement
-            guard !isSecureElement(el) else { return nil }
-            if let v = copyStringAttr(el, kAXValueAttribute as CFString), !v.isEmpty {
+            let info = AXBatch(el, [kAXSubroleAttribute, kAXRoleAttribute, kAXValueAttribute])
+            guard info.succeeded, !isSecure(info) else { return nil }
+            if let v = info.string(2), !v.isEmpty {
                 return v
             }
         }
@@ -400,13 +765,11 @@ public enum AccessibilityService {
 
     private static func findFirstTextAreaValue(_ el: AXUIElement, depth: Int) -> String? {
         guard depth <= 6 else { return nil }
-        let role = copyStringAttr(el, kAXRoleAttribute as CFString) ?? ""
-        if role == kAXSecureTextFieldSubrole { return nil }
-        if role == "AXTextArea" || role == "AXTextField" {
-            if isSecureSubrole(el) { return nil }
-            if let v = copyStringAttr(el, kAXValueAttribute as CFString) {
-                return v
-            }
+        let info = AXBatch(el, [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute])
+        guard info.succeeded, !isSecure(info) else { return nil }
+        let role = info.string(0)
+        if role == "AXTextArea" || role == "AXTextField", let value = info.string(2) {
+            return value
         }
         var childrenRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
@@ -420,35 +783,10 @@ public enum AccessibilityService {
         return nil
     }
 
-    private static func onScreenOverlayPIDs() -> Set<pid_t> {
-        guard let infoList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return []
-        }
-        var pids: Set<pid_t> = []
-        for info in infoList {
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            guard alpha > 0.01 else { continue }
-            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            // Skip tiny menu-bar status icons (layer 25, height <= 28 pt); keep popovers, alerts, Control Center, Spotlight
-            if let bounds = info[kCGWindowBounds as String] as? [String: Any],
-               let height = (bounds["Height"] as? NSNumber)?.doubleValue,
-               height <= 28 && layer >= 24 {
-                continue
-            }
-            if let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, ownerPID > 0 {
-                pids.insert(ownerPID)
-            }
-        }
-        return pids
-    }
-
     private static func isFocusedElementSecure(pid: pid_t) -> Bool {
         guard AXIsProcessTrusted() else { return false }
 
-        let systemWide = AXUIElementCreateSystemWide()
+        let systemWide = createSystemWideElement()
         var systemFocusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &systemFocusedRef) == .success,
            let focused = systemFocusedRef,
@@ -464,7 +802,7 @@ public enum AccessibilityService {
         }
 
         guard pid > 0 else { return false }
-        let axApp = AXUIElementCreateApplication(pid)
+        let axApp = createApplicationElement(pid: pid)
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focused = focusedRef,
@@ -474,52 +812,20 @@ public enum AccessibilityService {
         return false
     }
 
-    private static func isSecureSubrole(_ el: AXUIElement) -> Bool {
-        copyStringAttr(el, kAXSubroleAttribute as CFString) == kAXSecureTextFieldSubrole
+    private static func isSecure(_ roleAndSubrole: AXBatch) -> Bool {
+        roleAndSubrole.string(0) == kAXSecureTextFieldSubrole || roleAndSubrole.string(1) == kAXSecureTextFieldSubrole
     }
 
     private static func isSecureElement(_ el: AXUIElement) -> Bool {
-        if let subrole = copyStringAttr(el, kAXSubroleAttribute as CFString), !subrole.isEmpty {
-            return subrole == kAXSecureTextFieldSubrole
-        }
-        return copyStringAttr(el, kAXRoleAttribute as CFString) == kAXSecureTextFieldSubrole
+        isSecure(AXBatch(el, [kAXSubroleAttribute, kAXRoleAttribute]))
     }
 
     private static func copyStringAttr(_ el: AXUIElement, _ attr: CFString) -> String? {
         var ref: CFTypeRef?
+        AXUIElementSetMessagingTimeout(el, axMessagingTimeoutSeconds)
         guard AXUIElementCopyAttributeValue(el, attr, &ref) == .success, let str = ref as? String else {
             return nil
         }
         return str.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func copyShortValue(_ el: AXUIElement) -> String {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &ref) == .success, let ref else {
-            return ""
-        }
-        if let s = ref as? String {
-            return s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let n = ref as? NSNumber {
-            return n.stringValue
-        }
-        return ""
-    }
-
-    private static func copyFrameSummary(_ el: AXUIElement) -> String? {
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posVal = posRef, let sizeVal = sizeRef else {
-            return nil
-        }
-        var pt = CGPoint.zero
-        var sz = CGSize.zero
-        AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
-        AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz)
-        guard sz.width > 0 && sz.height > 0 else { return nil }
-        return "@(\(Int(pt.x)),\(Int(pt.y)) \(Int(sz.width))x\(Int(sz.height))pt)"
     }
 }
