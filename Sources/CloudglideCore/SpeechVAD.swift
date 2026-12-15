@@ -1,8 +1,66 @@
 import Foundation
+#if canImport(Accelerate)
+import Accelerate
+#endif
 
-/// Pure-Swift 16 kHz mono Voice Activity Detector (VAD) tuned for hands-free desktop assistants.
+/// Fixed-size pre-roll. Only the transition into speech needs a linear copy.
+private struct FloatRingBuffer: Sendable {
+    private var storage: [Float]
+    private var head = 0
+    private var count = 0
+
+    init(capacity: Int) {
+        storage = [Float](repeating: 0, count: capacity)
+    }
+
+    mutating func append(_ slice: ArraySlice<Float>) {
+        slice.withUnsafeBufferPointer { append(buffer: $0) }
+    }
+
+    mutating func append(buffer: UnsafeBufferPointer<Float>) {
+        guard let source = buffer.baseAddress, !buffer.isEmpty else { return }
+        let capacity = storage.count
+        let length = min(capacity, buffer.count)
+        let start = source + (buffer.count - length)
+        let write = (head + count) % capacity
+        let first = min(length, capacity - write)
+        storage.withUnsafeMutableBufferPointer { output in
+            let dst = output.baseAddress!
+            (dst + write).update(from: start, count: first)
+            if first < length {
+                dst.update(from: start + first, count: length - first)
+            }
+        }
+        count += length
+        if count > capacity {
+            head = (write + length) % capacity
+            count = capacity
+        }
+    }
+
+    func copyOut(into destination: inout [Float]) {
+        destination.removeAll(keepingCapacity: true)
+        let first = min(count, storage.count - head)
+        destination.append(contentsOf: storage[head..<(head + first)])
+        if first < count {
+            destination.append(contentsOf: storage[..<(count - first)])
+        }
+    }
+
+    mutating func replace(withSuffixOf source: [Float], maxCount: Int) {
+        removeAll()
+        append(source.suffix(maxCount))
+    }
+
+    mutating func removeAll() {
+        head = 0
+        count = 0
+    }
+}
+
+/// 16 kHz mono Voice Activity Detector (VAD) tuned for hands-free desktop assistants.
 ///
-/// Combines four lightweight DSP cues (~0.02 ms per 10 ms frame) so background noise (AC, fans,
+/// Combines four lightweight DSP cues so background noise (AC, fans,
 /// room murmur, keyboard taps, mouse clicks) never keeps an utterance hanging after the user
 /// stops talking, while natural mid-sentence pauses (up to ~420-560 ms) never cut speech in half:
 /// 1. Speech-band filter (~220 Hz - 3,400 Hz) rejecting low-frequency rumble and high-frequency hiss.
@@ -64,15 +122,20 @@ public struct SpeechVADEngine: Sendable {
     // Pitch autocorrelation window at 16 kHz: 50 samples (320 Hz) ... 188 samples (85 Hz)
     private static let pitchMinLag: Int = 50
     private static let pitchMaxLag: Int = 188
+    private static let pitchLagCount = (pitchMaxLag - pitchMinLag) / 3 + 1
     private static let pitchHistorySize: Int = 400         // 25 ms rolling speech-band history
 
     public var assistantBusy: Bool = false
+    public var pushToTalkActive: Bool = false
 
     public private(set) var inSpeech: Bool = false
     public private(set) var triggered: Bool = false
     public private(set) var noiseFloor: Float = SpeechVADEngine.initialNoiseFloor
+    /// Peak normalized correlation of the most recent analysis frame, or zero below the pitch gate.
+    public private(set) var lastPitchPeriodicity: Float = 0
 
-    private var leadIn: [Float] = []
+    private var lastFrameTimestampMs: Double = 0
+    private var leadIn = FloatRingBuffer(capacity: Self.leadInSamples)
     private var speechSamples: [Float] = []
     private var activeSpeechFrames: Int = 0
     private var voicedFrames: Int = 0
@@ -97,20 +160,30 @@ public struct SpeechVADEngine: Sendable {
     private var hpfPrevX: Float = 0
     private var hpfPrevY: Float = 0
     private var lpfPrevY: Float = 0
-    private var bandHistory: [Float] = []
+    // Mirrored writes make the full chronological window contiguous even across a wrap.
+    private var bandHistory = [Float](repeating: 0, count: 2 * Self.pitchHistorySize)
+    private var bandWriteIndex = 0
+    private var bandCount = 0
+    private var pitchEnergy = [Double](repeating: 0, count: Self.frameSamples + 2)
+    private var pitchLanes = [Float](repeating: 0, count: Self.pitchMaxLag + Self.frameSamples)
+    private static let useVectorKernel = !_isDebugAssertConfiguration()
 
     public init() {
-        bandHistory.reserveCapacity(Self.pitchHistorySize + Self.frameSamples)
+        speechSamples.reserveCapacity(Self.leadInSamples + 16_000)
     }
 
     public mutating func resetAll() {
-        leadIn.removeAll(keepingCapacity: true)
+        pushToTalkActive = false
+        lastFrameTimestampMs = 0
+        leadIn.removeAll()
         resetUtterance()
         noiseFloor = Self.initialNoiseFloor
         hpfPrevX = 0
         hpfPrevY = 0
         lpfPrevY = 0
-        bandHistory.removeAll(keepingCapacity: true)
+        bandWriteIndex = 0
+        bandCount = 0
+        lastPitchPeriodicity = 0
     }
 
     public mutating func resetUtterance() {
@@ -136,12 +209,67 @@ public struct SpeechVADEngine: Sendable {
         windowFrameCount = 0
     }
 
+    private mutating func startSpeech(at timestampMs: Double, energy: Float) {
+        // All per-utterance counters are zero while idle (including after a false start).
+        inSpeech = true
+        leadIn.copyOut(into: &speechSamples)
+        leadIn.removeAll()
+        speakerVoiceEnergy = energy
+        lastVoiceSampleCount = speechSamples.count
+        lastStrongVoiceSampleCount = speechSamples.count
+        lastVoiceAtMs = timestampMs
+        lastStrongVoiceAtMs = timestampMs
+    }
+
+    /// Start recording at key-down, including the most recent pre-roll or a tentative onset.
+    public mutating func beginPushToTalk(timestampMs: Double) -> Event? {
+        pushToTalkActive = true
+        lastFrameTimestampMs = max(lastFrameTimestampMs, timestampMs)
+        trailingSilenceFrames = 0
+        silenceBreakVoicedFrames = 0
+        if inSpeech && triggered {
+            guard endpointCandidateOpen else { return nil }
+            endpointCandidateOpen = false
+            return .endpointCandidateRevoked
+        }
+        if !inSpeech {
+            startSpeech(at: timestampMs, energy: max(noiseFloor * 2.5, Self.minStartThreshold))
+        }
+        triggered = true
+        lastPreviewAudioFrames = 0
+        framesSinceStrongSpeech = 0
+        lastVoiceSampleCount = speechSamples.count
+        lastVoiceAtMs = timestampMs
+        return .speechStarted
+    }
+
+    /// Release is the endpoint, even if the entire recording was below the voice threshold.
+    public mutating func endPushToTalk(extraSamples: [Float] = []) -> Event? {
+        pushToTalkActive = false
+        guard inSpeech else { return nil }
+        appendSpeech(extraSamples[...])
+        let end = voicedFrames > 0
+            ? min(speechSamples.count, lastVoiceSampleCount + Self.maxTrailingSilenceSamples)
+            : speechSamples.count
+        let voiceEndMs = voicedFrames > 0 ? lastVoiceAtMs : max(lastVoiceAtMs, lastFrameTimestampMs)
+        return completeUtterance(end: end, voiceEndMs: voiceEndMs)
+    }
+
+    private mutating func appendSpeech(_ samples: ArraySlice<Float>) {
+        let remaining = Self.maxUtteranceSamples - speechSamples.count
+        if remaining > 0, !samples.isEmpty {
+            speechSamples.append(contentsOf: samples.prefix(remaining))
+        }
+    }
+
     /// Processes exactly one 10 ms frame (160 samples at 16 kHz) and returns UI audio level + VAD events.
     public mutating func processFrame(
         _ frame: ArraySlice<Float>,
         timestampMs: Double
     ) -> (level: Float, events: [Event]) {
+        lastFrameTimestampMs = timestampMs
         let features = extractFeatures(frame)
+        lastPitchPeriodicity = features.periodicity
         let energy = features.bandEnergy
         let normalizedLevel = min(1.0, max(0.0, energy * 10.0))
 
@@ -161,45 +289,23 @@ public struct SpeechVADEngine: Sendable {
 
         var events: [Event] = []
 
+        // Setting the flag alone arms the mic, retaining pre-roll until the first active frame.
+        if pushToTalkActive && (!triggered || endpointCandidateOpen),
+           inSpeech || (energy >= holdThreshold && isSpeechLikeSpectrum) || energy >= startThreshold,
+           let event = beginPushToTalk(timestampMs: timestampMs) {
+            events.append(event)
+        }
         if !inSpeech {
-            leadIn.append(contentsOf: frame)
-            if leadIn.count > Self.leadInSamples {
-                leadIn.removeFirst(leadIn.count - Self.leadInSamples)
-            }
+            leadIn.append(frame)
             if energy < startThreshold || !isSpeechLikeSpectrum {
-                updateIdleNoiseFloor(energy: energy, isSpeechLike: isSpeechLikeSpectrum && energy >= startThreshold)
+                updateIdleNoiseFloor(energy: energy)
                 return (normalizedLevel, events)
             }
 
-            inSpeech = true
-            triggered = false
-            speechSamples = leadIn
-            leadIn.removeAll(keepingCapacity: true)
-            activeSpeechFrames = 0
-            voicedFrames = 0
-            strongOnsetFrames = 0
-            consecutiveVoicedFrames = 0
-            maxConsecutiveVoicedFrames = 0
-            trailingSilenceFrames = 0
-            silenceBreakVoicedFrames = 0
-            framesSinceStrongSpeech = 0
-            speakerVoiceEnergy = energy
-            lastPreviewAudioFrames = 0
-            lastVoiceSampleCount = speechSamples.count
-            lastStrongVoiceSampleCount = speechSamples.count
-            lastVoiceAtMs = timestampMs
-            lastStrongVoiceAtMs = timestampMs
+            startSpeech(at: timestampMs, energy: energy)
             windowMinEnergy = energy
-            windowFrameCount = 0
         } else {
-            let remaining = Self.maxUtteranceSamples - speechSamples.count
-            if remaining > 0 {
-                if frame.count <= remaining {
-                    speechSamples.append(contentsOf: frame)
-                } else {
-                    speechSamples.append(contentsOf: frame.prefix(remaining))
-                }
-            }
+            appendSpeech(frame)
         }
 
         activeSpeechFrames += 1
@@ -234,7 +340,7 @@ public struct SpeechVADEngine: Sendable {
                 maxConsecutiveVoicedFrames = consecutiveVoicedFrames
             }
 
-            if trailingSilenceFrames > 0 {
+            if trailingSilenceFrames > 0 && !pushToTalkActive {
                 // Require 50 ms of sustained speech-like audio before cancelling trailing silence.
                 // Never allow a single 10-20 ms click/cough/spike to reset the end-of-speech countdown.
                 if isSpeechLikeSpectrum {
@@ -251,6 +357,7 @@ public struct SpeechVADEngine: Sendable {
                     trailingSilenceFrames += 1
                 }
             } else {
+                trailingSilenceFrames = 0
                 lastVoiceSampleCount = speechSamples.count
                 lastVoiceAtMs = timestampMs
             }
@@ -285,6 +392,9 @@ public struct SpeechVADEngine: Sendable {
             lastPreviewAudioFrames = activeSpeechFrames
             events.append(.previewReady(speechSamples))
         }
+
+        // At the duration cap, retain the bounded prefix until key-up.
+        if pushToTalkActive { return (normalizedLevel, events) }
 
         let endpointSilenceFrames = activeSpeechFrames <= Self.shortSpeechCutoffFrames
             ? Self.shortSilenceEndpointFrames
@@ -330,32 +440,103 @@ public struct SpeechVADEngine: Sendable {
 
     public mutating func finishUtterance(extraSamples: [Float] = [], preferStrongTrim: Bool = false) -> Event? {
         guard inSpeech else { return nil }
-        if !extraSamples.isEmpty, speechSamples.count < Self.maxUtteranceSamples {
-            let remaining = Self.maxUtteranceSamples - speechSamples.count
-            speechSamples.append(contentsOf: extraSamples.prefix(remaining))
-        }
-
-        let wasTriggered = triggered
+        appendSpeech(extraSamples[...])
         let voiceEndMs = preferStrongTrim ? lastStrongVoiceAtMs : lastVoiceAtMs
         let trimAnchor = preferStrongTrim ? lastStrongVoiceSampleCount : lastVoiceSampleCount
-        let captured: [Float]
-        if wasTriggered {
-            let cappedCount = min(speechSamples.count, Self.maxUtteranceSamples)
-            let trimEnd = min(cappedCount, trimAnchor + Self.maxTrailingSilenceSamples)
-            if trimEnd > 0, trimEnd < speechSamples.count {
-                captured = Array(speechSamples.prefix(trimEnd))
-            } else if cappedCount < speechSamples.count {
-                captured = Array(speechSamples.prefix(cappedCount))
-            } else {
-                captured = speechSamples
+        let end = triggered ? min(speechSamples.count, trimAnchor + Self.maxTrailingSilenceSamples) : 0
+        return completeUtterance(end: end, voiceEndMs: voiceEndMs)
+    }
+
+    private mutating func completeUtterance(end: Int, voiceEndMs: Double) -> Event? {
+        let captured = Array(speechSamples.prefix(end))
+        resetUtterance()
+        guard !captured.isEmpty else { return nil }
+        return .utteranceCompleted(samples: captured, voiceEndMs: voiceEndMs)
+    }
+
+    // MARK: - STT audio conditioning
+
+    /// Apply once to a completed 16 kHz clip, outside the real-time capture path.
+    /// VAD candidates and finals continue to carry identical, unmodified PCM.
+    public static func conditionForSTT(_ samples: [Float]) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        let initial = samples.prefix(frameSamples)
+        var dc = initial.reduce(0.0) { $0 + ($1.isFinite ? Double($1) : 0) } / Double(initial.count)
+        var clean = samples
+        let frames = (samples.count + frameSamples - 1) / frameSamples
+        var rms = [Float](repeating: 0, count: frames)
+        clean.withUnsafeMutableBufferPointer { buffer in
+            let data = buffer.baseAddress!
+            for i in buffer.indices {
+                let x = data[i].isFinite ? Double(data[i]) : 0
+                dc += 0.002 * (x - dc)
+                let value = Float(x - dc)
+                data[i] = value.isFinite ? value : (value.sign == .minus ? -Float.greatestFiniteMagnitude : .greatestFiniteMagnitude)
             }
-        } else {
-            captured = []
+            for frame in 0..<frames {
+                let start = frame * frameSamples
+                let count = min(frameSamples, buffer.count - start)
+                #if canImport(Accelerate)
+                vDSP_rmsqv(data + start, 1, &rms[frame], vDSP_Length(count))
+                #else
+                var sum: Float = 0
+                for i in start..<(start + count) { sum += data[i] * data[i] }
+                rms[frame] = sqrt(sum / Float(count))
+                #endif
+            }
         }
 
-        resetUtterance()
-        guard wasTriggered, !captured.isEmpty else { return nil }
-        return .utteranceCompleted(samples: captured, voiceEndMs: voiceEndMs)
+        let floor = min(0.008, max(0.002, (rms.max() ?? 0) * 0.03))
+        guard let first = rms.firstIndex(where: { $0 >= floor }),
+              let last = rms.lastIndex(where: { $0 >= floor }) else { return clean }
+        var activeEnergy = 0.0
+        var activeCount = 0
+        for frame in first...last where rms[frame] >= floor {
+            let count = min(frameSamples, clean.count - frame * frameSamples)
+            let level = Double(rms[frame])
+            activeEnergy += level * level * Double(count)
+            activeCount += count
+        }
+        let activeRMS = Float(sqrt(activeEnergy / Double(activeCount)))
+        let padding = 12 * frameSamples
+        let start = max(0, first * frameSamples - padding)
+        let end = min(clean.count, (last + 1) * frameSamples + padding)
+        if start > 0 || end < clean.count {
+            clean = Array(clean[start..<end])
+        }
+        clean.withUnsafeMutableBufferPointer { buffer in
+            let data = buffer.baseAddress!
+            var peak: Float = 0
+            #if canImport(Accelerate)
+            vDSP_maxmgv(data, 1, &peak, vDSP_Length(buffer.count))
+            #else
+            for x in buffer { peak = max(peak, abs(x)) }
+            #endif
+            var gain: Float = 1
+            if peak > 0.95 {
+                gain = 0.95 / peak
+            } else if activeRMS >= 0.003, activeRMS < 0.09, peak >= 0.01 {
+                gain = min(6, 0.11 / activeRMS, 1.35 / peak)
+            }
+            if gain != 1 {
+                #if canImport(Accelerate)
+                vDSP_vsmul(data, 1, &gain, data, 1, vDSP_Length(buffer.count))
+                #else
+                for i in buffer.indices { data[i] *= gain }
+                #endif
+            }
+            guard peak * gain > 0.85 else { return }
+            // tanhf can round to 1. Keep even a saturated Float below the ceiling.
+            let limit = Float(0.98).nextDown
+            for i in buffer.indices {
+                let magnitude = abs(data[i])
+                if magnitude > 0.85 {
+                    let limited = 0.85 + 0.13 * tanhf((magnitude - 0.85) / 0.13)
+                    data[i] = copysignf(min(limit, limited), data[i])
+                }
+            }
+        }
+        return clean
     }
 
     // MARK: - Lightweight DSP Feature Extraction
@@ -373,92 +554,255 @@ public struct SpeechVADEngine: Sendable {
             return FrameFeatures(bandEnergy: 0, bandRatio: 0, zcr: 0, periodicity: 0)
         }
 
+        // ArraySlice always has contiguous storage. Split only at the end of the
+        // ring, so neither the filter nor the correlation loop needs a wrap check.
+        return frame.withContiguousStorageIfAvailable { samples in
+            filter(samples.baseAddress!, count: count)
+        }!
+    }
+
+    private mutating func filter(_ input: UnsafePointer<Float>, count: Int) -> FrameFeatures {
         var rawSumSq: Float = 0
         var bandSumSq: Float = 0
         var zeroCrossings = 0
         var prevX = hpfPrevX
         var prevHPF = hpfPrevY
         var prevLPF = lpfPrevY
-        var prevSign: Float = prevLPF
-
-        for raw in frame {
-            let x = raw.isFinite ? raw : 0
-            rawSumSq += x * x
-            let hp = Self.hpfAlpha * (prevHPF + x - prevX)
-            let bp = prevLPF + Self.lpfAlpha * (hp - prevLPF)
-            prevX = x
-            prevHPF = hp
-            prevLPF = bp
-
-            bandSumSq += bp * bp
-            if (bp >= 0 && prevSign < 0) || (bp < 0 && prevSign >= 0) {
-                zeroCrossings += 1
+        let size = Self.pitchHistorySize
+        var write = bandWriteIndex
+        bandHistory.withUnsafeMutableBufferPointer { history in
+            var offset = 0
+            while offset < count {
+                let length = min(size - write, count - offset)
+                let dst = history.baseAddress! + write
+                let src = input + offset
+                var i = 0
+                if Self.useVectorKernel, length >= 4 {
+                    i = length & ~3
+                    Self.filterBlocks(src, into: dst, count: i, previousInput: &prevX, high: &prevHPF,
+                                      band: &prevLPF, rawSum: &rawSumSq, bandSum: &bandSumSq, crossings: &zeroCrossings)
+                }
+                while i < length {
+                    let raw = src[i]
+                    let x = raw.isFinite ? raw : 0
+                    rawSumSq += x * x
+                    let hp = Self.hpfAlpha * (prevHPF + x - prevX)
+                    let bp = prevLPF + Self.lpfAlpha * (hp - prevLPF)
+                    zeroCrossings += (bp >= 0) != (prevLPF >= 0) ? 1 : 0
+                    bandSumSq += bp * bp
+                    dst[i] = bp
+                    dst[i + size] = bp
+                    prevX = x
+                    prevHPF = hp
+                    prevLPF = bp
+                    i += 1
+                }
+                offset += length
+                write += length
+                if write == size { write = 0 }
             }
-            prevSign = bp
-            bandHistory.append(bp)
         }
-
+        bandWriteIndex = write
+        bandCount = min(size, bandCount + count)
         hpfPrevX = prevX
         hpfPrevY = prevHPF
         lpfPrevY = prevLPF
-
-        if bandHistory.count > Self.pitchHistorySize {
-            bandHistory.removeFirst(bandHistory.count - Self.pitchHistorySize)
-        }
 
         let bandEnergy = sqrt(bandSumSq / Float(count))
         let rawEnergy = sqrt(rawSumSq / Float(count))
         let bandRatio = rawEnergy > 1e-6 ? min(1.0, bandEnergy / rawEnergy) : 0
         let zcr = Float(zeroCrossings) / Float(count)
-
-        // Normalized lag autocorrelation across human pitch range (85-320 Hz), strided by 2 for speed (~12 us/frame)
         let periodicity = computePitchPeriodicity(bandEnergy: bandEnergy)
         return FrameFeatures(bandEnergy: bandEnergy, bandRatio: bandRatio, zcr: zcr, periodicity: periodicity)
     }
 
-    private func computePitchPeriodicity(bandEnergy: Float) -> Float {
-        guard bandEnergy > 0.0055, bandHistory.count >= Self.pitchMaxLag + Self.frameSamples else {
-            return 0
-        }
-        let n = bandHistory.count
-        let win = Self.frameSamples
-        let baseStart = n - win
-
-        var refEnergy: Float = 0
+    /// Evaluate four consecutive outputs of the same high-pass and low-pass cascade.
+    /// For the incoming state s = hp[n-1] - x[n-1], s' = a*s + (a-1)*x.
+    /// The low-pass state decays by c per sample. Expanding both recurrences
+    /// gives the four impulse coefficients below and shortens the dependency chain.
+    private static func filterBlocks(
+        _ input: UnsafePointer<Float>, into output: UnsafeMutablePointer<Float>, count: Int,
+        previousInput: inout Float, high: inout Float, band: inout Float,
+        rawSum: inout Float, bandSum: inout Float, crossings: inout Int
+    ) {
+        typealias Vector = SIMD4<Float>
+        let a = hpfAlpha, b = lpfAlpha, c = 1 - b
+        let a2 = a * a, c2 = c * c
+        let h0 = a * b
+        let h1 = h0 * (a + c)
+        let h2 = h0 * (a2 + a * c + c2)
+        let h3 = h0 * (a2 * a + a2 * c + a * c2 + c2 * c)
+        let fromHigh = Vector(h0, h1, h2, h3)
+        let fromBand = Vector(c, c2, c2 * c, c2 * c2)
+        let k0 = Vector(h0, h1 - h0, h2 - h1, h3 - h2)
+        let k1 = Vector(0, h0, h1 - h0, h2 - h1)
+        let k2 = Vector(0, 0, h0, h1 - h0)
+        let k3 = Vector(0, 0, 0, h0)
+        let feedback = Vector(a2 * a, a2, a, 1) * (a - 1)
+        var state = high - previousInput
+        var rawPower = Vector.zero
+        var bandPower = Vector.zero
+        var changes = SIMD4<Int32>.zero
         var i = 0
-        while i < win {
-            let s = bandHistory[baseStart + i]
-            refEnergy += s * s
+        while i < count {
+            var x = UnsafeRawPointer(input + i).loadUnaligned(as: Vector.self)
+            let finite = (x .< Float.infinity) .& (x .> -Float.infinity)
+            x.replace(with: Vector.zero, where: .!finite)
+            rawPower.addProduct(x, x)
+            let dx = x * feedback
+            let delta = (dx[0] + dx[2]) + (dx[1] + dx[3])
+            var y = k0 * x[0]
+            y.addProduct(k1, x[1])
+            y.addProduct(k2, x[2])
+            y.addProduct(k3, x[3])
+            y.addProduct(fromHigh, state)
+            y.addProduct(fromBand, band)
+            state = delta.addingProduct(state, a2 * a2)
+            let preceding = Vector(band, y[0], y[1], y[2])
+            let changed = (y .>= 0) .!= (preceding .>= 0)
+            changes &+= SIMD4<Int32>.zero.replacing(with: 1, where: changed)
+            bandPower.addProduct(y, y)
+            UnsafeMutableRawPointer(output + i).storeBytes(of: y, as: Vector.self)
+            UnsafeMutableRawPointer(output + pitchHistorySize + i).storeBytes(of: y, as: Vector.self)
+            band = y[3]
+            previousInput = x[3]
+            i += 4
+        }
+        rawSum += rawPower.sum()
+        bandSum += bandPower.sum()
+        crossings += Int(changes.wrappedSum())
+        high = state + previousInput
+    }
+
+    private mutating func computePitchPeriodicity(bandEnergy: Float) -> Float {
+        let length = Self.pitchMaxLag + Self.frameSamples
+        guard bandEnergy > 0.0055, bandCount >= length else { return 0 }
+        let oldest = bandCount == Self.pitchHistorySize ? bandWriteIndex : 0
+        let start = oldest + bandCount - length
+        return bandHistory.withUnsafeBufferPointer { history in
+            pitchEnergy.withUnsafeMutableBufferPointer { energy in
+                pitchLanes.withUnsafeMutableBufferPointer { lanes in
+                    Self.periodicity(history.baseAddress! + start, energy.baseAddress!, lanes.baseAddress!)
+                }
+            }
+        }
+    }
+
+    private static func periodicity(
+        _ samples: UnsafePointer<Float>, _ prefix: UnsafeMutablePointer<Double>,
+        _ lanes: UnsafeMutablePointer<Float>
+    ) -> Float {
+        // The first two windows start at offsets 0 and 1. For a stride-two
+        // shift, subtract the departing sample's square and add the arriving
+        // one's. Accumulate those differences independently of the base energies.
+        var even: Double = 0, odd: Double = 0
+        var evenDelta: Double = 0, oddDelta: Double = 0
+        var refEnergy: Float = 0
+        prefix[0] = 0
+        prefix[1] = 0
+        var i = 0
+        while i < frameSamples {
+            let x = samples[i], y = samples[i + 1]
+            let u = samples[i + frameSamples], v = samples[i + frameSamples + 1]
+            let reference = samples[i + pitchMaxLag]
+            refEnergy += reference * reference
+            let x2 = Double(x * x), y2 = Double(y * y)
+            even += x2
+            odd += y2
+            evenDelta += Double(u * u) - x2
+            oddDelta += Double(v * v) - y2
+            prefix[i + 2] = evenDelta
+            prefix[i + 3] = oddDelta
             i += 2
         }
         guard refEnergy > 1e-7 else { return 0 }
+        // Preserve the original denominator guard without taking a square root per lag.
+        let minimumEnergy = max(1e-12, 1e-14 / refEnergy)
 
-        var bestCorr: Float = 0
-        var lag = Self.pitchMinLag
-        while lag <= Self.pitchMaxLag {
-            let shiftedStart = baseStart - lag
-            var dot: Float = 0
-            var lagEnergy: Float = 0
-            var j = 0
-            while j < win {
-                let a = bandHistory[baseStart + j]
-                let b = bandHistory[shiftedStart + j]
-                dot += a * b
-                lagEnergy += b * b
-                j += 2
+        let lagCount = pitchLagCount
+        return withUnsafeTemporaryAllocation(of: Float.self, capacity: 48) { scratch in
+            let dots = scratch.baseAddress!
+            if useVectorKernel {
+                correlateLags(samples, lanes: lanes, dots: dots)
+            } else {
+                correlateTaps(samples, lanes: lanes, dots: dots)
             }
-            let denom = sqrt(refEnergy * lagEnergy)
-            if denom > 1e-7 {
-                let corr = dot / denom
-                if corr > bestCorr { bestCorr = corr }
+            var best: Float = 0
+            // Starts 0, 3, ... 138 correspond to lags 188, 185, ... 50.
+            var index = 0
+            while index < lagCount {
+                let start = index * 3
+                let lagEnergy = Float((start & 1 == 0 ? even : odd) + prefix[start])
+                let dot = dots[index]
+                if dot > 0 && lagEnergy > minimumEnergy {
+                    best = max(best, (dot * dot) / lagEnergy)
+                }
+                index += 1
             }
-            lag += 3
+            return min(1, sqrt(best / refEnergy))
         }
-        return max(0, min(1, bestCorr))
     }
 
-    private mutating func updateIdleNoiseFloor(energy: Float, isSpeechLike: Bool) {
-        if isSpeechLike { return }
+    /// Unoptimised Swift evaluates SIMD operations lane by lane. Splitting even
+    /// and odd samples gives Accelerate contiguous, unit-stride dots in Debug.
+    private static func correlateTaps(
+        _ samples: UnsafePointer<Float>, lanes: UnsafeMutablePointer<Float>, dots: UnsafeMutablePointer<Float>
+    ) {
+        let half = (pitchMaxLag + frameSamples) / 2
+        let odd = lanes + half
+        var i = 0
+        while i < half {
+            lanes[i] = samples[i * 2]
+            odd[i] = samples[i * 2 + 1]
+            i += 1
+        }
+        let ref = lanes + pitchMaxLag / 2
+        let count = pitchLagCount
+        var index = 0
+        while index < count {
+            let start = 3 * index
+            let shifted = (start & 1 == 0 ? lanes : odd) + start / 2
+            #if canImport(Accelerate)
+            vDSP_dotpr(ref, 1, shifted, 1, dots + index, 80)
+            #else
+            var dot: Float = 0
+            for tap in 0..<80 { dot += ref[tap] * shifted[tap] }
+            dots[index] = dot
+            #endif
+            index += 1
+        }
+    }
+
+    /// Transpose by lag step, so each vector holds 16 different lags at one tap.
+    /// The 48th lane is padding and never participates in the maximum.
+    private static func correlateLags(
+        _ samples: UnsafePointer<Float>, lanes: UnsafeMutablePointer<Float>, dots: UnsafeMutablePointer<Float>
+    ) {
+        // At tap 158 the final padded lane accesses sample 158 + 47 * 3 = 299.
+        for i in 0..<100 {
+            lanes[i] = samples[3 * i]
+            lanes[100 + i] = samples[3 * i + 1]
+            lanes[200 + i] = samples[3 * i + 2]
+        }
+
+        typealias Vector = SIMD16<Float>
+        var first = Vector.zero, middle = Vector.zero, last = Vector.zero
+        var tap = 0
+        while tap < frameSamples {
+            let value = Vector(repeating: samples[pitchMaxLag + tap])
+            let offset = (tap % 3) * 100 + tap / 3
+            let src = UnsafeRawPointer(lanes + offset)
+            first.addProduct(value, src.loadUnaligned(as: Vector.self))
+            middle.addProduct(value, src.loadUnaligned(fromByteOffset: 64, as: Vector.self))
+            last.addProduct(value, src.loadUnaligned(fromByteOffset: 128, as: Vector.self))
+            tap += 2
+        }
+        UnsafeMutableRawPointer(dots).storeBytes(of: first, as: Vector.self)
+        UnsafeMutableRawPointer(dots + 16).storeBytes(of: middle, as: Vector.self)
+        UnsafeMutableRawPointer(dots + 32).storeBytes(of: last, as: Vector.self)
+    }
+
+    private mutating func updateIdleNoiseFloor(energy: Float) {
         // Track room noise cleanly upward and downward while idle
         let rate: Float = energy < noiseFloor ? 0.08 : 0.035
         let updated = noiseFloor + (energy - noiseFloor) * rate
@@ -484,10 +828,7 @@ public struct SpeechVADEngine: Sendable {
     }
 
     private mutating func abortCandidateSpeech() {
-        let keepCount = min(Self.leadInSamples, speechSamples.count)
-        if keepCount > 0 {
-            leadIn = Array(speechSamples.suffix(keepCount))
-        }
+        leadIn.replace(withSuffixOf: speechSamples, maxCount: Self.leadInSamples)
         resetUtterance()
     }
 }

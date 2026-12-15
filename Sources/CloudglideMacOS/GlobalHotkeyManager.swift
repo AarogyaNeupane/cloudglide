@@ -1,46 +1,153 @@
 import AppKit
 import Carbon
 
+public enum VoiceHotkeyMode: String, CaseIterable, Sendable {
+    case hybrid, pushToTalk, toggle
+}
+
+/// Interprets one voice shortcut using monotonic timestamps supplied by the caller.
+public struct VoiceHotkeyStateMachine: Sendable {
+    public enum Action: Equatable, Sendable {
+        case none, triggerToggle, startHold, endHold
+        case scheduleHoldTimer(TimeInterval)
+    }
+
+    public fileprivate(set) var mode: VoiceHotkeyMode
+    private let holdThresholdSeconds: TimeInterval
+    private let debounceSeconds: TimeInterval
+    private let hasHoldCallbacks: Bool
+    private var pressTimestamp: TimeInterval?
+    private var lastTriggerTimestamp: TimeInterval?
+    public var isKeyDown: Bool { pressTimestamp != nil }
+    public private(set) var holdActive = false
+    public private(set) var cancelled = false
+
+    public init(mode: VoiceHotkeyMode = .hybrid,
+                holdThresholdSeconds: TimeInterval = 0.24,
+                debounceSeconds: TimeInterval = 0.18,
+                hasHoldCallbacks: Bool = false) {
+        self.mode = mode
+        self.holdThresholdSeconds = holdThresholdSeconds
+        self.debounceSeconds = debounceSeconds
+        self.hasHoldCallbacks = hasHoldCallbacks
+    }
+
+    public mutating func keyDown(at now: TimeInterval) -> Action {
+        guard !isKeyDown else { return .none }
+        pressTimestamp = now
+        guard hasHoldCallbacks, mode != .toggle else { return toggle(at: now) }
+        if mode == .pushToTalk {
+            holdActive = true
+            return .startHold
+        }
+        return .scheduleHoldTimer(holdThresholdSeconds)
+    }
+
+    public mutating func holdTimerFired(at now: TimeInterval) -> Action {
+        guard mode == .hybrid, hasHoldCallbacks, let pressTimestamp,
+              !holdActive, !cancelled,
+              now >= pressTimestamp + (holdThresholdSeconds - 0.005) else { return .none }
+        holdActive = true
+        return .startHold
+    }
+
+    public mutating func keyUp(at now: TimeInterval) -> Action {
+        guard isKeyDown else { return .none }
+        pressTimestamp = nil
+        defer {
+            holdActive = false
+            cancelled = false
+        }
+        guard !cancelled else { return .none }
+        if holdActive { return .endHold }
+        // A delayed timer may never have started a hold, even after the threshold.
+        guard mode == .hybrid, hasHoldCallbacks else { return .none }
+        return toggle(at: now)
+    }
+
+    public mutating func cancelActiveHold() {
+        cancelled = isKeyDown
+        holdActive = false
+    }
+
+    private mutating func toggle(at now: TimeInterval) -> Action {
+        if let lastTriggerTimestamp, now <= lastTriggerTimestamp + debounceSeconds { return .none }
+        lastTriggerTimestamp = now
+        return .triggerToggle
+    }
+}
+
 /// Carbon delivers shortcuts on the app event loop even without Input Monitoring.
 @MainActor
 public final class GlobalHotkeyManager {
+    private static let modeKey = "voiceHotkeyMode"
+    private let userDefaults: UserDefaults?
+    private var voiceState: VoiceHotkeyStateMachine
     private var voice: EventHotKeyRef?
     private var fallback: EventHotKeyRef?
     private var composer: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private var retry: Task<Void, Never>?
+    private var holdTimer: Task<Void, Never>?
+    private var escapeMonitor: Any?
     private var triggerVoice: (() -> Void)?
     private var triggerComposer: (() -> Void)?
-    private var lastPress: TimeInterval = 0
+    private var startVoiceHold: (() -> Void)?
+    private var endVoiceHold: (() -> Void)?
+    private var lastComposerPress: TimeInterval?
     public private(set) var voiceStatus: OSStatus = -1
     public private(set) var composerStatus: OSStatus = -1
     public var onChange: ((String?, Bool) -> Void)?
     public var shortcut: String? { voice != nil ? "⌃Space" : fallback != nil ? "⌃⌥Space" : nil }
 
-    public init() {}
+    public var voiceHotkeyMode: VoiceHotkeyMode {
+        get { voiceState.mode }
+        set {
+            guard newValue != voiceState.mode else { return }
+            cancelActiveHold()
+            voiceState.mode = newValue
+            userDefaults?.set(newValue.rawValue, forKey: Self.modeKey)
+        }
+    }
+
+    public init(userDefaults: UserDefaults? = .standard) {
+        self.userDefaults = userDefaults
+        let mode = userDefaults?.string(forKey: Self.modeKey).flatMap(VoiceHotkeyMode.init(rawValue:))
+        voiceState = VoiceHotkeyStateMachine(mode: mode ?? .hybrid)
+    }
 
     @discardableResult
-    public func registerHotkeys(onVoiceTrigger: @escaping () -> Void, onComposerTrigger: @escaping () -> Void) -> Bool {
+    public func registerHotkeys(onVoiceTrigger: @escaping () -> Void,
+                                onComposerTrigger: @escaping () -> Void,
+                                onVoiceHoldStart: (() -> Void)? = nil,
+                                onVoiceHoldEnd: (() -> Void)? = nil,
+                                holdThresholdSeconds: TimeInterval = 0.24) -> Bool {
         unregister()
         triggerVoice = onVoiceTrigger
         triggerComposer = onComposerTrigger
-        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        startVoiceHold = onVoiceHoldStart
+        endVoiceHold = onVoiceHoldEnd
+        voiceState = VoiceHotkeyStateMachine(mode: voiceHotkeyMode,
+                                             holdThresholdSeconds: holdThresholdSeconds,
+                                             hasHoldCallbacks: onVoiceHoldStart != nil && onVoiceHoldEnd != nil)
+        let types = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+        ]
         let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var key = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                     nil, MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr,
-                  key.signature == 0x43474C44 else { return OSStatus(eventNotHandledErr) }
+                  key.signature == 0x43474C44, (1...3).contains(key.id) else { return OSStatus(eventNotHandledErr) }
             let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(context).takeUnretainedValue()
             let id = key.id
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
             MainActor.assumeIsolated {
-                let now = ProcessInfo.processInfo.systemUptime
-                guard now - manager.lastPress > 0.18 else { return }
-                manager.lastPress = now
-                if id == 2 { manager.triggerComposer?() } else { manager.triggerVoice?() }
+                manager.handleHotkey(id: id, pressed: pressed)
             }
             return noErr
-        }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        }, types.count, types, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard status == noErr else {
             voiceStatus = status
             composerStatus = status
@@ -58,12 +165,68 @@ public final class GlobalHotkeyManager {
         return voice != nil && composer != nil
     }
 
+    private func handleHotkey(id: UInt32, pressed: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if id == 2 {
+            guard pressed else { return }
+            if let lastComposerPress, now <= lastComposerPress + 0.18 { return }
+            lastComposerPress = now
+            triggerComposer?()
+            return
+        }
+        if pressed {
+            if escapeMonitor == nil {
+                escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    if event.keyCode == 53 { self?.cancelActiveHold() }
+                    return event
+                }
+            }
+            perform(voiceState.keyDown(at: now))
+        } else {
+            stopHoldTimer()
+            removeEscapeMonitor()
+            perform(voiceState.keyUp(at: now))
+        }
+    }
+
+    private func perform(_ action: VoiceHotkeyStateMachine.Action) {
+        switch action {
+        case .none: break
+        case .triggerToggle: triggerVoice?()
+        case .startHold: startVoiceHold?()
+        case .endHold: endVoiceHold?()
+        case .scheduleHoldTimer(let delay):
+            holdTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.holdTimer = nil
+                self.perform(self.voiceState.holdTimerFired(at: ProcessInfo.processInfo.systemUptime))
+            }
+        }
+    }
+
+    public func cancelActiveHold() {
+        stopHoldTimer()
+        voiceState.cancelActiveHold()
+    }
+
+    private func stopHoldTimer() {
+        holdTimer?.cancel()
+        holdTimer = nil
+    }
+
+    private func removeEscapeMonitor() {
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = nil
+    }
+
     private func registerMissing() {
         func bind(_ id: UInt32, _ code: Int, _ modifiers: Int, _ result: inout EventHotKeyRef?) -> OSStatus {
             RegisterEventHotKey(UInt32(code), UInt32(modifiers), EventHotKeyID(signature: 0x43474C44, id: id),
                                 GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &result)
         }
-        if voice == nil {
+        // Keep a held fallback registered until Carbon delivers its release.
+        if voice == nil, !voiceState.isKeyDown {
             voiceStatus = bind(1, kVK_Space, controlKey, &voice)
             if voice != nil, let ref = fallback { UnregisterEventHotKey(ref); fallback = nil }
             if voice == nil && fallback == nil { _ = bind(3, kVK_Space, controlKey | optionKey, &fallback) }
@@ -74,11 +237,22 @@ public final class GlobalHotkeyManager {
 
     public func unregister() {
         retry?.cancel()
+        retry = nil
+        stopHoldTimer()
+        removeEscapeMonitor()
+        voiceState = VoiceHotkeyStateMachine(mode: voiceHotkeyMode)
+        lastComposerPress = nil
+        triggerVoice = nil
+        triggerComposer = nil
+        startVoiceHold = nil
+        endVoiceHold = nil
         for ref in [voice, fallback, composer].compactMap({ $0 }) { UnregisterEventHotKey(ref) }
         if let handler { RemoveEventHandler(handler) }
         voice = nil
         fallback = nil
         composer = nil
         handler = nil
+        voiceStatus = -1
+        composerStatus = -1
     }
 }
