@@ -1,0 +1,38 @@
+name: macOS
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test on Apple Silicon
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the toolchain and packaging scripts
+        run: |
+          swift --version
+          test "$(uname -m)" = arm64
+          for script in scripts/*.sh; do bash -n "$script"; done
+      - name: Build the app bundle
+        run: ./scripts/build-app.sh release
+      - name: Run the test suite
+        run: .build/release/cloudglide-tests
+      - name: Check the local bundle
+        run: |
+          codesign --verify --deep --strict dist/Cloudglide.app
+          test -s dist/Cloudglide.app/Contents/Resources/Cloudglide.icns
+          lipo -verify_arch arm64 dist/Cloudglide.app/Contents/MacOS/Cloudglide

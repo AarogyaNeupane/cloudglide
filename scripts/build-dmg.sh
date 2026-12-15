@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Cloudglide"
-VERSION="${1:-0.4.0}"
+VERSION="${1:-0.6.0}"
 NOTARY_PROFILE="${CLOUDGLIDE_NOTARY_PROFILE:-}"
 
 DIST_DIR="$ROOT_DIR/dist"
@@ -23,6 +23,12 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
+if [[ "$(plutil -extract CFBundleShortVersionString raw "$APP_BUNDLE/Contents/Info.plist")" != "$VERSION" ]]; then
+  echo "Release version does not match the built application." >&2
+  exit 1
+fi
+codesign --verify --deep --strict "$APP_BUNDLE"
+test -s "$APP_BUNDLE/Contents/Resources/Cloudglide.icns"
 IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
 SIGN_IDENTITY="${CLOUDGLIDE_SIGN_IDENTITY:-$(awk -F'"' '/Developer ID Application:/ {print $2; exit}' <<<"$IDENTITIES")}"
 
@@ -86,6 +92,6 @@ if [[ -n "$NOTARY_PROFILE" ]]; then
   xcrun stapler validate "$DMG_PATH"
 fi
 
-shasum -a 256 "$DMG_PATH" > "${DMG_PATH}.sha256"
+(cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME") > "${DMG_PATH}.sha256"
 echo "Built DMG: $DMG_PATH"
 cat "${DMG_PATH}.sha256"

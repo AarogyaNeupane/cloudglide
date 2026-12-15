@@ -291,7 +291,7 @@ public actor ACPPersistentSession {
                         "fs": ["readTextFile": false, "writeTextFile": false],
                         "terminal": false
                     ],
-                    "clientInfo": ["name": "cloudglide", "version": "0.2.0"]
+                    "clientInfo": ["name": "cloudglide", "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"]
                 ]
             ],
             timeoutSeconds: 12.0

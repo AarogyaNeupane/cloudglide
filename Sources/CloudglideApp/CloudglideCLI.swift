@@ -95,6 +95,7 @@ struct CloudglideCLI {
 
     @MainActor
     static func launchGUI(args: [String]) {
+        if DiskImageInstall.openInstalledCopyIfRequested() { return }
         if let pidStr = flagValue("--after-restart", in: args),
            let oldPID = pid_t(pidStr),
            oldPID > 0,
@@ -132,7 +133,7 @@ struct CloudglideCLI {
         }
 
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        DockVisibility.shared.restore(in: app)
 
         let delegate = CloudglideAppDelegate(memoryStore: memoryStore, provider: provider)
         app.delegate = delegate
@@ -666,6 +667,7 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private var overlayController: AnnotationOverlayController?
     private var statusItem: NSStatusItem?
     private let hotkeyManager = GlobalHotkeyManager()
+    private let releaseUpdater = ReleaseUpdater()
 
     init(memoryStore: MemoryStore, provider: any ModelProvider) {
         self.vm = CloudglideViewModel(memoryStore: memoryStore, initialProvider: provider)
@@ -679,6 +681,11 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         let overlay = AnnotationOverlayController()
         self.islandController = island
         self.overlayController = overlay
+        let present = vm.onExpandStateChanged
+        vm.onExpandStateChanged = { [weak self] expanded in
+            present?(expanded)
+            if !expanded { self?.returnFocusIfCollapsed() }
+        }
 
         vm.onAnnotationsChanged = { [weak overlay] anns, display, size in
             overlay?.showAnnotations(anns, display: display, imageSize: size)
@@ -696,7 +703,6 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             guard let self else { return }
             self.vm.voiceShortcut = voice
             self.vm.composerRegistered = composer
-            self.statusItem?.menu?.items.first?.title = "Talk" + (voice.map { "   " + $0 } ?? "")
         }
         // Register global hotkeys:
         // - Control + Space: reveal pill & immediately start/stop talking
@@ -704,12 +710,12 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         hotkeyManager.registerHotkeys(
             onVoiceTrigger: { [weak self] in
                 guard let self else { return }
-                self.islandController?.show()
+                self.showIsland()
                 self.vm.toggleVoiceListening()
             },
             onComposerTrigger: { [weak self] in
                 guard let self else { return }
-                self.islandController?.show()
+                self.showIsland()
                 self.vm.toggleExpanded()
             }
         )
@@ -726,7 +732,25 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         Task {
             await vm.screenService.setExcludedWindowIDs(ownIDs)
         }
-        setupStatusBarMenu()
+        setupMenus()
+        releaseUpdater.canInstallUnattended = { [weak self] in
+            guard let vm = self?.vm else { return false }
+            return vm.state == .idle && !vm.isListening && !vm.microphoneStarting &&
+                !vm.live && !vm.sharing && !vm.showingWelcome && !vm.isExpanded &&
+                vm.composerText.isEmpty && vm.signingIn == nil && vm.downloadingVoiceModelID == nil &&
+                vm.openAIAPIKeyInput.isEmpty && vm.goKeyInput.isEmpty &&
+                vm.directKeyDrafts.values.allSatisfy { $0.isEmpty } && NSApp.modalWindow == nil
+        }
+        vm.onCheckForUpdates = { [weak self] in self?.releaseUpdater.checkNow() }
+        vm.onAutomaticUpdatesChanged = { [weak self] enabled in
+            self?.releaseUpdater.automaticPreferenceChanged(enabled)
+        }
+        releaseUpdater.onStatus = { [weak vm] title, busy in
+            vm?.updateButtonTitle = title
+            vm?.checkingForUpdates = busy
+        }
+        releaseUpdater.start()
+        returnFocusIfCollapsed()
         Task { @MainActor in
             let p = PermissionsManager.currentStatus()
             print("MainActor ready | screen=\(p.screenRecording) ax=\(p.accessibility) mic=\(p.microphone) voice=\(hotkeyManager.voiceStatus) composer=\(hotkeyManager.composerStatus)")
@@ -734,33 +758,82 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         }
     }
 
-    private var toggleIslandMenuItem: NSMenuItem?
-
-    private func setupStatusBarMenu() {
+    private func setupMenus() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = IslandMark.menuIcon
-        let menu = NSMenu()
+        item.button?.setAccessibilityLabel("Cloudglide")
+        item.menu = makeMenu()
+        statusItem = item
+
+        let main = NSMenu()
+        let application = main.addItem(withTitle: "Cloudglide", action: nil, keyEquivalent: "")
+        application.submenu = makeMenu()
+        NSApp.mainMenu = main
+    }
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu(title: "Cloudglide")
         menu.delegate = self
-        menu.addItem(NSMenuItem(title: "Talk" + (vm.voiceShortcut.map { "   " + $0 } ?? ""), action: #selector(toggleMic), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Talk", action: #selector(toggleMic), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Type", action: #selector(openComposer), keyEquivalent: "j"))
         menu.items.last?.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem(title: "Welcome Setup…", action: #selector(openWelcome), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Center Island", action: #selector(centerIsland), keyEquivalent: ""))
-        let visibilityItem = NSMenuItem(title: "Hide Island", action: #selector(toggleIsland), keyEquivalent: "g")
-        menu.addItem(visibilityItem)
-        self.toggleIslandMenuItem = visibilityItem
+        menu.addItem(NSMenuItem(title: "Hide Island", action: #selector(toggleIsland), keyEquivalent: "g"))
+        menu.addItem(NSMenuItem(title: "Hide Dock icon", action: #selector(toggleDockIcon), keyEquivalent: ""))
         menu.addItem(.separator())
+        menu.addItem(releaseUpdater.makeMenuItem())
         menu.addItem(NSMenuItem(title: "Quit Cloudglide", action: #selector(quitApp), keyEquivalent: "q"))
-        for mi in menu.items { mi.target = self }
-        item.menu = menu
-        self.statusItem = item
+        for mi in menu.items where mi.target == nil { mi.target = self }
+        return menu
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         let visible = islandController?.panel.isVisible ?? false
-        toggleIslandMenuItem?.title = visible ? "Hide Island" : "Show Island"
+        for item in menu.items {
+            switch item.action {
+            case #selector(toggleIsland):
+                item.title = visible ? "Hide Island" : "Show Island"
+            case #selector(toggleDockIcon):
+                item.state = DockVisibility.shared.isHidden ? .on : .off
+            case #selector(toggleMic):
+                let label = vm.isListening || vm.microphoneStarting ? "Stop Listening" : "Talk"
+                item.title = label + (vm.voiceShortcut.map { "   " + $0 } ?? "")
+            default: break
+            }
+        }
+    }
+
+    @objc private func toggleDockIcon() {
+        let dock = DockVisibility.shared
+        dock.setHidden(!dock.isHidden)
+    }
+
+    private func showIsland() {
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        islandController?.show()
+        // Hiding during setup collapses the panel but leaves the current step intact.
+        if vm.showingWelcome && !vm.isExpanded {
+            vm.openWelcome(step: vm.onboardingStep, preferManual: vm.onboardingPreferManual)
+        }
+    }
+
+    // LaunchServices activates regular apps on launch and Dock clicks. The compact
+    // island is nonactivating so the next voice command belongs to the user's app.
+    private func returnFocusIfCollapsed() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.vm.isExpanded, NSApp.isActive,
+                  NSApp.modalWindow == nil, NSApp.keyWindow == nil else { return }
+            NSApp.deactivate()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard let islandController else { return }
+        if !islandController.panel.isVisible { showIsland() }
+        returnFocusIfCollapsed()
     }
 
     @objc private func toggleIsland() {
@@ -768,33 +841,38 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         if panel.isVisible {
             vm.hideToBackground()
         } else {
-            islandController?.show()
+            showIsland()
         }
     }
 
     @objc private func openComposer() {
-        islandController?.show()
+        showIsland()
         vm.openComposer(tab: .live)
     }
 
     @objc private func openSettings() {
-        islandController?.show()
+        showIsland()
         vm.openSettings(tab: .models)
     }
 
     @objc private func openWelcome() {
-        islandController?.show()
+        showIsland()
         vm.openWelcome(step: .agent, preferManual: false)
     }
 
     @objc private func centerIsland() {
-        islandController?.show()
+        showIsland()
         vm.centerIsland()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        islandController?.show()
-        return true
+        showIsland()
+        if vm.isExpanded {
+            islandController?.panel.makeKeyAndOrderFront(nil)
+        } else {
+            returnFocusIfCollapsed()
+        }
+        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -807,7 +885,7 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc private func toggleMic() {
-        islandController?.show()
+        showIsland()
         vm.toggleVoiceListening()
     }
 

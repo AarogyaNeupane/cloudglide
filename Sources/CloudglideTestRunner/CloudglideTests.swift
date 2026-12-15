@@ -280,6 +280,9 @@ func makeFrame(
 struct CloudglideTestRunner {
     static func main() async {
         let suite: [(String, () async throws -> Void)] = [
+            ("GitHub release validation", { try ReleaseUpdateTests.runAll() }),
+            ("OpenRouter, Claude and Gemini API connections", { try await DirectAPITests.runAll() }),
+            ("OpenCode Go subscription and visual requests", { try await OpenCodeGoTests.runAll() }),
             ("Spanish local commands and URL encoding", testLocal),
             ("Installed app names, localization and ambiguity", { try await InstalledApplicationIndexTests.runAll() }),
             ("YouTube intents & BrowserLauncher", { try await BrowserLauncherTests.runAll() }),

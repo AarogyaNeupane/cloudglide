@@ -4,6 +4,30 @@ import CloudglideCore
 import CloudglideProviders
 import CloudglideMacOS
 
+/// A single source of truth for the Settings switch and both AppKit menus.
+@MainActor public final class DockVisibility: ObservableObject {
+    public static let shared = DockVisibility()
+    private static let key = "hideDockIcon"
+    @Published public private(set) var isHidden = false
+
+    private init() {}
+
+    public func restore(in app: NSApplication) {
+        let hidden = UserDefaults.standard.bool(forKey: Self.key)
+        app.setActivationPolicy(hidden ? .accessory : .regular)
+        isHidden = app.activationPolicy() == .accessory
+    }
+
+    public func setHidden(_ hidden: Bool) {
+        guard NSApp.setActivationPolicy(hidden ? .accessory : .regular) else {
+            NSSound.beep()
+            return
+        }
+        isHidden = hidden
+        UserDefaults.standard.set(hidden, forKey: Self.key)
+    }
+}
+
 @MainActor private final class WelcomeEffects: ObservableObject {
     @Published var arriving = false
     @Published var shimmering = false
@@ -11,6 +35,8 @@ import CloudglideMacOS
 
 public struct FloatingIslandView: View {
     @ObservedObject public var vm: CloudglideViewModel
+    @AppStorage(ReleaseUpdate.automaticPreference) private var installUpdatesAutomatically = false
+    @ObservedObject private var dockVisibility = DockVisibility.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -441,7 +467,7 @@ public struct FloatingIslandView: View {
                 settingsHeader
                 switch vm.selectedTab {
                 case .models: agentSettings
-                case .position: positionSettings
+                case .general: generalSettings
                 case .access:
                     ScrollView { access.padding(.horizontal, 1) }
                         .scrollBounceBehavior(.basedOnSize)
@@ -481,7 +507,7 @@ public struct FloatingIslandView: View {
         HStack(spacing: 10) {
             icon("chevron.left", "Back to composer") { vm.openComposer() }
             Picker("Settings", selection: Binding(get: { vm.selectedTab }, set: { vm.openSettings(tab: $0) })) {
-                ForEach([CloudglideTab.models, .position, .access, .memory]) { tab in
+                ForEach([CloudglideTab.models, .general, .access, .memory]) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
@@ -494,31 +520,50 @@ public struct FloatingIslandView: View {
         }
     }
 
-    private var positionSettings: some View {
-        VStack(spacing: 16) {
+    private var generalSettings: some View {
+        VStack(spacing: 9) {
             HStack(spacing: 10) {
                 ForEach(IslandPositionPreset.selectablePresets) { preset in
                     positionTile(preset)
                 }
             }
-            Text("Drag the island anywhere on screen. Snaps magnetically to center.")
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            // Reserve the reset row so the tiles stay still when the selection changes.
-            ZStack {
-                if vm.islandPosition != .bottomCenter {
-                    Button { vm.centerIsland() } label: {
-                        Label("Center Island", systemImage: "align.horizontal.center")
-                            .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 14)
-                            .frame(height: 30)
-                            .background(.white.opacity(0.09), in: Capsule())
-                    }
-                    .buttonStyle(IslandControlStyle())
-                }
+            Toggle(isOn: Binding(get: { dockVisibility.isHidden }, set: dockVisibility.setHidden)) {
+                Text("Hide Dock icon")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: 30)
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .frame(height: 28)
+            .help("Keep Cloudglide in the menu bar and remove its icon from the Dock.")
+            Divider()
+            HStack {
+                Text("Cloudglide " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button { vm.onCheckForUpdates?() } label: {
+                    Text(vm.updateButtonTitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 13)
+                        .frame(height: 28)
+                        .background(.white.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(IslandControlStyle())
+                .disabled(vm.checkingForUpdates)
+            }
+            Toggle(isOn: $installUpdatesAutomatically) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Install updates automatically").font(.system(size: 13, weight: .medium))
+                    Text("Restarts after two idle minutes outside active sessions.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .onChange(of: installUpdatesAutomatically) { _, enabled in
+                vm.onAutomaticUpdatesChanged?(enabled)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: vm.islandPosition)
@@ -754,28 +799,10 @@ public struct FloatingIslandView: View {
             Button("Configure manually", action: vm.switchOnboardingToManual)
                 .foregroundStyle(.secondary)
         case .manual:
-            welcomeHeading("Set up your agent", "Connect a subscription, an OpenAI API key or a custom ACP agent.")
+            welcomeHeading("Set up your agent", "Connect a subscription, API key or custom ACP agent.")
             ScrollView {
                 VStack(spacing: 0) {
-                    ForEach(vm.subscriptionProviders) { item in
-                        let connecting = vm.signingIn == item.id
-                        HStack {
-                            Text(item.title).fontWeight(.medium)
-                            Spacer()
-                            if connecting { ProgressView().controlSize(.small) }
-                            subscriptionButton(connecting ? "Cancel" : "Connect") {
-                                if connecting { vm.cancelLogin() }
-                                else { vm.launchSubscriptionLogin(for: item.id) }
-                            }
-                            .disabled(vm.signingIn != nil && !connecting)
-                            .accessibilityLabel("\(connecting ? "Cancel" : "Connect"), \(item.title)")
-                        }
-                        .frame(height: 40)
-                        Divider()
-                    }
-                    openAIAPIRow(onboarding: true)
-                    Divider()
-                    customACPRow(onboarding: true)
+                    providerRows(onboarding: true)
                 }
                 .padding(.horizontal, 2)
             }
@@ -1101,18 +1128,59 @@ public struct FloatingIslandView: View {
     private var agentList: some View {
         ScrollView {
             VStack(spacing: 0) {
-                ForEach(vm.subscriptionProviders) { item in
-                    subscriptionRow(item)
-                    Divider().opacity(0.55)
-                }
-                openAIAPIRow(onboarding: false)
-                Divider().opacity(0.55)
-                customACPRow(onboarding: false)
+                providerRows(onboarding: false)
             }
             .padding(.horizontal, 2)
         }
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private func providerSectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 3)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    // Keep the same ordering in first-run setup and Settings.
+    @ViewBuilder
+    private func providerRows(onboarding: Bool) -> some View {
+        providerSectionTitle("Subscriptions")
+        ForEach(vm.subscriptionProviders) { item in
+            if onboarding {
+                let connecting = vm.signingIn == item.id
+                HStack {
+                    Text(item.title).fontWeight(.medium)
+                    Spacer()
+                    if connecting { ProgressView().controlSize(.small) }
+                    subscriptionButton(connecting ? "Cancel" : "Connect") {
+                        if connecting { vm.cancelLogin() }
+                        else { vm.launchSubscriptionLogin(for: item.id) }
+                    }
+                    .disabled(vm.signingIn != nil && !connecting)
+                    .accessibilityLabel((connecting ? "Cancel " : "Connect ") + item.title)
+                }
+                .frame(height: 40)
+            } else {
+                subscriptionRow(item)
+            }
+            Divider().opacity(0.55)
+        }
+        customACPRow(onboarding: onboarding)
+        providerSectionTitle("API keys")
+            .padding(.top, 10)
+        directRow(.openRouter, onboarding: onboarding)
+        Divider().opacity(0.55)
+        goRow(onboarding: onboarding)
+        Divider().opacity(0.55)
+        openAIAPIRow(onboarding: onboarding)
+        Divider().opacity(0.55)
+        directRow(.anthropic, onboarding: onboarding)
+        Divider().opacity(0.55)
+        directRow(.gemini, onboarding: onboarding)
     }
 
     private func subscriptionRow(_ item: CloudglideViewModel.SubscriptionProviderItem) -> some View {
@@ -1133,7 +1201,7 @@ public struct FloatingIslandView: View {
             .accessibilityLabel("\(action), \(item.title)")
             .help(item.usesTerminalLogin && !signingIn ? "Connect \(item.title) in Terminal" : "\(action) · \(item.title)")
         }
-        .frame(height: 52)
+        .frame(height: 45)
     }
 
     private func subscriptionStatus(_ health: ProviderHealth?, selected: Bool) -> String {
@@ -1200,8 +1268,10 @@ public struct FloatingIslandView: View {
             .frame(height: 28)
             .background(.white.opacity(0.07), in: Capsule())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityLabel("\(provider) model")
         .accessibilityValue(model)
         .help(model)
@@ -1216,6 +1286,94 @@ public struct FloatingIslandView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(IslandControlStyle())
+    }
+
+    private func directRow(_ provider: DirectAPI, onboarding: Bool) -> some View {
+        let id = provider.rawValue
+        let environment = vm.usesEnvironmentKey(provider)
+        let connected = environment || vm.storedDirectKeys.contains(id)
+        let selected = connected && vm.selectedProviderID == id
+        let checking = vm.signingIn == id
+        let input = Binding(
+            get: { vm.directKeyDrafts[id] ?? "" },
+            set: { vm.directKeyDrafts[id] = $0 }
+        )
+        let valid = !input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let connect = { vm.connectDirectAPI(provider, onboarding: onboarding) }
+        let status = selected ? "Active" : environment ? "Environment" : connected ? "Keychain" : "API key"
+
+        return HStack(spacing: 12) {
+            providerName(provider == .anthropic ? "Claude API" : provider == .gemini ? "Gemini API" : provider.title,
+                         selected: selected, status: status)
+            if connected {
+                modelMenu(provider: provider.title, models: provider.models,
+                          suggested: provider.models.first ?? "Choose model", selected: selected) { model in
+                    vm.selectProvider(id: id, model: model)
+                    if onboarding { vm.advanceOnboardingStep() }
+                }
+                if environment {
+                    subscriptionButton("Use") {
+                        guard let model = provider.models.first else { return }
+                        vm.selectProvider(id: id, model: model)
+                        if onboarding { vm.advanceOnboardingStep() }
+                    }
+                    .accessibilityLabel("Use " + provider.title)
+                } else {
+                    subscriptionButton("Remove") { vm.removeDirectKey(provider) }
+                        .accessibilityLabel("Remove " + provider.title + " key from Keychain")
+                }
+            } else {
+                SecureField("Paste API key", text: input)
+                    .modifier(AgentFieldStyle())
+                    .accessibilityLabel(provider.title + " API key")
+                    .help("Connect verifies access before saving this key in Keychain.")
+                    .onSubmit(connect)
+                    .disabled(checking)
+                if checking {
+                    subscriptionButton("Cancel", action: vm.cancelLogin)
+                        .accessibilityLabel("Cancel " + provider.title + " connection")
+                } else {
+                    subscriptionButton("Connect", action: connect)
+                        .accessibilityLabel("Connect " + provider.title)
+                        .disabled(vm.signingIn != nil || !valid)
+                        .opacity(vm.signingIn == nil && valid ? 1 : 0.45)
+                }
+            }
+        }
+        .frame(height: 52)
+    }
+
+    private func goRow(onboarding: Bool) -> some View {
+        let selected = vm.hasGoKey && vm.selectedProviderID == OpenCodeGoProvider.id
+        let checking = vm.signingIn == OpenCodeGoProvider.id
+        let connect = { vm.connectGo(onboarding: onboarding) }
+        return HStack(spacing: 12) {
+            providerName("OpenCode Go", selected: selected,
+                         status: selected ? "Active" : vm.hasGoKey ? "Keychain" : "Subscription")
+            if vm.hasGoKey {
+                modelMenu(provider: "OpenCode Go", models: OpenCodeGoProvider.visionModels,
+                          suggested: OpenCodeGoProvider.defaultModel, selected: selected) { model in
+                    vm.selectProvider(id: OpenCodeGoProvider.id, model: model)
+                    if onboarding { vm.advanceOnboardingStep() }
+                }
+                subscriptionButton("Remove", action: vm.removeGoKey)
+                    .accessibilityLabel("Remove OpenCode Go key from Keychain")
+            } else {
+                SecureField("Paste Go API key", text: $vm.goKeyInput)
+                    .modifier(AgentFieldStyle())
+                    .accessibilityLabel("OpenCode Go subscription API key")
+                    .onSubmit(connect)
+                    .disabled(checking)
+                if checking {
+                    subscriptionButton("Cancel", action: vm.cancelLogin)
+                } else {
+                    subscriptionButton("Connect", action: connect)
+                        .opacity(vm.goKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
+                        .disabled(vm.signingIn != nil || vm.goKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .frame(height: 52)
     }
 
     private func openAIAPIRow(onboarding: Bool) -> some View {
@@ -1254,7 +1412,7 @@ public struct FloatingIslandView: View {
         let submit = onboarding ? vm.confirmManualCustomACP : useCustomACP
         let valid = vm.customACPCommand.hasPrefix("/")
         return HStack(spacing: 12) {
-            providerName("Custom ACP", selected: selected, status: selected ? "Active" : nil)
+            providerName("Custom ACP", selected: selected, status: selected ? "Active" : "Local agent")
             TextField("Path to a signed-in ACP agent", text: $vm.customACPCommand)
                 .modifier(AgentFieldStyle())
                 .accessibilityLabel("Custom ACP command")
