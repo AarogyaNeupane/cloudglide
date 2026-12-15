@@ -234,12 +234,18 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
         return []
     }
 
-    /// Primary coordinate anchor in image pixel space (either explicit `x/y` or the first stroke vertex).
+    /// Primary coordinate anchor in image pixel space (either explicit `x/y`, `toX/toY`, or the first stroke vertex).
     public var primaryPoint: Point2D? {
         if let x, let y {
             return Point2D(x: x, y: y)
         }
-        return resolvedStrokes.first?.first
+        if let first = resolvedStrokes.first?.first {
+            return first
+        }
+        if let toX, let toY {
+            return Point2D(x: toX, y: toY)
+        }
+        return nil
     }
 }
 

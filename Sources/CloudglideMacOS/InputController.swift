@@ -131,22 +131,26 @@ public actor MacOSInputController: DesktopToolExecutor {
     private func executeCGAction(_ action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper, startedAtMs t0: Double) async throws -> ActionOutcome {
         switch action.kind {
         case .move:
-            let pt = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            let anchor = action.primaryPoint
+            let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
             postMouse(type: .mouseMoved, at: pt, button: .left)
             return ActionOutcome(actionID: action.id, kind: .move, succeeded: true, detail: "Moved pointer to (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .click:
-            let pt = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            let anchor = action.primaryPoint
+            let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
             try await performClick(at: pt, button: .left, clicks: 1)
             return ActionOutcome(actionID: action.id, kind: .click, succeeded: true, detail: "Clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .doubleClick:
-            let pt = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            let anchor = action.primaryPoint
+            let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
             try await performClick(at: pt, button: .left, clicks: 2)
             return ActionOutcome(actionID: action.id, kind: .doubleClick, succeeded: true, detail: "Double-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .rightClick:
-            let pt = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            let anchor = action.primaryPoint
+            let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
             try await performClick(at: pt, button: .right, clicks: 1)
             return ActionOutcome(actionID: action.id, kind: .rightClick, succeeded: true, detail: "Right-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
@@ -422,9 +426,10 @@ public actor MacOSInputController: DesktopToolExecutor {
         proc.waitUntilExit()
     }
 
-    private func pressKeyChord(key: String, modifiers: [String]) async throws {
+    private func pressKeyChord(key rawKey: String, modifiers rawModifiers: [String]) async throws {
+        let (key, modifiers) = Self.parseKeyChord(key: rawKey, modifiers: rawModifiers)
         guard let code = Self.keyCode(for: key) else {
-            throw InputControlError.invalidParameters("Unsupported key name: \(key)")
+            throw InputControlError.invalidParameters("Unsupported key name: \(rawKey)")
         }
         var flags: CGEventFlags = []
         for mod in modifiers {
@@ -564,20 +569,57 @@ public actor MacOSInputController: DesktopToolExecutor {
         }
     }
 
+    public static func parseKeyChord(key rawKey: String, modifiers rawModifiers: [String]) -> (key: String, modifiers: [String]) {
+        var mods = rawModifiers
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "+" {
+            return ("plus", mods)
+        }
+        if trimmed.contains("+") {
+            let parts = trimmed.split(separator: "+", omittingEmptySubsequences: false).map {
+                String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if parts.count >= 2 {
+                let prefix = parts.dropLast()
+                let allModifiers = prefix.allSatisfy { modifierKeyCode(for: $0) != nil }
+                if allModifiers, let finalKey = parts.last, !finalKey.isEmpty {
+                    mods.append(contentsOf: prefix)
+                    return (finalKey, mods)
+                }
+            }
+        }
+        return (trimmed.isEmpty ? rawKey : trimmed, mods)
+    }
+
     public static func keyCode(for name: String) -> CGKeyCode? {
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        if name == " " { return 49 }
         let map: [String: CGKeyCode] = [
             "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
             "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
-            "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "plus": 24, "9": 25, "7": 26, "-": 27, "minus": 27, "8": 28,
-            "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36,
-            "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43,
-            "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
-            "backspace": 51, "delete": 51, "escape": 53, "esc": 53, "fn": 63, "globe": 63,
-            "left": 123, "right": 124, "down": 125, "up": 126,
-            "home": 115, "pageup": 116, "forwarddelete": 117, "end": 119, "pagedown": 121,
+            "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "equal": 24, "equals": 24, "plus": 24,
+            "9": 25, "7": 26, "-": 27, "minus": 27, "dash": 27, "8": 28,
+            "0": 29, "]": 30, "bracketright": 30, "o": 31, "u": 32, "[": 33, "bracketleft": 33,
+            "i": 34, "p": 35, "return": 36, "enter": 36, "kpenter": 36,
+            "l": 37, "j": 38, "'": 39, "quote": 39, "k": 40, ";": 41, "semicolon": 41,
+            "\\": 42, "backslash": 42, ",": 43, "comma": 43,
+            "/": 44, "slash": 44, "n": 45, "m": 46, ".": 47, "period": 47, "dot": 47,
+            "tab": 48, "space": 49, "spacebar": 49, "`": 50, "grave": 50, "tilde": 50, "backquote": 50,
+            "backspace": 51, "delete": 51, "del": 51, "back": 51,
+            "escape": 53, "esc": 53, "fn": 63, "globe": 63,
+            "left": 123, "arrowleft": 123, "leftarrow": 123,
+            "right": 124, "arrowright": 124, "rightarrow": 124,
+            "down": 125, "arrowdown": 125, "downarrow": 125,
+            "up": 126, "arrowup": 126, "uparrow": 126,
+            "home": 115, "pageup": 116, "pgup": 116,
+            "forwarddelete": 117, "fwddelete": 117,
+            "end": 119, "pagedown": 121, "pgdn": 121,
             "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
             "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
         ]
-        return map[name.lowercased()]
+        return map[normalized]
     }
 }

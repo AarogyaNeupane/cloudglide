@@ -1,6 +1,7 @@
 import Foundation
 import CloudglideCore
 import CloudglideProviders
+import CloudglideMacOS
 
 // MARK: - Lightweight Assertion Harness (works on macOS CommandLineTools without full Xcode/XCTest)
 
@@ -323,7 +324,8 @@ struct CloudglideTestRunner {
             ("DecisionPrompt parses Spanish & English annotation requests", testAnnotationDecisionParsing),
             ("StrokeTrajectory Catmull-Rom splines & drawPath JSON/streaming parser", testStrokeTrajectoryAndDrawPathParsing),
             ("TurnEngine multi-stroke canvas drawPath continuity & app-switch guard", testMultiStrokeCanvasDrawingContinuity),
-            ("Annotations complete in 1 turn, accumulate inline & support multi-stroke freehand", testAnnotationNoLoopAndMultiStroke)
+            ("Annotations complete in 1 turn, accumulate inline & support multi-stroke freehand", testAnnotationNoLoopAndMultiStroke),
+            ("InputController key chord aliases, move fallback & safe move replan", testKeyChordsAndMoveRecovery)
         ]
 
         print("=== Cloudglide Automated Test Suite (\(suite.count) tests) ===")
@@ -2392,5 +2394,42 @@ struct CloudglideTestRunner {
         try expectEqual(batches.count, 2)
         try expectEqual(batches[0].map(\.id), [a1.id])
         try expectEqual(batches[1].map(\.id), [a1.id, a2.id], "Second inline annotate must preserve the first annotation ID as prefix")
+    }
+
+    static func testKeyChordsAndMoveRecovery() async throws {
+        // 1. Key chord splitting & standard macOS/web aliases
+        let chord = MacOSInputController.parseKeyChord(key: "cmd+shift+g", modifiers: [])
+        try expectEqual(chord.key, "g")
+        try expectEqual(chord.modifiers, ["cmd", "shift"])
+        try expectEqual(MacOSInputController.keyCode(for: "ArrowDown"), 125)
+        try expectEqual(MacOSInputController.keyCode(for: "up_arrow"), 126)
+        try expectEqual(MacOSInputController.keyCode(for: "pgdn"), 121)
+        try expectEqual(MacOSInputController.keyCode(for: "spacebar"), 49)
+        try expectEqual(MacOSInputController.keyCode(for: "del"), 51)
+        try expectEqual(MacOSInputController.keyCode(for: " "), 49)
+
+        // 2. DesktopAction.primaryPoint falls back to toX/toY when x/y are omitted on move
+        let moveAction = DesktopAction(kind: .move, toX: 420, toY: 260, reason: "Hover Upload")
+        try expectEqual(moveAction.primaryPoint, Point2D(x: 420, y: 260))
+
+        // 3. Safe non-mutating `.move` failure lets TurnEngine replan cleanly on the next step
+        let memory = try MemoryStore(databasePath: ":memory:")
+        let frame = makeFrame(seq: 1, hash: 0x1010_2020_3030_4040, app: "Aside", bundleID: "app.aside", windowTitle: "YouTube Studio")
+        let screen = ScriptedScreenCapture(latestFrames: [.success(frame)], freshFrames: [.success(frame)])
+        let desktop = ControllableDesktopExecutor(behaviors: [.throwError("Missing x/y coordinates"), .succeed])
+        let provider = ScriptedModelProvider(decisions: [
+            ModelDecision(spokenReply: "", statusLabel: "Moving", actions: [DesktopAction(kind: .move, reason: "Move without coords")], needsVerification: false, done: true),
+            ModelDecision(spokenReply: "", statusLabel: "Clicking", actions: [DesktopAction(kind: .click, x: 420, y: 260, reason: "Click upload")], needsVerification: false, done: true)
+        ])
+        let engine = TurnEngine(
+            provider: provider,
+            screen: screen,
+            desktop: desktop,
+            memory: memory,
+            config: TurnEngineConfig(maxStepsPerTurn: 4, verificationSettleMs: 0)
+        )
+        let result = await engine.submitInstruction("Click upload")
+        try expect(result.succeeded, "Safe .move failure should recover on the next step instead of hard-aborting")
+        try expectEqual(await provider.callCount, 2)
     }
 }

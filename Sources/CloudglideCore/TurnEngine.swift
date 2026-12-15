@@ -90,7 +90,7 @@ public struct TurnEngineConfig: Sendable {
     public init(
         maxFrameAgeMs: Double = 8_000,
         maxPreActionHashDelta: Int = 10,
-        maxStepsPerTurn: Int = 10,
+        maxStepsPerTurn: Int = 14,
         verificationSettleMs: UInt64 = 220,
         userInterventionQuietMs: Double = 1_200,
         maxRevalidatedFrameAgeMs: Double = 25_000,
@@ -796,7 +796,7 @@ public actor TurnEngine {
                     }
                     if !outcome.succeeded {
                         await desktop.releaseAllHeldInputs()
-                        if (action.kind == .openApp || action.kind == .focusApp), step + 1 < config.maxStepsPerTurn {
+                        if [.openApp, .focusApp, .move, .scroll].contains(action.kind), step + 1 < config.maxStepsPerTurn {
                             needsReplanAfterAction = true
                             break
                         }
@@ -1099,9 +1099,9 @@ public actor TurnEngine {
                 }
                 if !outcome.succeeded {
                     await desktop.releaseAllHeldInputs()
-                    // For openApp/focusApp failures, let the model see the exact error and recover (e.g. Spotlight or corrected name)
+                    // For openApp/focusApp and safe non-mutating move/scroll failures, let the model see the exact error and recover
                     // instead of hard-aborting; clicks and mutating inputs still fail-stop immediately to prevent duplicate clicks.
-                    if (action.kind == .openApp || action.kind == .focusApp), step + 1 < config.maxStepsPerTurn {
+                    if [.openApp, .focusApp, .move, .scroll].contains(action.kind), step + 1 < config.maxStepsPerTurn {
                         needsReplanAfterAction = true
                         break
                     }
