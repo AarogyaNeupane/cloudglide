@@ -14,6 +14,11 @@ public struct SpeechVADEngine: Sendable {
     public enum Event: Sendable {
         case speechStarted
         case previewReady([Float])
+        /// Trailing silence reached `endpointCandidateSilenceFrames`. If the speaker stays silent,
+        /// `utteranceCompleted` will carry exactly these samples, so work derived from them can start early.
+        case endpointCandidate([Float])
+        /// Speech resumed after an `endpointCandidate`; anything derived from it is obsolete.
+        case endpointCandidateRevoked
         case utteranceCompleted(samples: [Float], voiceEndMs: Double)
     }
 
@@ -45,6 +50,9 @@ public struct SpeechVADEngine: Sendable {
     private static let longSilenceEndpointFrames: Int = 56  // 560 ms silence preserves natural breaths mid-sentence
     private static let maxNoStrongVoiceFrames: Int = 75    // 750 ms without real speech breaks any noise deadlock
     private static let resumeSpeechConfirmFrames: Int = 5  // 50 ms sustained speech required to cancel countdown
+
+    /// Equal to the retained acoustic tail, so the candidate is the same prefix `finishUtterance` trims to.
+    public static let endpointCandidateSilenceFrames: Int = maxTrailingSilenceSamples / frameSamples
 
     private static let previewIntervalFrames: Int = 95     // 950 ms between partial previews
     private static let maxPreviewTrailingSilenceFrames: Int = 2
@@ -80,6 +88,7 @@ public struct SpeechVADEngine: Sendable {
     private var lastStrongVoiceSampleCount: Int = 0
     private var lastVoiceAtMs: Double = 0
     private var lastStrongVoiceAtMs: Double = 0
+    private var endpointCandidateOpen: Bool = false
 
     private var windowMinEnergy: Float = .greatestFiniteMagnitude
     private var windowFrameCount: Int = 0
@@ -122,6 +131,7 @@ public struct SpeechVADEngine: Sendable {
         lastStrongVoiceSampleCount = 0
         lastVoiceAtMs = 0
         lastStrongVoiceAtMs = 0
+        endpointCandidateOpen = false
         windowMinEnergy = .greatestFiniteMagnitude
         windowFrameCount = 0
     }
@@ -280,6 +290,19 @@ public struct SpeechVADEngine: Sendable {
             ? Self.shortSilenceEndpointFrames
             : Self.longSilenceEndpointFrames
 
+        if endpointCandidateOpen && trailingSilenceFrames == 0 {
+            endpointCandidateOpen = false
+            events.append(.endpointCandidateRevoked)
+        } else if triggered, !endpointCandidateOpen,
+                  trailingSilenceFrames == Self.endpointCandidateSilenceFrames,
+                  trailingSilenceFrames < endpointSilenceFrames,
+                  framesSinceStrongSpeech + framesUntilSilenceEndpoint() <= Self.maxNoStrongVoiceFrames,
+                  speechSamples.count < Self.maxUtteranceSamples {
+            endpointCandidateOpen = true
+            let end = min(speechSamples.count, lastVoiceSampleCount + Self.maxTrailingSilenceSamples)
+            events.append(.endpointCandidate(Array(speechSamples.prefix(end))))
+        }
+
         // End speech cleanly on natural silence OR if 750 ms pass without genuine strong speech
         // (breaks elevated room/fan/chatter deadlocks without cutting real mid-sentence pauses).
         let reachedSilenceEndpoint = triggered && trailingSilenceFrames >= endpointSilenceFrames
@@ -293,6 +316,16 @@ public struct SpeechVADEngine: Sendable {
         }
 
         return (normalizedLevel, events)
+    }
+
+    /// Frames of continued silence until the silence endpoint fires. The short endpoint applies
+    /// only if it is reached before the utterance crosses the short-speech cutoff.
+    private func framesUntilSilenceEndpoint() -> Int {
+        let toShort = Self.shortSilenceEndpointFrames - trailingSilenceFrames
+        if activeSpeechFrames + toShort <= Self.shortSpeechCutoffFrames {
+            return max(0, toShort)
+        }
+        return max(0, Self.longSilenceEndpointFrames - trailingSilenceFrames)
     }
 
     public mutating func finishUtterance(extraSamples: [Float] = [], preferStrongTrim: Bool = false) -> Event? {

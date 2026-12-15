@@ -12,7 +12,8 @@ let package = Package(
         .library(name: "CloudglideMacOS", targets: ["CloudglideMacOS"]),
         .library(name: "CloudglideUI", targets: ["CloudglideUI"]),
         .executable(name: "cloudglide", targets: ["CloudglideApp"]),
-        .executable(name: "cloudglide-tests", targets: ["CloudglideTestRunner"])
+        .executable(name: "cloudglide-tests", targets: ["CloudglideTestRunner"]),
+        .executable(name: "cloudglide-speculation-bench", targets: ["CloudglideSpeculationBench"])
     ],
     targets: [
         .binaryTarget(name: "CTranscribe",
@@ -55,6 +56,10 @@ let package = Package(
             name: "CloudglideApp",
             dependencies: ["CloudglideCore", "CloudglideProviders", "CloudglideMacOS", "CloudglideUI"],
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
+        ),
+        .executableTarget(
+            name: "CloudglideSpeculationBench",
+            dependencies: ["CloudglideCore", "CloudglideProviders", "CloudglideMacOS"]
         ),
         .executableTarget(
             name: "CloudglideTestRunner",

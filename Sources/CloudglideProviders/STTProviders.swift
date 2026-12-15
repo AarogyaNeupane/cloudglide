@@ -222,6 +222,7 @@ public actor CohereSTTProvider: STTProvider {
         try Task.checkCancellation()
         guard !samples.isEmpty, samples.count <= 16000 * 60 else { throw ProviderError.invalidResponse("Audio is empty or too long.") }
         try prepare()
+        try Task.checkCancellation()
         let session = runtime!.session
         var params = transcribe_run_params()
         transcribe_run_params_init(&params)

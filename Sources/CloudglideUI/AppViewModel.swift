@@ -184,6 +184,8 @@ public final class CloudglideViewModel: ObservableObject {
     private var toastDismissTask: Task<Void, Never>?
 
     private let sttProvider: CohereSTTProvider
+    /// Prepares likely targets while the user speaks. Nil when `speculativePrewarm` is turned off.
+    private let speculation: SpeculationController?
     private var activeProvider: any ModelProvider
     private var eventBridge: BridgeListener?
     private var permissionPollTask: Task<Void, Never>?
@@ -196,6 +198,7 @@ public final class CloudglideViewModel: ObservableObject {
         self.physicalMonitor = PhysicalInputMonitor()
         let savedVoiceOption = LocalVoiceModelOption.option(id: UserDefaults.standard.string(forKey: "selectedVoiceModelID"))
         self.sttProvider = CohereSTTProvider(option: savedVoiceOption)
+        self.speculation = Self.makeSpeculationController()
         self.selectedVoiceModelID = savedVoiceOption.id
         self.selectedProviderID = initialProvider.capabilities.providerID
         self.selectedModel = initialProvider.capabilities.defaultModel
@@ -863,6 +866,86 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public private(set) var live = false
     private var partialJob: Task<Void, Never>?
     private var speechID = 0
+    private var speculationUtterance: UInt64 = 0
+    private var endpointCandidate: EndpointCandidate?
+
+    private var endpointCandidateToken = 0
+
+    /// A transcription of the audio the voice detector expects to finalize, started at the
+    /// first 200 ms of trailing silence instead of the 420-560 ms endpoint.
+    private struct EndpointCandidate {
+        let token: Int
+        let speechID: Int
+        let samples: [Float]
+        let job: Task<STTResult?, Never>
+    }
+
+    static let speculativePrewarmKey = "speculativePrewarm"
+
+    private static func makeSpeculationController() -> SpeculationController? {
+        guard UserDefaults.standard.object(forKey: speculativePrewarmKey) as? Bool ?? true else { return nil }
+        return SpeculationController(effects: SpeculativePrewarmer())
+    }
+
+    private func beginSpeculation() {
+        guard let speculation else { return }
+        speculationUtterance &+= 1
+        let id = speculationUtterance
+        Task { await speculation.beginUtterance(id) }
+    }
+
+    private func observeSpeculative(_ text: String) {
+        guard let speculation, pendingConfirmation == nil else { return }
+        let id = speculationUtterance
+        Task { await speculation.observePartial(text, utterance: id) }
+    }
+
+    private func finalizeSpeculation(_ text: String) {
+        guard let speculation else { return }
+        let id = speculationUtterance
+        Task { await speculation.finalize(text, utterance: id) }
+    }
+
+    private func cancelSpeculation() {
+        discardEndpointCandidate()
+        guard let speculation else { return }
+        let id = speculationUtterance
+        Task { await speculation.cancel(utterance: id) }
+    }
+
+    private func startEndpointCandidate(_ samples: [Float]) {
+        discardEndpointCandidate()
+        endpointCandidateToken &+= 1
+        let token = endpointCandidateToken
+        let job = Task<STTResult?, Never> { [sttProvider] in
+            try? await sttProvider.transcribe(samples: samples, languageHint: nil)
+        }
+        endpointCandidate = EndpointCandidate(token: token, speechID: speechID, samples: samples, job: job)
+        Task { [weak self] in
+            guard let text = await job.value?.text, !text.isEmpty,
+                  let self, self.endpointCandidate?.token == token else { return }
+            self.observeSpeculative(text)
+        }
+    }
+
+    /// Cancelling before the recognizer picks the job up skips the decode entirely.
+    private func discardEndpointCandidate() {
+        endpointCandidate?.job.cancel()
+        endpointCandidate = nil
+    }
+
+    /// The candidate's transcript when the final clip is exactly the audio it already decoded.
+    private func takeEndpointCandidate(matching samples: [Float]) -> Task<STTResult?, Never>? {
+        guard let candidate = endpointCandidate,
+              candidate.speechID == speechID,
+              candidate.samples.count == samples.count,
+              candidate.samples == samples else {
+            discardEndpointCandidate()
+            return nil
+        }
+        endpointCandidate = nil
+        return candidate.job
+    }
 
     public func startLive() {
         refreshAccess()
@@ -932,6 +1015,8 @@ public final class CloudglideViewModel: ObservableObject {
                     },
                     onSpeechStart: { [weak self] in self?.userBeganSpeaking() },
                     onPreview: { [weak self] samples in self?.preview(samples) },
+                    onEndpointCandidate: { [weak self] samples in self?.startEndpointCandidate(samples) },
+                    onEndpointCandidateRevoked: { [weak self] in self?.discardEndpointCandidate() },
                     onUtteranceAudioReady: { [weak self] samples, end in self?.decode(samples, end: end) }
                 ))
                 isListening = true
@@ -948,6 +1033,8 @@ public final class CloudglideViewModel: ObservableObject {
     private func userBeganSpeaking() {
         holdActivityLabel(nil)
         speechID &+= 1
+        discardEndpointCandidate()
+        beginSpeculation()
         if sharing { Task { [engine] in await engine.pauseLiveObservationForSpeech() } }
         partialJob?.cancel()
         partialJob = nil
@@ -985,6 +1072,7 @@ public final class CloudglideViewModel: ObservableObject {
             guard !Task.isCancelled, id == speechID else { return }
             partialJob = nil
             if let text = partial?.text, !text.isEmpty {
+                observeSpeculative(text)
                 partialTranscript = text
                 if pendingConfirmation == nil {
                     state = .listening(partialTranscript: text)
@@ -1051,6 +1139,7 @@ public final class CloudglideViewModel: ObservableObject {
         let confirmSnapshot = pendingConfirmation
         let confirmGenSnapshot = pendingConfirmationGeneration
         let token = generation
+        let candidateJob = takeEndpointCandidate(matching: samples)
         if confirmSnapshot == nil {
             state = .thinking(label: "Transcribing")
         }
@@ -1060,9 +1149,20 @@ public final class CloudglideViewModel: ObservableObject {
                 if currentSpeechID == self.speechID { self.decodeTask = nil }
             }
             do {
-                let result = try await self.sttProvider.transcribe(samples: samples, languageHint: nil)
+                let early = await withTaskCancellationHandler {
+                    await candidateJob?.value
+                } onCancel: {
+                    candidateJob?.cancel()
+                }
+                let result: STTResult
+                if let early {
+                    result = early
+                } else {
+                    result = try await self.sttProvider.transcribe(samples: samples, languageHint: nil)
+                }
                 guard !Task.isCancelled, currentSpeechID == self.speechID, self.generation == token else { return }
                 let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.finalizeSpeculation(text)
                 self.partialTranscript = ""
                 guard text.contains(where: { $0.isLetter || $0.isNumber }) else {
                     if self.pendingConfirmation == nil {
@@ -1164,6 +1264,7 @@ public final class CloudglideViewModel: ObservableObject {
                 self.send(text, voiceMs: MonotonicClock.nowMs() - end, fromVoice: true)
             } catch {
                 guard !Task.isCancelled, currentSpeechID == self.speechID, self.generation == token else { return }
+                self.cancelSpeculation()
                 if self.pendingConfirmation == nil {
                     self.fail("I couldn't hear that clearly. Try again.")
                 }
@@ -1184,6 +1285,7 @@ public final class CloudglideViewModel: ObservableObject {
         decodeTask?.cancel()
         decodeTask = nil
         audioCapture.stop()
+        cancelSpeculation()
         isListening = false
         hasAudio = false
         audioLevel = 0
@@ -1226,6 +1328,7 @@ public final class CloudglideViewModel: ObservableObject {
             partialJob = nil
             decodeTask?.cancel()
             decodeTask = nil
+            cancelSpeculation()
             partialTranscript = ""
         }
         dismissToast()
