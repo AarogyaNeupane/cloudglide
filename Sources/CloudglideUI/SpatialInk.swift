@@ -16,10 +16,15 @@ final class SpatialInk {
     var remainingDrawingDuration: Double { max(0, (epoch + drawingDuration) - CACurrentMediaTime()) }
     private var captions: [AnswerCard] = []
     private var answer: AnswerCard?
+    private var dismissingAnswers: [AnswerCard] = []
     private var answerTimeout: Task<Void, Never>?
     private var targets: [CGRect] = []
     private(set) var activity: NSView?
+    var onBecameIdle: (() -> Void)?
     var hasDrawing: Bool { !targets.isEmpty }
+    var hasActiveVisuals: Bool {
+        hasDrawing || answer != nil || !captions.isEmpty || activity != nil || !dismissingAnswers.isEmpty
+    }
     private var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     private var safe: CGRect { host.bounds.insetBy(dx: 3, dy: 3) }
     private var cardArea: CGRect {
@@ -31,10 +36,12 @@ final class SpatialInk {
     init(host: NSView) { self.host = host }
 
     func clearDrawing() {
-        drawings.forEach { $0.removeFromSuperlayer() }
+        for drawing in drawings {
+            drawing.removeAllAnimations()
+            drawing.removeFromSuperlayer()
+        }
         drawings.removeAll()
-        captions.forEach { $0.removeFromSuperview() }
-        captions.removeAll()
+        clearCaptions()
         targets.removeAll()
         labels.removeAll()
         renderedLabelCount = 0
@@ -42,29 +49,53 @@ final class SpatialInk {
         epoch = CACurrentMediaTime()
     }
 
-    func clearAnswer() {
+    private func clearCaptions() {
+        captions.forEach { $0.removeImmediately() }
+        captions.removeAll()
+    }
+
+    func clearAnswers() {
         answerTimeout?.cancel()
         answerTimeout = nil
-        answer?.dismiss()
+        answer?.removeImmediately()
         answer = nil
+        // Forget outgoing cards first so cancelled fades can't notify during a display change.
+        let outgoing = dismissingAnswers
+        dismissingAnswers.removeAll()
+        outgoing.forEach { $0.removeImmediately() }
+    }
+
+    private func dismissAnswer(_ card: AnswerCard) {
+        dismissingAnswers.append(card)
+        card.dismiss { [weak self, weak card] in
+            guard let self, let index = dismissingAnswers.firstIndex(where: { $0 === card }) else { return }
+            dismissingAnswers.remove(at: index)
+            if !hasActiveVisuals { onBecameIdle?() }
+        }
     }
 
     @discardableResult
     func write(_ text: String, fallback point: CGPoint) -> Double {
-        clearAnswer()
-        captions.forEach { $0.removeFromSuperview() }
-        captions.removeAll()
+        answerTimeout?.cancel()
+        let previous = answer
+        answer = nil
+        clearCaptions()
         showActivity(nil, at: .zero)
         let card = AnswerCard(text: text, width: min(354, cardArea.width), height: cardArea.height)
         let target = targets.last ?? CGRect(origin: point, size: .zero)
         card.setFrameOrigin(position(card.frame.size, outside: target, gap: hasDrawing ? 17 : 30))
         host.addSubview(card)
         answer = card
+        // With Reduce Motion, dismiss completes synchronously. Register the new answer first.
+        if let previous { dismissAnswer(previous) }
         card.present(reduced: reduced)
         let seconds = Self.readingDuration(for: text)
         answerTimeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds), tolerance: .milliseconds(35)) } catch { return }
-            self?.clearAnswer()
+            guard let self, !Task.isCancelled, let answer = self.answer else { return }
+            answerTimeout = nil
+            self.answer = nil
+            dismissAnswer(answer)
         }
         return seconds
     }
@@ -84,6 +115,7 @@ final class SpatialInk {
     }
 
     func showActivity(_ label: String?, at target: CGPoint) {
+        activity?.layer?.removeAllAnimations()
         activity?.removeFromSuperview()
         activity = nil
         guard answer == nil, let text = label?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
@@ -183,7 +215,7 @@ final class SpatialInk {
     func draw(_ item: ScreenAnnotation, rect: CGRect?, point: CGPoint?, end: CGPoint?, points: [CGPoint], strokes: [[CGPoint]] = []) {
         guard safe.width > 0, safe.height > 0 else { return }
         let ink = Self.color(item.colorHex)
-        let point = point.map(clamp)
+        let point = point.map { clamp($0) }
         let rect = rect.flatMap { $0.midX.isFinite && $0.midY.isFinite ? $0.standardized : nil }
         let box = rect ?? point.map { CGRect(x: $0.x - 29, y: $0.y - 22, width: 58, height: 44) }
         let target: CGRect
@@ -218,7 +250,7 @@ final class SpatialInk {
             let rawStrokes: [[CGPoint]] = !strokes.isEmpty ? strokes : (points.isEmpty ? [] : [points])
             var unionBox: CGRect = .null
             for raw in rawStrokes {
-                let vertices = raw.filter { $0.x.isFinite && $0.y.isFinite }.map(clamp)
+                let vertices = raw.filter { $0.x.isFinite && $0.y.isFinite }.map { clamp($0) }
                 guard vertices.count > 1 else { continue }
                 let path = CGMutablePath()
                 path.move(to: vertices[0])
@@ -238,7 +270,7 @@ final class SpatialInk {
             guard !unionBox.isNull else { return }
             target = unionBox
         case .arrow:
-            guard var start = point, let end = end.map(clamp) else { return }
+            guard var start = point, let end = end.map({ clamp($0) }) else { return }
             // Very short or fully clipped arrows still need a legible head.
             if hypot(end.x - start.x, end.y - start.y) < 18 {
                 start = clamp(CGPoint(x: end.x + (end.x > safe.midX ? -48 : 48),
@@ -343,6 +375,26 @@ final class SpatialInk {
         return path.mutableCopy(using: &transform) ?? path
     }
 
+    private static let pencilBodyPath: CGPath = {
+        let body = CGMutablePath()
+        body.move(to: .zero)
+        body.addLine(to: CGPoint(x: -3.35, y: 7))
+        body.addLine(to: CGPoint(x: -3.35, y: 25))
+        body.addQuadCurve(to: CGPoint(x: 3.35, y: 25), control: CGPoint(x: 0, y: 28))
+        body.addLine(to: CGPoint(x: 3.35, y: 7))
+        body.closeSubpath()
+        return body
+    }()
+
+    private static let pencilTipPath: CGPath = {
+        let tip = CGMutablePath()
+        tip.move(to: .zero)
+        tip.addLine(to: CGPoint(x: -2.7, y: 6.6))
+        tip.addLine(to: CGPoint(x: 2.7, y: 6.6))
+        tip.closeSubpath()
+        return tip
+    }()
+
     private func trace(_ path: CGPath, ink: NSColor, duration: Double) {
         guard let layer = host.layer else { return }
         let line = CAShapeLayer()
@@ -389,27 +441,16 @@ final class SpatialInk {
         pencil.shadowOpacity = 0.48
         pencil.shadowRadius = 1.8
         pencil.shadowOffset = CGSize(width: 0, height: -1)
-        let body = CGMutablePath()
-        body.move(to: .zero)
-        body.addLine(to: CGPoint(x: -3.35, y: 7))
-        body.addLine(to: CGPoint(x: -3.35, y: 25))
-        body.addQuadCurve(to: CGPoint(x: 3.35, y: 25), control: CGPoint(x: 0, y: 28))
-        body.addLine(to: CGPoint(x: 3.35, y: 7))
-        body.closeSubpath()
-        pencil.path = body
+        pencil.path = Self.pencilBodyPath
+        pencil.shadowPath = Self.pencilBodyPath
         pencil.fillColor = NSColor(white: 0.1, alpha: 1).cgColor
         pencil.strokeColor = NSColor.white.cgColor
         pencil.lineWidth = 1.15
         pencil.lineJoin = .round
         pencil.setAffineTransform(CGAffineTransform(rotationAngle: -0.68))
         let nib = CAShapeLayer()
-        let tip = CGMutablePath()
-        tip.move(to: .zero)
-        tip.addLine(to: CGPoint(x: -2.7, y: 6.6))
-        tip.addLine(to: CGPoint(x: 2.7, y: 6.6))
-        tip.closeSubpath()
         nib.contentsScale = line.contentsScale
-        nib.path = tip
+        nib.path = Self.pencilTipPath
         nib.fillColor = ink.cgColor
         pencil.addSublayer(nib)
         pencil.position = path.currentPoint
@@ -546,13 +587,25 @@ private final class AnswerCard: NSView {
         layer?.add(fade, forKey: "appear")
     }
 
-    func dismiss() {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { removeFromSuperview(); return }
+    func removeImmediately() {
+        layer?.removeAllAnimations()
+        removeFromSuperview()
+    }
+
+    func dismiss(completion: @escaping @MainActor @Sendable () -> Void) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            removeImmediately()
+            completion()
+            return
+        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.16
             animator().alphaValue = 0
         } completionHandler: { [weak self] in
-            MainActor.assumeIsolated { self?.removeFromSuperview() }
+            MainActor.assumeIsolated {
+                self?.removeFromSuperview()
+                completion()
+            }
         }
     }
 }

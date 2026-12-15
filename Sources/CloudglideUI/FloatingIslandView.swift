@@ -33,7 +33,9 @@ import CloudglideMacOS
     @Published var shimmering = false
 }
 
+@MainActor
 public struct FloatingIslandView: View {
+    static let voicePreviewWidth: CGFloat = 296
     @ObservedObject public var vm: CloudglideViewModel
     @AppStorage(ReleaseUpdate.automaticPreference) private var installUpdatesAutomatically = false
     @ObservedObject private var dockVisibility = DockVisibility.shared
@@ -63,6 +65,31 @@ public struct FloatingIslandView: View {
     private var launcher: Bool { simpleDock && !active && !vm.sharing }
     private var hovering: Bool { launcher && vm.hovered && !vm.isDraggingIsland }
     private var working: Bool { simpleDock && busy }
+    private var showPTTOrTranscript: Bool {
+        vm.isPushToTalkActive || (vm.isListening && !vm.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+    private var voiceCue: String {
+        let transcript = vm.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        return transcript.isEmpty ? "Hold \(vm.voiceShortcut ?? "⌃Space") · Release to send" : transcript
+    }
+
+    private var voicePreview: some View {
+        HStack(spacing: 6) {
+            if vm.isPushToTalkActive {
+                Image(systemName: "circle.fill")
+                    .font(.system(size: 6))
+                    .foregroundStyle(Color(red: 1, green: 0.78, blue: 0.47))
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                    .accessibilityHidden(true)
+            }
+            Text(voiceCue)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color(red: 1, green: 0.96, blue: 0.9))
+                .lineLimit(1)
+                .truncationMode(.head)
+        }
+        .padding(.horizontal, 40)
+    }
 
     private var voiceStage: Bool {
         vm.isExpanded && vm.showingWelcome && vm.onboardingStep == .voice
@@ -88,12 +115,12 @@ public struct FloatingIslandView: View {
         }
     }
 
-    // Keep the stop target still as recognition, actions and verification alternate.
     private var width: CGFloat {
         if vm.isExpanded { return 544 }
         if compactConfirmation != nil { return 524 }
         if reply != nil { return 414 }
         if compactConsent != nil { return 344 }
+        if simpleDock && !working && showPTTOrTranscript { return Self.voicePreviewWidth }
         if launcher { return 240 }
         return 146
     }
@@ -126,6 +153,7 @@ public struct FloatingIslandView: View {
 
     private func dock(panelHeight: CGFloat) -> some View {
         let nearTop = vm.islandNearTopEdge
+        let liftMark = working || showPTTOrTranscript
         let expandedAnchor: Alignment = vm.islandExpandedAnchorTop ? .top : .bottom
         let anchor: Alignment = (vm.isExpanded || panelHeight > 216) ? expandedAnchor : (nearTop ? .top : .bottom)
         // Keep the 44 pt active dock centered on the 40 pt launcher.
@@ -150,7 +178,9 @@ public struct FloatingIslandView: View {
                     .shadow(color: .black.opacity(simpleDock ? 0.18 : 0), radius: 7, y: 3)
                     .overlay {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(.white.opacity(snapped ? 0.42 : hovering ? 0.15 : 0), lineWidth: 1)
+                            .strokeBorder(vm.isPushToTalkActive && simpleDock
+                                ? Color(red: 1, green: 0.84, blue: 0.62).opacity(0.45)
+                                : .white.opacity(snapped ? 0.42 : hovering ? 0.15 : 0), lineWidth: 1)
                             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
                             .allowsHitTesting(false)
                     }
@@ -159,26 +189,28 @@ public struct FloatingIslandView: View {
                 if simpleDock || voiceStage {
                     // This layer never changes parent as the dock contracts.
                     IslandMark(active: active || vm.sharing || hovering, listening: vm.isListening,
-                               level: vm.audioLevel, floating: true, working: working || (voiceStage && welcome.arriving))
+                               audioMeter: vm.audioMeter, floating: true, working: working || (voiceStage && welcome.arriving))
                         .scaleEffect(launcher ? 0.72 : voiceStage ? (welcome.arriving ? 1.65 : 1.28) : 1)
                         .background {
                             if voiceStage && !welcome.arriving { voiceHalo }
                         }
                         .offset(x: launcher ? 24 - width / 2 : 0,
-                                y: voiceStage ? (welcome.arriving ? 0 : -32) : working ? (nearTop ? 56 : -56) : 0)
+                                y: voiceStage ? (welcome.arriving ? 0 : -32) : liftMark ? (nearTop ? 54 : -54) : 0)
                         .animation(reduceMotion ? nil : .smooth(duration: 0.34), value: welcome.arriving)
-                        .animation(reduceMotion ? nil : .smooth(duration: 0.48), value: working)
+                        .animation(reduceMotion ? nil : .smooth(duration: 0.48), value: liftMark)
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 }
             }
         }
+        .offset(x: simpleDock && !working && showPTTOrTranscript ? vm.voicePreviewOffset : 0)
         .animation(animation, value: launcher)
         .animation(animation, value: width)
         .animation(animation, value: height)
         .animation(animation, value: vm.selectedTab)
         .animation(animation, value: active)
         .animation(animation, value: working)
+        .animation(animation, value: vm.isPushToTalkActive)
         .animation(animation, value: vm.sharing)
         .animation(animation, value: compactConfirmation?.id)
         .animation(animation, value: compactConsent)
@@ -258,7 +290,7 @@ public struct FloatingIslandView: View {
 
     private var mark: some View {
         IslandMark(active: active || vm.sharing,
-                   listening: vm.isListening, level: vm.audioLevel, floating: !vm.isExpanded && compactConfirmation == nil)
+                   listening: vm.isListening, audioMeter: vm.audioMeter, floating: !vm.isExpanded && compactConfirmation == nil)
     }
 
     @ViewBuilder
@@ -318,6 +350,7 @@ public struct FloatingIslandView: View {
             // Anchor the glyph independently of the controls during the spring.
             let engaged = active || vm.sharing
             let notice = reply ?? compactConsent
+            let preview = simpleDock && !working && showPTTOrTranscript
             let sideOffset = width / 2 - 22
             HStack(spacing: 9) {
                 if let notice {
@@ -327,6 +360,8 @@ public struct FloatingIslandView: View {
                     Spacer(minLength: 0)
                 } else if launcher {
                     Color.clear
+                } else if preview {
+                    voicePreview.transition(.opacity)
                 } else {
                     Text("Working")
                         .font(.system(size: 12, weight: .medium))
@@ -350,7 +385,7 @@ public struct FloatingIslandView: View {
                         }
                     })
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(reply ?? label)
+                .accessibilityLabel(preview ? voiceCue : reply ?? label)
                 .accessibilityHint("Open the composer.")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { activateForm() }
@@ -521,11 +556,47 @@ public struct FloatingIslandView: View {
     }
 
     private var generalSettings: some View {
+        ScrollView {
+            generalSettingsContent.padding(.horizontal, 1)
+        }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var voiceTriggerCaption: String {
+        let shortcut = vm.voiceShortcut ?? "⌃Space"
+        switch vm.voiceHotkeyModeRaw {
+        case "pushToTalk": return "Hold \(shortcut) to talk. Release to send immediately."
+        case "toggle": return "Tap \(shortcut) to start or stop listening."
+        default: return "Hold \(shortcut) to talk & release to send, or tap to toggle."
+        }
+    }
+
+    private var generalSettingsContent: some View {
         VStack(spacing: 9) {
             HStack(spacing: 10) {
                 ForEach(IslandPositionPreset.selectablePresets) { preset in
                     positionTile(preset)
                 }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 16) {
+                    Text("Voice trigger").font(.system(size: 13, weight: .medium))
+                    Picker("Voice trigger", selection: Binding(
+                        get: { vm.voiceHotkeyModeRaw },
+                        set: { vm.setVoiceHotkeyMode($0) }
+                    )) {
+                        Text("Hybrid").tag("hybrid")
+                        Text("Push-to-Talk").tag("pushToTalk")
+                        Text("Toggle").tag("toggle")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                }
+                Text(voiceTriggerCaption)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Toggle(isOn: Binding(get: { dockVisibility.isHidden }, set: { dockVisibility.setHidden($0) })) {
                 Text("Hide Dock icon")
@@ -565,7 +636,7 @@ public struct FloatingIslandView: View {
                 vm.onAutomaticUpdatesChanged?(enabled)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
         .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: vm.islandPosition)
     }
 
@@ -599,7 +670,7 @@ public struct FloatingIslandView: View {
                     .foregroundStyle(.white.opacity(selected || strong ? 1 : 0.8))
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 108)
+            .frame(height: 92)
             .background(.white.opacity(selected ? 0.14 : 0.045), in: tile)
             .overlay {
                 tile.strokeBorder(.white.opacity(selected ? 0.85 : (strong ? 0.5 : 0.10)),
@@ -1511,6 +1582,7 @@ public struct FloatingIslandView: View {
 
 /// Reveal the controls once there is physical room for them. Driving this
 /// from position keeps a reversed or interrupted transition in sync.
+@MainActor
 private struct DockEdge: ViewModifier, Animatable {
     nonisolated var offset: CGFloat
     let engaged: Bool

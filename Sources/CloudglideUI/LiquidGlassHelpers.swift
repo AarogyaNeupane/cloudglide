@@ -52,18 +52,55 @@ public struct IslandMark: View {
     let level: Float
     let floating: Bool
     let working: Bool
-    @StateObject private var envelope = MicEnvelope()
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let audioMeter: AudioMeterModel?
 
     public init(active: Bool, listening: Bool = false, level: Float = 0, floating: Bool = false, working: Bool = false) {
         self.active = active
         self.listening = listening
         self.level = level
+        self.audioMeter = nil
         self.floating = floating
         self.working = working
     }
+
+    public init(active: Bool, listening: Bool = false, audioMeter: AudioMeterModel, floating: Bool = false, working: Bool = false) {
+        self.active = active
+        self.listening = listening
+        self.level = 0
+        self.audioMeter = audioMeter
+        self.floating = floating
+        self.working = working
+    }
+
     @MainActor public static var menuIcon: NSImage { GlideMark.menuIcon }
+
     public var body: some View {
+        if let audioMeter {
+            MeteredIslandMark(audioMeter: audioMeter, mark: self)
+        } else {
+            IslandMarkContent(mark: self, level: level)
+        }
+    }
+}
+
+private struct MeteredIslandMark: View {
+    @ObservedObject var audioMeter: AudioMeterModel
+    let mark: IslandMark
+
+    var body: some View {
+        IslandMarkContent(mark: mark, level: audioMeter.level)
+    }
+}
+
+@MainActor
+private struct IslandMarkContent: View {
+    let mark: IslandMark
+    let level: Float
+    @StateObject private var envelope = MicEnvelope()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let (active, listening, working, floating) = (mark.active, mark.listening, mark.working, mark.floating)
         let meter = listening && !reduceMotion
         ListeningForm(unfolding: listening || working ? 1 : 0, signal: envelope.signal, emphasis: active ? 1 : 0, bloom: working ? 1 : 0)
             .animation(reduceMotion ? nil : .smooth(duration: 0.48), value: working)
