@@ -89,6 +89,11 @@ public struct TurnEngineConfig: Sendable {
     public let liveObservationBaseBackoffMs: Double
     /// Maximum backoff (ms) after repeated failed background observation requests.
     public let liveObservationMaxBackoffMs: Double
+    /// Wall-clock budget (ms) per turn for steps that only wait on a long-running operation (export, render, download).
+    /// Waiting steps do not consume `maxStepsPerTurn`; once this budget is spent the turn ends with a resumable reply.
+    public let maxWaitPerTurnMs: Double
+    /// Delay (ms) between re-observations while the screen shows an operation still progressing.
+    public let progressPollMs: UInt64
 
     public init(
         maxFrameAgeMs: Double = 8_000,
@@ -104,7 +109,9 @@ public struct TurnEngineConfig: Sendable {
         liveObservationSpeechPauseMs: Double = 4_000,
         liveObservationMinHashDelta: Int = 6,
         liveObservationBaseBackoffMs: Double = 12_000,
-        liveObservationMaxBackoffMs: Double = 60_000
+        liveObservationMaxBackoffMs: Double = 60_000,
+        maxWaitPerTurnMs: Double = 300_000,
+        progressPollMs: UInt64 = 1_000
     ) {
         self.maxFrameAgeMs = maxFrameAgeMs
         self.maxPreActionHashDelta = maxPreActionHashDelta
@@ -120,6 +127,8 @@ public struct TurnEngineConfig: Sendable {
         self.liveObservationMinHashDelta = liveObservationMinHashDelta
         self.liveObservationBaseBackoffMs = liveObservationBaseBackoffMs
         self.liveObservationMaxBackoffMs = liveObservationMaxBackoffMs
+        self.maxWaitPerTurnMs = maxWaitPerTurnMs
+        self.progressPollMs = progressPollMs
     }
 }
 
@@ -563,8 +572,23 @@ public actor TurnEngine {
         var consecutiveEmptySteps = 0
         var consecutiveDuplicateSteps = 0
         var totalDuplicateSteps = 0
+        var step = -1
+        var budgetedSteps = 0
+        var waitingMs: Double = 0
+        var waitBudgetExhausted = false
+        var lastEmptyStepFrame: FrameStateSnapshot?
 
-        for step in 0..<config.maxStepsPerTurn {
+        while budgetedSteps < config.maxStepsPerTurn {
+            step += 1
+            let stepStartMs = MonotonicClock.nowMs()
+            var stepWasWaiting = false
+            defer {
+                if stepWasWaiting {
+                    waitingMs += MonotonicClock.nowMs() - stepStartMs
+                } else {
+                    budgetedSteps += 1
+                }
+            }
             if isCancelled(epoch: epoch) {
                 cancelledTurns += 1
                 return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
@@ -611,7 +635,7 @@ public actor TurnEngine {
                 memoryContext: memoryContext,
                 previousOutcomes: allOutcomes,
                 stepIndex: step,
-                maxSteps: config.maxStepsPerTurn,
+                maxSteps: config.maxStepsPerTurn + (step - budgetedSteps),
                 displayChangedSinceLastStep: displayChanged
             )
 
@@ -675,6 +699,20 @@ public actor TurnEngine {
             if let usage = decision.usage {
                 totalInputTokens += usage.inputTokens
                 totalOutputTokens += usage.outputTokens
+            }
+
+            // A step that only waits on a long-running operation spends the wait budget instead of the step budget.
+            let plannedActions = decision.actions.prefix { $0.kind != .finish }
+            if !plannedActions.isEmpty && plannedActions.allSatisfy({ $0.kind == .wait }) {
+                let remainingWaitMs = config.maxWaitPerTurnMs - waitingMs - (MonotonicClock.nowMs() - stepStartMs)
+                if waitBudgetExhausted || remainingWaitMs < Double(Self.minimumWaitMs) {
+                    if isCancelled(epoch: epoch) {
+                        cancelledTurns += 1
+                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    }
+                    return await stillWaitingResult(turnID: turnID, taskID: taskRecord.id, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                }
+                stepWasWaiting = true
             }
 
             await emit(.modelDecision(decision, latencyMs: decideMs))
@@ -742,18 +780,38 @@ public actor TurnEngine {
                     await setState(.idle)
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: inconclusiveReply, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
+                let screenProgressed = lastEmptyStepFrame.map {
+                    !currentFrameSnapshot.isUnchanged(from: $0, maxHashDelta: config.maxPreActionHashDelta)
+                } ?? false
+                lastEmptyStepFrame = currentFrameSnapshot
+                if screenProgressed {
+                    if waitBudgetExhausted || waitingMs >= config.maxWaitPerTurnMs {
+                        if isCancelled(epoch: epoch) {
+                            cancelledTurns += 1
+                            return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                        }
+                        return await stillWaitingResult(turnID: turnID, taskID: taskRecord.id, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    }
+                    stepWasWaiting = true
+                    consecutiveEmptySteps = 0
+                }
                 consecutiveEmptySteps += 1
-                if consecutiveEmptySteps >= Self.maxConsecutiveEmptySteps || step + 1 >= config.maxStepsPerTurn {
-                    let inconclusiveReply = !decision.spokenReply.isEmpty
-                        ? decision.spokenReply
+                let stepBudgetExhausted = !stepWasWaiting && budgetedSteps + 1 >= config.maxStepsPerTurn
+                if consecutiveEmptySteps >= Self.maxConsecutiveEmptySteps || stepBudgetExhausted {
+                    let fallback = stepBudgetExhausted && consecutiveEmptySteps < Self.maxConsecutiveEmptySteps
+                        ? Self.stepLimitReply
                         : "Could not verify the task in this turn."
+                    let inconclusiveReply = !decision.spokenReply.isEmpty ? decision.spokenReply : fallback
                     try? await memory.updateTask(id: taskRecord.id, state: "active", summary: inconclusiveReply)
                     await setState(.idle)
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: inconclusiveReply, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
-                if config.verificationSettleMs > 0 {
+                let reobserveDelayMs = stepWasWaiting
+                    ? min(max(config.verificationSettleMs, config.progressPollMs), UInt64(max(0, config.maxWaitPerTurnMs - waitingMs - (MonotonicClock.nowMs() - stepStartMs))))
+                    : config.verificationSettleMs
+                if reobserveDelayMs > 0 {
                     await setState(.verifying)
-                    try? await Task.sleep(nanoseconds: config.verificationSettleMs * 1_000_000)
+                    try? await Task.sleep(nanoseconds: reobserveDelayMs * 1_000_000)
                     if isCancelled(epoch: epoch) {
                         cancelledTurns += 1
                         return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
@@ -769,6 +827,7 @@ public actor TurnEngine {
             var executedMutatingAction = false
             var executedAnyStepAction = false
             var lastExecutedKindInStep: DesktopActionKind? = nil
+            var waitBudgetSpentInStep = false
             var stepInlineAnnotations: [ScreenAnnotation] = alreadyStreamedAnnotations.isEmpty ? decision.annotations : alreadyStreamedAnnotations
 
             for (actionIndex, action) in decision.actions.enumerated() {
@@ -800,7 +859,7 @@ public actor TurnEngine {
                     }
                     if !outcome.succeeded {
                         await desktop.releaseAllHeldInputs()
-                        if [.openApp, .focusApp, .move, .scroll].contains(action.kind), step + 1 < config.maxStepsPerTurn {
+                        if [.openApp, .focusApp, .move, .scroll].contains(action.kind), budgetedSteps + 1 < config.maxStepsPerTurn {
                             needsReplanAfterAction = true
                             break
                         }
@@ -818,6 +877,8 @@ public actor TurnEngine {
                             completedAppActivations.insert(normalizedApp)
                             lastCompletedAppActivation = (appName: normalizedApp, priorAppKey: currentAppKey)
                         }
+                    } else if action.kind == .wait {
+                        // Waiting leaves the repeat bookkeeping of the surrounding actions untouched.
                     } else if Self.isRepeatableAction(action) {
                         if let prev = lastRepeatableExecution, prev.fingerprint == fingerprint {
                             lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: prev.consecutiveCount + 1)
@@ -828,6 +889,22 @@ public actor TurnEngine {
                         completedMutations.insert(fingerprint)
                     }
                     continue
+                }
+
+                var action = action
+                if stepWasWaiting && action.kind == .wait {
+                    let remainingMs = config.maxWaitPerTurnMs - waitingMs - (MonotonicClock.nowMs() - stepStartMs)
+                    if waitBudgetSpentInStep || remainingMs < Double(Self.minimumWaitMs) {
+                        waitBudgetSpentInStep = true
+                        waitBudgetExhausted = true
+                        break
+                    }
+                    let requestedMs = min(max(action.durationMs ?? 250, Self.minimumWaitMs), Self.maximumWaitMs)
+                    if Double(requestedMs) >= remainingMs {
+                        action = DesktopAction(id: action.id, kind: .wait, durationMs: Int(remainingMs), reason: action.reason)
+                        waitBudgetSpentInStep = true
+                        waitBudgetExhausted = true
+                    }
                 }
 
                 // Prevent replaying already-completed mutations or spinning on unchanged screens
@@ -883,7 +960,7 @@ public actor TurnEngine {
 
                 // Respect user physical input quiet period before pointer/keyboard writes
                 let sincePhysicalMs = MonotonicClock.nowMs() - lastUserPhysicalInputMs
-                if lastUserPhysicalInputMs > 0 && sincePhysicalMs < config.userInterventionQuietMs {
+                if action.kind != .wait && lastUserPhysicalInputMs > 0 && sincePhysicalMs < config.userInterventionQuietMs {
                     let waitMs = UInt64(max(0, config.userInterventionQuietMs - sincePhysicalMs))
                     try? await Task.sleep(nanoseconds: waitMs * 1_000_000)
                     if isCancelled(epoch: epoch) {
@@ -1111,7 +1188,7 @@ public actor TurnEngine {
                     await desktop.releaseAllHeldInputs()
                     // For openApp/focusApp and safe non-mutating move/scroll failures, let the model see the exact error and recover
                     // instead of hard-aborting; clicks and mutating inputs still fail-stop immediately to prevent duplicate clicks.
-                    if [.openApp, .focusApp, .move, .scroll].contains(action.kind), step + 1 < config.maxStepsPerTurn {
+                    if [.openApp, .focusApp, .move, .scroll].contains(action.kind), budgetedSteps + 1 < config.maxStepsPerTurn {
                         needsReplanAfterAction = true
                         break
                     }
@@ -1131,6 +1208,8 @@ public actor TurnEngine {
                         lastCompletedAppActivation = (appName: normalizedApp, priorAppKey: currentAppKey)
                     }
                     lastRepeatableExecution = nil
+                } else if action.kind == .wait {
+                    // Waiting leaves the repeat bookkeeping of the surrounding actions untouched.
                 } else if Self.isRepeatableAction(action) {
                     if let prev = lastRepeatableExecution, prev.fingerprint == fingerprint {
                         lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: prev.consecutiveCount + 1)
@@ -1174,8 +1253,11 @@ public actor TurnEngine {
             if executedMutatingAction {
                 await setState(.verifying)
                 let verifyStartMs = MonotonicClock.nowMs()
-                if config.verificationSettleMs > 0 {
-                    try? await Task.sleep(nanoseconds: config.verificationSettleMs * 1_000_000)
+                let settleMs = stepWasWaiting
+                    ? min(config.verificationSettleMs, UInt64(max(0, config.maxWaitPerTurnMs - waitingMs - (verifyStartMs - stepStartMs))))
+                    : config.verificationSettleMs
+                if settleMs > 0 {
+                    try? await Task.sleep(nanoseconds: settleMs * 1_000_000)
                 }
                 if !isCancelled(epoch: epoch) {
                     guard (try? await screen.captureFreshFrame()) != nil else {
@@ -1199,10 +1281,10 @@ public actor TurnEngine {
             if blockedDuplicateAction {
                 consecutiveDuplicateSteps += 1
                 totalDuplicateSteps += 1
-                if consecutiveDuplicateSteps >= Self.maxConsecutiveDuplicateSteps
+                let duplicateBoundReached = consecutiveDuplicateSteps >= Self.maxConsecutiveDuplicateSteps
                     || totalDuplicateSteps >= Self.maxTotalDuplicateSteps
-                    || step + 1 >= config.maxStepsPerTurn {
-                    let reply = "Could not verify the task in this turn."
+                if duplicateBoundReached || budgetedSteps + 1 >= config.maxStepsPerTurn {
+                    let reply = duplicateBoundReached ? "Could not verify the task in this turn." : Self.stepLimitReply
                     try? await memory.updateTask(id: taskRecord.id, state: "active", summary: reply)
                     await setState(.idle)
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: reply, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
@@ -1213,10 +1295,11 @@ public actor TurnEngine {
             if executedAnyStepAction {
                 consecutiveEmptySteps = 0
                 consecutiveDuplicateSteps = 0
+                lastEmptyStepFrame = nil
             }
 
             let stepCompletedCleanly = !needsReobserveDueToStale && !needsReplanAfterAction
-            if decision.done && !decision.needsVerification && stepCompletedCleanly {
+            if decision.done && !decision.needsVerification && stepCompletedCleanly && !waitBudgetSpentInStep {
                 try? await memory.updateTask(id: taskRecord.id, state: "completed", summary: finalReply)
                 succeededTurns += 1
                 await setState(.idle)
@@ -1226,9 +1309,23 @@ public actor TurnEngine {
 
         try? await memory.updateTask(id: taskRecord.id, state: "active", summary: "Reached step limit: \(finalReply)")
         await setState(.idle)
-        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: "Could not verify the task in this turn.", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: Self.stepLimitReply, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
     }
 
+    /// Reply when a long-running operation outlasts `maxWaitPerTurnMs`; the task stays active so the next instruction resumes it.
+    public static let stillWaitingReply = "Still waiting for the task to finish. Say \"continue\" to keep checking."
+    /// Reply when the task needs more than `maxStepsPerTurn` actions; the task stays active so the next instruction resumes it.
+    public static let stepLimitReply = "Reached the step limit before finishing. Say \"continue\" to keep going."
+
+    private func stillWaitingResult(turnID: String, taskID: Int64, outcomes: [ActionOutcome], stepsExecuted: Int) async -> TurnResult {
+        try? await memory.updateTask(id: taskID, state: "active", summary: Self.stillWaitingReply)
+        await setState(.idle)
+        return TurnResult(turnID: turnID, taskID: taskID, succeeded: false, cancelled: false, finalReply: Self.stillWaitingReply, outcomes: outcomes, stepsExecuted: stepsExecuted)
+    }
+
+    /// Wait range the desktop executor honours; requests outside it are clamped by `InputController`.
+    private static let minimumWaitMs = 10
+    private static let maximumWaitMs = 5_000
     private static let maxConsecutiveEmptySteps = 2
     private static let maxConsecutiveDuplicateSteps = 2
     private static let maxTotalDuplicateSteps = 2
@@ -1306,6 +1403,9 @@ public actor TurnEngine {
         lastRepeatableExecution: (fingerprint: ActionFingerprint, frame: FrameStateSnapshot, consecutiveCount: Int)?,
         maxPreActionHashDelta: Int
     ) -> String? {
+        if action.kind == .wait {
+            return nil
+        }
         if action.kind == .openApp || action.kind == .focusApp {
             let normalizedApp = fingerprint.appName ?? ""
             guard !normalizedApp.isEmpty else { return nil }
@@ -2061,6 +2161,7 @@ public actor TurnEngine {
             // Only speculatively dispatch the first reversible non-finish action while tokens stream.
             guard index == 0,
                   action.kind != .finish,
+                  action.kind != .wait,
                   action.kind != .annotate,
                   action.kind != .clearAnnotations,
                   !(await streamState.hasDispatchedAction()) else {
