@@ -1,5 +1,61 @@
 import Foundation
+import Security
 import CloudglideCore
+
+/// Minimal macOS Keychain store for user-supplied API keys (never written to UserDefaults or logs).
+public enum APIKeyKeychainStore {
+    private static let service = "com.cloudglide.api-keys"
+
+    public static func save(_ key: String, account: String) -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        var attrs = query
+        attrs[kSecValueData as String] = data
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+    }
+
+    public static func load(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let value = String(data: data, encoding: .utf8),
+              !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
+    public static func delete(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    public static func resolveOpenAIKey() -> String? {
+        if let env = ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return env
+        }
+        return load(account: "openai-api")
+    }
+}
 
 /// Model-agnostic adapter for OpenAI API, OpenRouter, Ollama, LM Studio, vLLM, or any OpenAI-compatible vision endpoint.
 public final class OpenAICompatibleProvider: ModelProvider, Sendable {
@@ -24,7 +80,7 @@ public final class OpenAICompatibleProvider: ModelProvider, Sendable {
             supportsCancellation: true,
             recommendedPipeline: .hybridProgressiveCascaded,
             defaultModel: model,
-            availableModels: [model],
+            availableModels: isLocal ? [model] : Array(Set(["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", model])).sorted(),
             notes: "OpenAI-compatible /chat/completions endpoint with inline JPEG vision."
         )
     }
@@ -33,8 +89,8 @@ public final class OpenAICompatibleProvider: ModelProvider, Sendable {
         providerID: String = "openai-compatible",
         displayName: String = "OpenAI-Compatible API",
         baseURL: URL = URL(string: "https://api.openai.com/v1")!,
-        apiKey: String? = ProcessInfo.processInfo.environment["OPENAI_API_KEY"],
-        model: String = "gpt-4o",
+        apiKey: String? = APIKeyKeychainStore.resolveOpenAIKey(),
+        model: String = "gpt-4.1",
         isLocal: Bool = false
     ) {
         self.providerID = providerID
@@ -57,7 +113,7 @@ public final class OpenAICompatibleProvider: ModelProvider, Sendable {
         return ProviderHealth(
             providerID: providerID,
             available: true,
-            reason: isLocal ? "Local OpenAI-compatible endpoint \(baseURL.absoluteString)" : "API key present for \(baseURL.host ?? baseURL.absoluteString)",
+            reason: isLocal ? "Local OpenAI-compatible endpoint \(baseURL.absoluteString)" : "OpenAI API key configured",
             capabilities: capabilities
         )
     }
