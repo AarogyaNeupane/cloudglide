@@ -1404,7 +1404,9 @@ public actor TurnEngine {
                 self.toY = (action.toY ?? lastPt?.y).map { Int($0.rounded()) }
                 self.deltaX = strokes.isEmpty ? nil : strokes.count
                 self.deltaY = strokes.isEmpty ? nil : strokes.reduce(0) { $0 + $1.count }
-                if strokes.count > 1 || (strokes.first?.count ?? 0) > 2 {
+                if let paths = action.filePaths, !paths.isEmpty {
+                    self.text = "files:" + paths.joined(separator: "\n")
+                } else if strokes.count > 1 || (strokes.first?.count ?? 0) > 2 {
                     self.text = strokes.map { stroke in
                         let mid = stroke[stroke.count / 2]
                         return "\(stroke.count):\(Int(mid.x.rounded())),\(Int(mid.y.rounded()))"

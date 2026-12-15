@@ -296,6 +296,7 @@ struct CloudglideTestRunner {
             ("Installed app names, localization and ambiguity", { try await InstalledApplicationIndexTests.runAll() }),
             ("YouTube intents & BrowserLauncher", { try await BrowserLauncherTests.runAll() }),
             ("Pointer trajectory across displays", { try await PointerTrajectoryTests.runAll() }),
+            ("Drag gesture timing, file drops and drag prompt", { try await DragAndDropTests.runAll() }),
             ("Generic window controls", { try await WindowRequestTests.runAll() }),
             ("Directed desktop requests", { try await DirectedDesktopTests.runAll() }),
             ("TurnEngine cross-app reliability & replanning", { try await TurnEngineReliabilityTests.runAll() }),

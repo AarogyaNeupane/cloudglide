@@ -155,6 +155,9 @@ public actor MacOSInputController: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: .rightClick, succeeded: true, detail: "Right-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .drag:
+            if action.isFileDrop {
+                return try await executeFileDrop(action, frame: frame, mapper: mapper, startedAtMs: t0)
+            }
             let strokes = action.resolvedStrokes
             let hasMultiPointPath = (action.points?.count ?? 0) >= 3 || (action.strokes?.isEmpty == false)
             if hasMultiPointPath && !strokes.isEmpty {
@@ -162,36 +165,16 @@ public actor MacOSInputController: DesktopToolExecutor {
             }
             let start = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
             let end = try resolvePoint(x: action.toX, y: action.toY, frame: frame, mapper: mapper)
-            try Task.checkCancellation()
-            postMouse(type: .mouseMoved, at: start, button: .left)
-            try await Task.sleep(nanoseconds: 18_000_000)
-            try Task.checkCancellation()
-            await ledger.markMouseDown("left")
-            if Task.isCancelled {
-                await ledger.markMouseUp("left")
-                throw CancellationError()
-            }
-            var lastPoint = start
-            postMouse(type: .leftMouseDown, at: start, button: .left)
-            do {
-                let steps = 12
-                for i in 1...steps {
-                    try Task.checkCancellation()
-                    let frac = Double(i) / Double(steps)
-                    let cur = CGPoint(x: start.x + (end.x - start.x) * frac, y: start.y + (end.y - start.y) * frac)
-                    lastPoint = cur
-                    postMouse(type: .leftMouseDragged, at: cur, button: .left)
-                    try await Task.sleep(nanoseconds: 14_000_000)
-                }
-            } catch {
-                await releaseAllHeldInputs(at: lastPoint)
-                throw error
-            }
-            if await ledger.hasHeldInputs() {
-                postMouse(type: .leftMouseUp, at: end, button: .left)
-                await ledger.markMouseUp("left")
-            }
-            return ActionOutcome(actionID: action.id, kind: .drag, succeeded: true, detail: "Dragged (\(Int(start.x)),\(Int(start.y))) -> (\(Int(end.x)),\(Int(end.y)))", durationMs: MonotonicClock.nowMs() - t0)
+            let steps = DragGesturePlanner.plan(
+                from: Point2D(x: start.x, y: start.y),
+                to: Point2D(x: end.x, y: end.y),
+                bounds: frame.display.cgBounds
+            )
+            let dragPasteboardBefore = await MainActor.run { NSPasteboard(name: .drag).changeCount }
+            try await performDragGesture(steps)
+            let startedSession = await MainActor.run { NSPasteboard(name: .drag).changeCount } != dragPasteboardBefore
+            let sessionNote = startedSession ? "; a drag-and-drop session started" : ""
+            return ActionOutcome(actionID: action.id, kind: .drag, succeeded: true, detail: "Dragged (\(Int(start.x)),\(Int(start.y))) -> (\(Int(end.x)),\(Int(end.y)))\(sessionNote)", durationMs: MonotonicClock.nowMs() - t0)
 
         case .drawPath:
             let strokes = action.resolvedStrokes
@@ -344,6 +327,225 @@ public actor MacOSInputController: DesktopToolExecutor {
             detail: "Drew \(drawnStrokes) stroke(s) (\(totalSamples) spline samples)",
             durationMs: MonotonicClock.nowMs() - t0
         )
+    }
+
+    // MARK: - Drag and Drop
+
+    private enum DragPickupError: Error {
+        case notPressed
+        case sessionDidNotStart
+    }
+
+    /// Posts a planned press-drag-release gesture. `awaitPickup` runs after the lift moves, before
+    /// travel, and may throw to abort; the button is always released on any error or cancellation.
+    private func performDragGesture(_ steps: [DragGestureStep], awaitPickup: (() async throws -> Void)? = nil) async throws {
+        var lastPoint: CGPoint?
+        var pressed = false
+        do {
+            for (index, step) in steps.enumerated() {
+                try Task.checkCancellation()
+                let point = CGPoint(x: step.point.x, y: step.point.y)
+                switch step.event {
+                case .move:
+                    postPointer(type: .mouseMoved, at: point, previous: lastPoint)
+                case .down:
+                    await ledger.markMouseDown("left")
+                    if Task.isCancelled {
+                        await ledger.markMouseUp("left")
+                        throw CancellationError()
+                    }
+                    pressed = true
+                    postMouse(type: .leftMouseDown, at: point, button: .left)
+                case .drag:
+                    postPointer(type: .leftMouseDragged, at: point, previous: lastPoint)
+                case .up:
+                    if await ledger.hasHeldInputs() {
+                        postMouse(type: .leftMouseUp, at: point, button: .left)
+                        await ledger.markMouseUp("left")
+                    }
+                    pressed = false
+                }
+                lastPoint = point
+                if step.pauseAfterMs > 0 {
+                    try await Task.sleep(nanoseconds: UInt64(step.pauseAfterMs * 1_000_000))
+                }
+                if let awaitPickup, step.phase == .lift, index + 1 < steps.count, steps[index + 1].phase != .lift {
+                    try await awaitPickup()
+                }
+            }
+        } catch {
+            if pressed {
+                await releaseAllHeldInputs(at: lastPoint)
+            }
+            throw error
+        }
+    }
+
+    /// Like `postMouse`, with motion deltas filled in. Some drag sources and canvases read deltas
+    /// rather than absolute positions, and synthetic events otherwise report zero motion.
+    private func postPointer(type: CGEventType, at point: CGPoint, previous: CGPoint?) {
+        guard let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else {
+            return
+        }
+        if let previous {
+            ev.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - previous.x).rounded()))
+            ev.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - previous.y).rounded()))
+        }
+        ev.setIntegerValueField(.mouseEventClickState, value: 1)
+        ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+        ev.post(tap: .cghidEventTap)
+    }
+
+    /// Drops files from known paths onto `toX`/`toY` with Cloudglide as the drag source.
+    private func executeFileDrop(_ action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper, startedAtMs t0: Double) async throws -> ActionOutcome {
+        func failure(_ detail: String) -> ActionOutcome {
+            ActionOutcome(actionID: action.id, kind: .drag, succeeded: false, detail: detail, durationMs: MonotonicClock.nowMs() - t0)
+        }
+
+        let urls: [URL]
+        switch FileDrop.resolve(action.filePaths ?? []) {
+        case .success(let resolved): urls = resolved
+        case .failure(let error): return failure(error.localizedDescription)
+        }
+        let target = try resolvePoint(x: action.toX, y: action.toY, frame: frame, mapper: mapper)
+        let bounds = frame.display.cgBounds
+        let start: CGPoint
+        if action.x != nil, action.y != nil {
+            start = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+        } else {
+            let point = FileDrop.sourcePoint(near: Point2D(x: target.x, y: target.y), in: bounds)
+            start = CGPoint(x: point.x, y: point.y)
+        }
+
+        let targetIsBrowser = Self.isWebBrowserWindow(at: target)
+        let titleBefore = targetIsBrowser ? Self.windowTitle(at: target) : nil
+        let names = urls.map(\.lastPathComponent)
+        let label = names.count == 1 ? names[0] : "\(names.count) files (\(names.prefix(3).joined(separator: ", "))\(names.count > 3 ? ", ..." : ""))"
+        let source = await MainActor.run { FileDragSource(fileURLs: urls, center: start) }
+        await MainActor.run { source.show() }
+
+        do {
+            try await waitForWindowOnScreen(source)
+            let steps = DragGesturePlanner.plan(from: Point2D(x: start.x, y: start.y), to: Point2D(x: target.x, y: target.y), bounds: bounds)
+            try await performDragGesture(steps, awaitPickup: {
+                let deadline = MonotonicClock.nowMs() + 900
+                while true {
+                    let phase = await MainActor.run { source.phase }
+                    if phase == .dragging { return }
+                    if case .ended = phase { return }
+                    if MonotonicClock.nowMs() > deadline {
+                        throw phase == .idle ? DragPickupError.notPressed : DragPickupError.sessionDidNotStart
+                    }
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+            })
+        } catch let error as DragPickupError {
+            await MainActor.run { source.close() }
+            switch error {
+            case .notPressed:
+                return failure("Could not pick up \(label): the drag source did not receive the press, so another window may cover it. Nothing was dropped.
+            case .sessionDidNotStart:
+                return failure("Could not start dragging \(label). Nothing was dropped.")
+            }
+        } catch {
+            await MainActor.run { source.close() }
+            throw error
+        }
+
+        var operation: NSDragOperation?
+        let deadline = MonotonicClock.nowMs() + 2_500
+        while MonotonicClock.nowMs() < deadline, !Task.isCancelled {
+            if case .ended(let op) = await MainActor.run(body: { source.phase }) {
+                operation = op
+                break
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        await MainActor.run { source.close() }
+        try Task.checkCancellation()
+
+        let at = "(\(Int(target.x)),\(Int(target.y)))"
+        guard let operation else {
+            return failure("Dropped \(label) at \(at), but the drop did not finish. Check the screen before retrying.")
+        }
+        if operation.isEmpty {
+            return failure("The target at \(at) rejected \(label); nothing was uploaded. Make sure the drop zone is visible (open the upload dialog first) or use the site's file picker.")
+        }
+        if targetIsBrowser, let opened = try await openedDroppedFileInstead(at: target, titleBefore: titleBefore, names: names) {
+            return failure("The browser opened \(opened) in the window instead of uploading it, because the page did not accept the drop at \(at). Go back (cmd+[), make sure the upload drop zone is visible, and drop onto it, or use the site's file picker.")
+        }
+        return ActionOutcome(
+            actionID: action.id,
+            kind: .drag,
+            succeeded: true,
+            detail: "Dropped \(label) at \(at); the target accepted the drop. Check the screen to confirm the upload started",
+            durationMs: MonotonicClock.nowMs() - t0
+        )
+    }
+
+    /// A browser that receives a file drop its page did not accept opens the file itself and titles
+    /// the window after it. Detects that so the outcome does not report an upload that never happened.
+    private func openedDroppedFileInstead(at point: CGPoint, titleBefore: String?, names: [String]) async throws -> String? {
+        let deadline = MonotonicClock.nowMs() + 800
+        repeat {
+            if let title = Self.windowTitle(at: point), title != titleBefore,
+               let name = names.first(where: { title.localizedCaseInsensitiveContains($0) }) {
+                return name
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        } while MonotonicClock.nowMs() < deadline
+        return nil
+    }
+
+    /// True when the app that owns the window under `point` is registered to open https URLs.
+    private static func isWebBrowserWindow(at point: CGPoint) -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.25)
+        var hitRef: AXUIElement?
+        var pid: pid_t = 0
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef) == .success,
+              let hit = hitRef, AXUIElementGetPid(hit, &pid) == .success,
+              let bundleURL = NSRunningApplication(processIdentifier: pid)?.bundleURL?.standardizedFileURL,
+              let probe = URL(string: "https://example.com") else { return false }
+        return NSWorkspace.shared.urlsForApplications(toOpen: probe).contains { $0.standardizedFileURL == bundleURL }
+    }
+
+    /// Title of the window under a CoreGraphics global point, read through Accessibility.
+    private static func windowTitle(at point: CGPoint) -> String? {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.25)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef) == .success,
+              let hit = hitRef else { return nil }
+        AXUIElementSetMessagingTimeout(hit, 0.25)
+        var window = hit
+        var windowRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(hit, kAXWindowAttribute as CFString, &windowRef) == .success,
+           let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() {
+            window = windowRef as! AXUIElement
+        } else {
+            var roleRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(hit, kAXRoleAttribute as CFString, &roleRef)
+            guard (roleRef as? String) == (kAXWindowRole as String) else { return nil }
+        }
+        var titleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef) == .success else { return nil }
+        return titleRef as? String
+    }
+
+    /// Waits until the window server lists the drag source window, so the press lands on it.
+    private func waitForWindowOnScreen(_ source: FileDragSource) async throws {
+        let windowNumber = await MainActor.run { source.windowNumber }
+        let deadline = MonotonicClock.nowMs() + 500
+        while MonotonicClock.nowMs() < deadline {
+            try Task.checkCancellation()
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+            if list.contains(where: { ($0[kCGWindowNumber as String] as? Int) == windowNumber }) {
+                try await Task.sleep(nanoseconds: 30_000_000)
+                return
+            }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
     }
 
     private func resolvePoint(x: Double?, y: Double?, frame: ScreenFrame, mapper: CoordinateMapper) throws -> CGPoint {

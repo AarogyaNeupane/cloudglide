@@ -179,6 +179,9 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
     public let appName: String?
     public let durationMs: Int?
     public let annotation: ScreenAnnotation?
+    /// Absolute or `~/` paths of files to drag onto `toX`/`toY`. When set, a `drag` uses Cloudglide
+    /// itself as the drag source instead of pressing on an on-screen icon.
+    public let filePaths: [String]?
     public let reason: String
 
     public init(
@@ -198,6 +201,7 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
         appName: String? = nil,
         durationMs: Int? = nil,
         annotation: ScreenAnnotation? = nil,
+        filePaths: [String]? = nil,
         reason: String = ""
     ) {
         self.id = id
@@ -216,7 +220,13 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
         self.appName = appName
         self.durationMs = durationMs
         self.annotation = annotation
+        self.filePaths = filePaths
         self.reason = reason
+    }
+
+    /// True for a `drag` that carries files from known paths.
+    public var isFileDrop: Bool {
+        kind == .drag && !(filePaths ?? []).isEmpty
     }
 
     /// Resolves all ordered freehand strokes in image pixel space (supporting `strokes`, `points`, or `x/y -> toX/toY`).

@@ -111,6 +111,13 @@ public struct SafetyPolicy: Sendable {
             return SafetyAssessment(tier: .reversible, reason: "Typing text into focused field.")
 
         case .click, .doubleClick, .rightClick, .drag, .drawPath:
+            if action.isFileDrop {
+                for path in action.filePaths ?? [] {
+                    if let why = FileDrop.sensitivityReason(for: path) {
+                        return SafetyAssessment(tier: .consequential, reason: "Dropping \(path) could share private data: \(why).")
+                    }
+                }
+            }
             let lowerReason = action.reason.lowercased()
             let highImpactPatterns = [
                 "\\bdelete\\b", "\\bremove\\b", "\\berase\\b", "\\bempty trash\\b",
