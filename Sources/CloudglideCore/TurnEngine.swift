@@ -209,10 +209,33 @@ public actor TurnEngine {
     private var confirmationContinuation: (id: String, continuation: CheckedContinuation<Bool, Never>)?
 
     // Latency & outcome metrics
-    private var voiceToIntentSamples: [Double] = []
-    private var intentToFirstActionSamples: [Double] = []
-    private var actionToVerificationSamples: [Double] = []
-    private var cancellationSamples: [Double] = []
+    public static let maxMetricSamples: Int = 256
+
+    private struct BoundedSampleWindow {
+        let capacity: Int
+        private var next = 0
+        private(set) var samples: [Double] = []
+
+        init(capacity: Int) {
+            self.capacity = capacity
+            samples.reserveCapacity(capacity)
+        }
+
+        mutating func append(_ sample: Double) {
+            if samples.count < capacity {
+                samples.append(sample)
+            } else {
+                // LatencySummary sorts its input, so snapshots need no rotation.
+                samples[next] = sample
+                next = (next + 1) % capacity
+            }
+        }
+    }
+
+    private var voiceToIntentSamples = BoundedSampleWindow(capacity: TurnEngine.maxMetricSamples)
+    private var intentToFirstActionSamples = BoundedSampleWindow(capacity: TurnEngine.maxMetricSamples)
+    private var actionToVerificationSamples = BoundedSampleWindow(capacity: TurnEngine.maxMetricSamples)
+    private var cancellationSamples = BoundedSampleWindow(capacity: TurnEngine.maxMetricSamples)
     private var totalTurns: Int = 0
     private var succeededTurns: Int = 0
     private var cancelledTurns: Int = 0
@@ -467,7 +490,7 @@ public actor TurnEngine {
             _ = try? await memory.upsertNote(
                 scope: .task(task.id),
                 key: "last_interruption",
-                content: "Interrupted (\(reason)) at \(ISO8601DateFormatter().string(from: Date()))"
+                content: "Interrupted (\(reason)) at \(Date().ISO8601Format())"
             )
         }
 
@@ -518,10 +541,10 @@ public actor TurnEngine {
 
     public func metricsSnapshot() -> SessionMetricsSnapshot {
         SessionMetricsSnapshot(
-            voiceToIntent: LatencySummary.compute(from: voiceToIntentSamples),
-            intentToFirstAction: LatencySummary.compute(from: intentToFirstActionSamples),
-            actionToVerification: LatencySummary.compute(from: actionToVerificationSamples),
-            cancellation: LatencySummary.compute(from: cancellationSamples),
+            voiceToIntent: LatencySummary.compute(from: voiceToIntentSamples.samples),
+            intentToFirstAction: LatencySummary.compute(from: intentToFirstActionSamples.samples),
+            actionToVerification: LatencySummary.compute(from: actionToVerificationSamples.samples),
+            cancellation: LatencySummary.compute(from: cancellationSamples.samples),
             totalTurns: totalTurns,
             succeededTurns: succeededTurns,
             cancelledTurns: cancelledTurns,
@@ -541,24 +564,58 @@ public actor TurnEngine {
         let turnID = UUID().uuidString
         let turnStartMs = MonotonicClock.nowMs()
 
-        // Ensure an active task exists (resume or create)
-        let taskRecord: TaskRecord
-        if let existing = currentTask {
-            taskRecord = existing
-            try? await memory.updateTask(id: existing.id, state: "active")
-        } else if let resumable = try? await memory.latestResumableTask(),
-                  instruction.lowercased().contains("continu") || instruction.lowercased().contains("resum") || instruction.lowercased().contains("retom") {
-            currentTask = resumable
-            taskRecord = resumable
-            try? await memory.updateTask(id: resumable.id, state: "active")
-        } else {
-            let shortTitle = String(instruction.prefix(64))
-            taskRecord = (try? await memory.createTask(title: shortTitle, state: "active"))
-                ?? TaskRecord(id: 1, title: shortTitle, state: "active", lastSummary: "", createdAt: Date(), updatedAt: Date())
-            currentTask = taskRecord
+        guard !isCancelled(epoch: epoch) else {
+            cancelledTurns += 1
+            return TurnResult(turnID: turnID, taskID: currentTask?.id ?? 0, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: [], stepsExecuted: 0)
         }
 
-        try? await memory.appendHistory(taskID: taskRecord.id, role: "user", text: instruction)
+        let screenProvider = screen
+        let initialLatestMaxAge = config.initialLatestFrameMaxAgeMs
+        let memoryStore = memory
+        let taskRecord: TaskRecord
+        var cachedMemoryContext: String?
+        var cachedNotesRevision: UInt64?
+        var cachedRecentHistory: [ConversationMessage]?
+        var cachedHistoryRevision: UInt64?
+
+        // Read the version BEFORE the actor hop. A racing write may cause one extra
+        // read, but can never stamp an old value with the newer revision.
+        func refreshMemory(for taskID: Int64) async {
+            let historyRevision = memoryStore.historyRevision
+            if cachedRecentHistory == nil || cachedHistoryRevision != historyRevision {
+                cachedRecentHistory = try? await memoryStore.recentHistory(taskID: taskID, limit: 10)
+                cachedHistoryRevision = historyRevision
+            }
+            let notesRevision = memoryStore.notesRevision
+            if cachedMemoryContext == nil || cachedNotesRevision != notesRevision {
+                cachedMemoryContext = try? await memoryStore.renderContextBlock(forTaskID: taskID, queryHint: instruction)
+                cachedNotesRevision = notesRevision
+            }
+        }
+
+        // Scope the child tasks to setup so a long turn doesn't retain its first JPEG.
+        typealias Observation = (frame: Result<ScreenFrame, Error>, displays: [DisplayDescriptor])
+        var initialObservation: Observation?
+        let initialStepStartMs: Double
+        do {
+            async let initialFrameResult: Result<ScreenFrame, Error> = Self.acquireDecisionFrame(
+                step: 0, screen: screenProvider, initialLatestMaxAge: initialLatestMaxAge
+            )
+            async let initialDisplays = screenProvider.currentDisplayTopology()
+            let existing = currentTask
+            async let preparedTask = memoryStore.prepareTurn(existing: existing, instruction: instruction)
+            taskRecord = await preparedTask
+            // prepareTurn appended the user's instruction.
+            cachedRecentHistory = nil
+            cachedHistoryRevision = nil
+            initialStepStartMs = MonotonicClock.nowMs()
+            if !isCancelled(epoch: epoch) {
+                currentTask = taskRecord
+                await setState(.thinking(label: "Observing"))
+                await refreshMemory(for: taskRecord.id)
+            }
+            initialObservation = await (initialFrameResult, initialDisplays)
+        }
 
         var allOutcomes: [ActionOutcome] = []
         var finalReply = ""
@@ -580,7 +637,7 @@ public actor TurnEngine {
 
         while budgetedSteps < config.maxStepsPerTurn {
             step += 1
-            let stepStartMs = MonotonicClock.nowMs()
+            let stepStartMs = step == 0 ? initialStepStartMs : MonotonicClock.nowMs()
             var stepWasWaiting = false
             defer {
                 if stepWasWaiting {
@@ -594,12 +651,24 @@ public actor TurnEngine {
                 return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
             }
 
-            await setState(.thinking(label: step == 0 ? "Observing" : "Checking"))
-
             // 1. Perceive current screen
+            let observation: Observation
+            if let initial = initialObservation {
+                observation = initial
+                initialObservation = nil
+            } else {
+                await setState(.thinking(label: "Checking"))
+                let stepIndex = step
+                async let nextFrame = Self.acquireDecisionFrame(
+                    step: stepIndex, screen: screenProvider, initialLatestMaxAge: initialLatestMaxAge
+                )
+                async let nextDisplays = screenProvider.currentDisplayTopology()
+                await refreshMemory(for: taskRecord.id)
+                observation = await (nextFrame, nextDisplays)
+            }
             let frame: ScreenFrame
             do {
-                frame = try await acquireDecisionFrame(step: step)
+                frame = try observation.frame.get()
             } catch {
                 if isCancelled(epoch: epoch) {
                     cancelledTurns += 1
@@ -617,11 +686,13 @@ public actor TurnEngine {
             let displayChanged = previousDisplayBounds.map { $0 != frame.display.cgBounds } ?? false
             previousDisplayBounds = frame.display.cgBounds
 
-            let recentHistory = (try? await memory.recentHistory(taskID: taskRecord.id, limit: 10)) ?? []
-            let persistentMemoryContext = (try? await memory.renderContextBlock(forTaskID: taskRecord.id, queryHint: instruction)) ?? ""
+            // A note may have been forgotten while capture was in flight.
+            if cachedNotesRevision != memoryStore.notesRevision || cachedHistoryRevision != memoryStore.historyRevision {
+                await refreshMemory(for: taskRecord.id)
+            }
             let liveContextBlock = (step == 0) ? liveObservationContextBlock(for: frame) : nil
             let memoryContext = LiveObservationPolicy.combineMemoryContext(
-                memoryContext: persistentMemoryContext,
+                memoryContext: cachedMemoryContext ?? "",
                 liveObservationBlock: liveContextBlock
             )
 
@@ -631,7 +702,7 @@ public actor TurnEngine {
                 taskTitle: taskRecord.title,
                 userInstruction: instruction,
                 frame: frame,
-                recentHistory: recentHistory,
+                recentHistory: cachedRecentHistory ?? [],
                 memoryContext: memoryContext,
                 previousOutcomes: allOutcomes,
                 stepIndex: step,
@@ -644,8 +715,7 @@ public actor TurnEngine {
                 return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
             }
             // 2. Decide next step with active ModelProvider (with real-time incremental action & annotation streaming)
-            let displays = await screen.currentDisplayTopology()
-            let primaryHeight = displays.first(where: { $0.isPrimary })?.cgBounds.height ?? frame.display.cgBounds.height
+            let primaryHeight = observation.displays.first(where: { $0.isPrimary })?.cgBounds.height ?? frame.display.cgBounds.height
             let mapper = CoordinateMapper(primaryDisplayHeight: primaryHeight)
             let currentFrameSnapshot = FrameStateSnapshot(frame: frame)
             let currentAppKey = Self.resolvedAppKey(for: frame)
@@ -735,6 +805,11 @@ public actor TurnEngine {
                 _ = try? await memory.upsertNote(scope: scope, key: update.key, content: update.value)
             }
 
+            if !decision.memoryUpdates.isEmpty {
+                cachedMemoryContext = nil
+                cachedNotesRevision = nil
+            }
+
             // Show visual annotations if any were not already streamed live during token arrival.
             // Preserve the exact IDs of already-streamed annotations so OverlayWindows appends
             // only trailing strokes incrementally instead of wiping and restarting earlier strokes.
@@ -748,6 +823,8 @@ public actor TurnEngine {
             if !decision.spokenReply.isEmpty {
                 finalReply = decision.spokenReply
                 try? await memory.appendHistory(taskID: taskRecord.id, role: "assistant", text: decision.spokenReply)
+                cachedRecentHistory = nil
+                cachedHistoryRevision = nil
                 await emit(.spokenOutput(decision.spokenReply))
                 await speech.speak(decision.spokenReply)
                 if isCancelled(epoch: epoch) {
@@ -867,7 +944,7 @@ public actor TurnEngine {
                         await setState(.idle)
                         return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: "Could not complete the action. Check window focus and permissions.", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                     }
-                    executedMutatingAction = true
+                    executedMutatingAction = executedMutatingAction || Self.changesFocusOrUI(action.kind)
                     executedAnyStepAction = true
                     lastExecutedKindInStep = action.kind
                     latestLiveObservation = nil
@@ -1197,7 +1274,7 @@ public actor TurnEngine {
                     await setState(.idle)
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: "Could not complete the action. Check window focus and permissions.", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
-                executedMutatingAction = true
+                executedMutatingAction = executedMutatingAction || Self.changesFocusOrUI(action.kind)
                 executedAnyStepAction = true
                 lastExecutedKindInStep = action.kind
                 latestLiveObservation = nil
@@ -1251,12 +1328,15 @@ public actor TurnEngine {
             }
 
             // 4. Post-action observation & verification
+            let stepCompletedCleanly = !needsReobserveDueToStale && !needsReplanAfterAction && !blockedDuplicateAction
             if executedMutatingAction {
                 await setState(.verifying)
                 let verifyStartMs = MonotonicClock.nowMs()
-                let settleMs = stepWasWaiting
-                    ? min(config.verificationSettleMs, UInt64(max(0, config.maxWaitPerTurnMs - waitingMs - (verifyStartMs - stepStartMs))))
-                    : config.verificationSettleMs
+                // A completed cursor move needs no settling. Wait actions already
+                // slept in the executor. Both still require a fresh verification frame.
+                let finishedMoving = decision.done && !decision.needsVerification && stepCompletedCleanly
+                    && plannedActions.allSatisfy { $0.kind == .move }
+                let settleMs = stepWasWaiting || finishedMoving ? 0 : config.verificationSettleMs
                 if settleMs > 0 {
                     try? await Task.sleep(nanoseconds: settleMs * 1_000_000)
                 }
@@ -1299,7 +1379,6 @@ public actor TurnEngine {
                 lastEmptyStepFrame = nil
             }
 
-            let stepCompletedCleanly = !needsReobserveDueToStale && !needsReplanAfterAction
             if decision.done && !decision.needsVerification && stepCompletedCleanly && !waitBudgetSpentInStep {
                 try? await memory.updateTask(id: taskRecord.id, state: "completed", summary: finalReply)
                 succeededTurns += 1
@@ -1695,16 +1774,21 @@ public actor TurnEngine {
         case reject(reason: String, actualSeq: UInt64)
     }
 
-    private func acquireDecisionFrame(step: Int) async throws -> ScreenFrame {
-        if step == 0,
-           let candidate = try? await screen.latestFrame() {
+    private static func acquireDecisionFrame(
+        step: Int, screen: any ScreenCaptureProvider, initialLatestMaxAge: Double
+    ) async -> Result<ScreenFrame, Error> {
+        if step == 0, let candidate = try? await screen.latestFrame() {
             let ageMs = MonotonicClock.nowMs() - candidate.monotonicMs
-            if ageMs >= 0 && ageMs < config.initialLatestFrameMaxAgeMs {
-                return candidate
+            if ageMs >= 0 && ageMs < initialLatestMaxAge {
+                return .success(candidate)
             }
         }
-        try Task.checkCancellation()
-        return try await screen.captureFreshFrame()
+        do {
+            try Task.checkCancellation()
+            return .success(try await screen.captureFreshFrame())
+        } catch {
+            return .failure(error)
+        }
     }
 
     private func checkFrameStaleness(decisionFrame: ScreenFrame) async -> FrameFenceDecision {
@@ -2301,5 +2385,29 @@ public actor TurnEngine {
     private func recordStaleFrameRejection(expectedSeq: UInt64, actualSeq: UInt64, reason: String) async {
         staleFrameRejections += 1
         await emit(.staleFrameDetected(expectedSeq: expectedSeq, actualSeq: actualSeq, reason: reason))
+    }
+}
+
+private extension MemoryStore {
+    /// Resolve the task and append the instruction in one visit to the store actor.
+    func prepareTurn(existing: TaskRecord?, instruction: String) -> TaskRecord {
+        let record: TaskRecord
+        if let existing {
+            record = existing
+            try? updateTask(id: record.id, state: "active")
+        } else {
+            let lower = instruction.lowercased()
+            if (lower.contains("continu") || lower.contains("resum") || lower.contains("retom")),
+               let resumable = try? latestResumableTask() {
+                record = resumable
+                try? updateTask(id: record.id, state: "active")
+            } else {
+                let title = String(instruction.prefix(64))
+                record = (try? createTask(title: title, state: "active"))
+                    ?? TaskRecord(id: 1, title: title, state: "active", lastSummary: "", createdAt: Date(), updatedAt: Date())
+            }
+        }
+        try? appendHistory(taskID: record.id, role: "user", text: instruction)
+        return record
     }
 }

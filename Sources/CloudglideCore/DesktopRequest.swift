@@ -1,5 +1,34 @@
 import Foundation
 
+/// ICU works in UTF-16 offsets. Keep those offsets local to the parsers' regex helpers.
+enum IntentRegex {
+    static func compile(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression {
+        // All callers use fixed patterns owned by the parser.
+        try! NSRegularExpression(pattern: pattern, options: options)
+    }
+
+    static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        regex.rangeOfFirstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)).location != NSNotFound
+    }
+
+    static func firstRange(_ regex: NSRegularExpression, in text: String) -> Range<String.Index>? {
+        let length = text.utf16.count
+        let range = regex.rangeOfFirstMatch(in: text, range: NSRange(location: 0, length: length))
+        guard range.location != NSNotFound else { return nil }
+        // On macOS 14.5, String.range(of:options: .regularExpression) expands
+        // partial graphemes for strings up to 16 UTF-8 bytes. Longer dictation
+        // keeps the exact ICU boundary, including any leading combining mark.
+        if text.utf8.count <= 16 && text.utf8.count != length {
+            return Range((text as NSString).rangeOfComposedCharacterSequences(for: range), in: text)
+        }
+        return Range(range, in: text)
+    }
+
+    static func replacing(_ regex: NSRegularExpression, in text: String, with replacement: String) -> String {
+        regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: text.utf16.count), withTemplate: replacement)
+    }
+}
+
 /// App-agnostic parser and semantic risk classifier for direct desktop actions (English and Spanish).
 /// Returns `nil` for compound, negated, ambiguous, or non-direct instructions so the
 /// general visual model can take over.
@@ -60,13 +89,17 @@ public enum DesktopRequest: Equatable, Sendable {
         ("“", "”")
     ]
 
-    private static let politePrefixPattern = #"(?i)^(?:(?:hey|ey|oye|eh|mira|hola|buenas|hi|hello|cloudglide|please|por\s+favor|porfa|disculpa|perdona|excuse\s+me|sorry|a\s+ver|bueno|vale|ok|okay|alright)[,¿¡!?\s]+)+"#
-    private static let politeModalPattern = #"(?i)^(?:(?:me\s+)?(?:puedes|podr[ií]as|pod[eé]s)\s+|(?:quiero|quisiera|necesito|me\s+gustar[ií]a)\s+(?:que\s+(?:me\s+)?)?|(?:hazme\s+el\s+favor\s+de|te\s+importa)\s+|(?:can|could|would)\s+you\s+(?:please\s+)?|i\s+(?:want|would\s+like|need)\s+(?:you\s+)?to\s+)"#
-    private static let trailingPolitePattern = #"(?i)[,\s]+(?:por\s+favor|porfa|please)$"#
+    private static let whitespaceRegex: NSRegularExpression = IntentRegex.compile(#"\s+"#)
 
-    private static let negatedOrDeferredPattern = #"(?i)^(?:no|don'?t|do\s+not|never|nunca|jam[aá]s|if|when|later|after|before|si|cuando|luego|despu[eé]s|m[aá]s\s+tarde|antes)\s+"#
+    private static let politePrefixRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:(?:hey|ey|oye|eh|mira|hola|buenas|hi|hello|cloudglide|please|por\s+favor|porfa|disculpa|perdona|excuse\s+me|sorry|a\s+ver|bueno|vale|ok|okay|alright)[,¿¡!?\s]+)+"#)
+    private static let politeModalRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:(?:me\s+)?(?:puedes|podr[ií]as|pod[eé]s)\s+|(?:quiero|quisiera|necesito|me\s+gustar[ií]a)\s+(?:que\s+(?:me\s+)?)?|(?:hazme\s+el\s+favor\s+de|te\s+importa)\s+|(?:can|could|would)\s+you\s+(?:please\s+)?|i\s+(?:want|would\s+like|need)\s+(?:you\s+)?to\s+)"#)
+    private static let trailingPoliteRegex: NSRegularExpression = IntentRegex.compile(#"(?i)[,\s]+(?:por\s+favor|porfa|please)$"#)
 
-    private static let compoundConnectorPattern = #"(?i)(?:(?:\s+y\s+|,\s*)(?:luego|despu[eé]s|despues|entonces|ahora)\b|(?:\s+and\s+|,\s*)(?:then|after|afterwards)\b|(?:\s+y\s+|,\s*)(?:haz\s+clic|haz\s+click|hacer\s+clic|clica|clickea|clic|click|pulsa|pulsar|presiona|presionar|toca|escribe|escribir|dicta|teclea|se[ñn]ala|apunta|sube|baja|despl[aá]zate|desplazate|haz\s+scroll|copia|copiar|pega|pegar|corta|selecciona|seleccionar|abre|abrir|cierra|cerrar|env[ií]a|envia|enviar|manda|mandar|borra|borrar|elimina|eliminar|confirma|confirmar|paga|pagar|compra|comprar|busca|buscar|guarda|guardar|dale|cambia|pasa|ve\s+a|deshaz|rehaz)\b|(?:\s+and\s+|,\s*)(?:click|press|tap|hit|type|write|dictate|point|hover|scroll|copy|paste|cut|select|open|close|send|submit|delete|remove|erase|confirm|pay|buy|search|find|save|switch|go\s+to|undo|redo)\b|\b(?:antes\s+de|despu[eé]s\s+de|despues\s+de|para\s+luego)\s+|\b(?:before|after)\s+(?:clicking|pressing|typing|sending|deleting|opening|closing|scrolling|that)\b)"#
+    private static let negatedOrDeferredRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:no|don'?t|do\s+not|never|nunca|jam[aá]s|if|when|later|after|before|si|cuando|luego|despu[eé]s|m[aá]s\s+tarde|antes)\s+"#)
+
+    private static let compoundSeparatorRegex: NSRegularExpression = IntentRegex.compile(#"(?:;|&&|\|\|)"#)
+
+    private static let compoundConnectorRegex: NSRegularExpression = IntentRegex.compile(#"(?i)(?:(?:\s+y\s+|,\s*)(?:luego|despu[eé]s|despues|entonces|ahora)\b|(?:\s+and\s+|,\s*)(?:then|after|afterwards)\b|(?:\s+y\s+|,\s*)(?:haz\s+clic|haz\s+click|hacer\s+clic|clica|clickea|clic|click|pulsa|pulsar|presiona|presionar|toca|escribe|escribir|dicta|teclea|se[ñn]ala|apunta|sube|baja|despl[aá]zate|desplazate|haz\s+scroll|copia|copiar|pega|pegar|corta|selecciona|seleccionar|abre|abrir|cierra|cerrar|env[ií]a|envia|enviar|manda|mandar|borra|borrar|elimina|eliminar|confirma|confirmar|paga|pagar|compra|comprar|busca|buscar|guarda|guardar|dale|cambia|pasa|ve\s+a|deshaz|rehaz)\b|(?:\s+and\s+|,\s*)(?:click|press|tap|hit|type|write|dictate|point|hover|scroll|copy|paste|cut|select|open|close|send|submit|delete|remove|erase|confirm|pay|buy|search|find|save|switch|go\s+to|undo|redo)\b|\b(?:antes\s+de|despu[eé]s\s+de|despues\s+de|para\s+luego)\s+|\b(?:before|after)\s+(?:clicking|pressing|typing|sending|deleting|opening|closing|scrolling|that)\b)"#)
 
     private static let ambiguousTargets: Set<String> = [
         "eso", "esto", "aquello", "algo", "ahi", "alli", "aqui", "aca", "alla",
@@ -107,18 +140,18 @@ public enum DesktopRequest: Equatable, Sendable {
         guard !cleaned.isEmpty, cleaned.count <= 260 else { return nil }
 
         // Reject negated, conditional, or deferred commands immediately.
-        if cleaned.range(of: negatedOrDeferredPattern, options: .regularExpression) != nil {
+        if IntentRegex.matches(negatedOrDeferredRegex, in: cleaned) {
             return nil
         }
 
         // Reject multi-command separators (semicolons, shell chains) outside dictation?
         // Reject them globally to avoid partial acceptance of compound instructions.
-        if cleaned.range(of: #"(?:;|&&|\|\|)"#, options: .regularExpression) != nil {
+        if IntentRegex.matches(compoundSeparatorRegex, in: cleaned) {
             return nil
         }
 
         // Reject compound commands before matching any single action.
-        if cleaned.range(of: compoundConnectorPattern, options: .regularExpression) != nil {
+        if IntentRegex.matches(compoundConnectorRegex, in: cleaned) {
             return nil
         }
 
@@ -205,13 +238,87 @@ public enum DesktopRequest: Equatable, Sendable {
         "ch.proton.pass"
     ]
 
+    private static let terminalAppTokens = ["terminal", "iterm", "warp", "kitty", "alacritty", "wezterm", "ghostty", "hyper", "tabby", "termius", "konsole", "xterm", "waveterm"]
+
+    private static let restrictedSecurityAppTokens = ["keychain", "password", "keepass", "1password", "bitwarden", "lastpass", "dashlane", "enpass", "nordpass", "securityagent", "coreauth", "authorizationhost", "uiagent", "contrasena"]
+
+    private static let credentialTerms = [
+        "password", "passwd", "contrasena", "clave", "passcode", "passphrase",
+        "pin", "otp", "2fa", "mfa", "codigo de verificacion", "verification code",
+        "security code", "codigo de seguridad", "api key", "apikey", "access token",
+        "secret", "secreto", "credencial", "credential", "cvv", "cvc",
+        "credit card", "tarjeta de credito", "numero de tarjeta", "card number",
+        "iban", "private key", "clave privada", "seed phrase", "recovery key"
+    ]
+
+    private static let terminalTerms = [
+        "terminal", "xterm", "consola", "console", "shell", "zsh", "bash", "fish",
+        "pty", "tty", "vterm", "powershell", "linea de comandos", "command line"
+    ]
+
+    private static let strongPermissionPhrases = [
+        "would like to", "quisiera", "quiere controlar", "wants to access",
+        "quiere acceder", "solicita acceso", "requesting access",
+        "grabacion de pantalla", "screen recording", "accesibilidad", "accessibility",
+        "privacidad y seguridad", "privacy & security", "permisos del sistema",
+        "system permissions", "touch id", "administrador", "administrator password",
+        "llavero", "keychain", "controlar este ordenador", "control this computer",
+        "keystrokes from any application", "pulsar teclas", "microphone access",
+        "acceso al microfono", "acceso a la camara", "camera access",
+        "ubicacion", "location access", "notificaciones", "allow notifications",
+        "permitir notificaciones", "permitir acceso", "allow access",
+        "abrir ajustes del sistema", "open system settings"
+    ]
+
+    private static let dialogPermissionTerms = [
+        "permiso", "permisos", "permission", "permissions",
+        "permitir", "no permitir", "allow", "dont allow", "deny", "denegar",
+        "autorizar", "authorize", "confiar", "trust", "autenticar", "authenticate",
+        "privacidad", "privacy", "acceso", "access"
+    ]
+
+    private static let permissionButtonTerms = [
+        "permitir", "no permitir", "allow", "allow once", "allow always",
+        "autorizar", "authorize", "conceder", "grant", "confiar", "trust",
+        "aprobar", "approve"
+    ]
+
+    private static let sendTerms = [
+        "enviar", "envia", "envialo", "mandar", "manda", "send", "submit",
+        "publicar", "publica", "post", "responder", "reply", "compartir", "share",
+        "entregar", "deliver", "emitir", "transmitir"
+    ]
+
+    private static let deleteTerms = [
+        "borrar", "borra", "eliminar", "elimina", "suprimir", "suprime",
+        "quitar", "vaciar papelera", "papelera", "delete", "remove", "erase",
+        "trash", "empty trash", "purge", "destroy", "wipe", "format", "formatear",
+        "desinstalar", "uninstall", "revocar", "revoke", "restablecer", "reset",
+        "permanently", "definitivamente"
+    ]
+
+    private static let expenseTerms = [
+        "pagar", "paga", "pago", "comprar", "compra", "checkout", "pay", "buy",
+        "purchase", "place order", "realizar pedido", "confirmar pedido",
+        "confirmar compra", "confirmar pago", "finalizar compra", "confirm payment",
+        "confirm order", "suscribirse", "suscribirme", "subscribe", "contratar",
+        "transferir", "transferencia", "abonar", "cobrar", "facturar", "charge",
+        "donar", "donate", "propina", "apple pay", "gasto", "gastos", "expense",
+        "autorizar pago", "authorize payment"
+    ]
+
+    private static let confirmButtonTerms = ["aceptar", "confirmar", "continuar", "ok", "si", "yes", "confirm", "continue", "done", "proceed"]
+
+    private static let sensitiveActionTerms = deleteTerms + expenseTerms + sendTerms
+
+    private static let currencyAmountRegex: NSRegularExpression = IntentRegex.compile(#"(?:€|\$|£|usd|eur)\s*\d|\d\s*(?:€|\$|£|usd|eur)"#)
+
     public static func isTerminalApp(appName: String, bundleID: String) -> Bool {
         if !bundleID.isEmpty && terminalBundleIDs.contains(bundleID) {
             return true
         }
         let combined = fold(appName + " " + bundleID)
-        let tokens = ["terminal", "iterm", "warp", "kitty", "alacritty", "wezterm", "ghostty", "hyper", "tabby", "termius", "konsole", "xterm", "waveterm"]
-        return tokens.contains { combined.contains($0) }
+        return terminalAppTokens.contains { combined.contains($0) }
     }
 
     public static func isRestrictedSecurityApp(appName: String, bundleID: String) -> Bool {
@@ -219,8 +326,7 @@ public enum DesktopRequest: Equatable, Sendable {
             return true
         }
         let combined = fold(appName + " " + bundleID)
-        let tokens = ["keychain", "password", "keepass", "1password", "bitwarden", "lastpass", "dashlane", "enpass", "nordpass", "securityagent", "coreauth", "authorizationhost", "uiagent", "contrasena"]
-        return tokens.contains { combined.contains($0) }
+        return restrictedSecurityAppTokens.contains { combined.contains($0) }
     }
 
     /// Detects credential inputs by AX role/subrole/labels/masked value.
@@ -239,14 +345,6 @@ public enum DesktopRequest: Equatable, Sendable {
         }
         let combined = fold(labels.joined(separator: " "))
         guard !combined.isEmpty else { return false }
-        let credentialTerms = [
-            "password", "passwd", "contrasena", "clave", "passcode", "passphrase",
-            "pin", "otp", "2fa", "mfa", "codigo de verificacion", "verification code",
-            "security code", "codigo de seguridad", "api key", "apikey", "access token",
-            "secret", "secreto", "credencial", "credential", "cvv", "cvc",
-            "credit card", "tarjeta de credito", "numero de tarjeta", "card number",
-            "iban", "private key", "clave privada", "seed phrase", "recovery key"
-        ]
         return containsWholeTerm(in: combined, terms: credentialTerms)
     }
 
@@ -254,10 +352,6 @@ public enum DesktopRequest: Equatable, Sendable {
     public static func isEmbeddedTerminalContext(labels: [String]) -> Bool {
         let combined = fold(labels.joined(separator: " "))
         guard !combined.isEmpty else { return false }
-        let terminalTerms = [
-            "terminal", "xterm", "consola", "console", "shell", "zsh", "bash", "fish",
-            "pty", "tty", "vterm", "powershell", "linea de comandos", "command line"
-        ]
         return containsWholeTerm(in: combined, terms: terminalTerms)
     }
 
@@ -270,37 +364,13 @@ public enum DesktopRequest: Equatable, Sendable {
         let combined = fold(contextTexts.joined(separator: " "))
         guard !combined.isEmpty else { return false }
 
-        let strongPermissionPhrases = [
-            "would like to", "quisiera", "quiere controlar", "wants to access",
-            "quiere acceder", "solicita acceso", "requesting access",
-            "grabacion de pantalla", "screen recording", "accesibilidad", "accessibility",
-            "privacidad y seguridad", "privacy & security", "permisos del sistema",
-            "system permissions", "touch id", "administrador", "administrator password",
-            "llavero", "keychain", "controlar este ordenador", "control this computer",
-            "keystrokes from any application", "pulsar teclas", "microphone access",
-            "acceso al microfono", "acceso a la camara", "camera access",
-            "ubicacion", "location access", "notificaciones", "allow notifications",
-            "permitir notificaciones", "permitir acceso", "allow access",
-            "abrir ajustes del sistema", "open system settings"
-        ]
         if strongPermissionPhrases.contains(where: { combined.contains($0) }) {
             return true
         }
 
         let isDialogLike = windowRole == "AXSheet" || windowRole == "AXDialog" ||
             windowSubrole == "AXDialog" || windowSubrole == "AXSystemDialog" || windowSubrole == "AXStandardAlert"
-        if isDialogLike {
-            let dialogPermissionTerms = [
-                "permiso", "permisos", "permission", "permissions",
-                "permitir", "no permitir", "allow", "dont allow", "deny", "denegar",
-                "autorizar", "authorize", "confiar", "trust", "autenticar", "authenticate",
-                "privacidad", "privacy", "acceso", "access"
-            ]
-            if containsWholeTerm(in: combined, terms: dialogPermissionTerms) {
-                return true
-            }
-        }
-        return false
+        return isDialogLike && containsWholeTerm(in: combined, terms: dialogPermissionTerms)
     }
 
     /// Returns a non-nil risk reason if clicking/interacting with the described control or dialog
@@ -318,57 +388,30 @@ public enum DesktopRequest: Equatable, Sendable {
         }
 
         let targetText = fold(([userText] + controlLabels).joined(separator: " "))
-        let allContextText = fold(([userText, windowTitle] + controlLabels + dialogTexts).joined(separator: " "))
 
-        let permissionButtonTerms = [
-            "permitir", "no permitir", "allow", "allow once", "allow always",
-            "autorizar", "authorize", "conceder", "grant", "confiar", "trust",
-            "aprobar", "approve"
-        ]
         if containsWholeTerm(in: targetText, terms: permissionButtonTerms) {
             return "Control looks like a permission or approval action."
         }
 
-        let sendTerms = [
-            "enviar", "envia", "envialo", "mandar", "manda", "send", "submit",
-            "publicar", "publica", "post", "responder", "reply", "compartir", "share",
-            "entregar", "deliver", "emitir", "transmitir"
-        ]
         if containsWholeTerm(in: targetText, terms: sendTerms) {
             return "Control may send, submit, or publish content."
         }
 
-        let deleteTerms = [
-            "borrar", "borra", "eliminar", "elimina", "suprimir", "suprime",
-            "quitar", "vaciar papelera", "papelera", "delete", "remove", "erase",
-            "trash", "empty trash", "purge", "destroy", "wipe", "format", "formatear",
-            "desinstalar", "uninstall", "revocar", "revoke", "restablecer", "reset",
-            "permanently", "definitivamente"
-        ]
         if containsWholeTerm(in: targetText, terms: deleteTerms) {
             return "Control may delete, erase, or reset data."
         }
 
-        let expenseTerms = [
-            "pagar", "paga", "pago", "comprar", "compra", "checkout", "pay", "buy",
-            "purchase", "place order", "realizar pedido", "confirmar pedido",
-            "confirmar compra", "confirmar pago", "finalizar compra", "confirm payment",
-            "confirm order", "suscribirse", "suscribirme", "subscribe", "contratar",
-            "transferir", "transferencia", "abonar", "cobrar", "facturar", "charge",
-            "donar", "donate", "propina", "apple pay", "gasto", "gastos", "expense",
-            "autorizar pago", "authorize payment"
-        ]
         if containsWholeTerm(in: targetText, terms: expenseTerms) {
             return "Control may confirm a purchase, payment, or expense."
         }
 
         // Generic confirmation button ("OK", "Confirm", "Continue", "Yes", "Aceptar", etc.) inside a risky dialog.
-        let confirmButtonTerms = ["aceptar", "confirmar", "continuar", "ok", "si", "yes", "confirm", "continue", "done", "proceed"]
         let isDialogLike = windowRole == "AXSheet" || windowRole == "AXDialog" ||
             windowSubrole == "AXDialog" || windowSubrole == "AXSystemDialog" || windowSubrole == "AXStandardAlert"
         if isDialogLike && containsWholeTerm(in: targetText, terms: confirmButtonTerms) {
-            if containsWholeTerm(in: allContextText, terms: deleteTerms + expenseTerms + sendTerms) ||
-                allContextText.range(of: #"(?:€|\$|£|usd|eur)\s*\d|\d\s*(?:€|\$|£|usd|eur)"#, options: .regularExpression) != nil {
+            let allContextText = fold(([userText, windowTitle] + controlLabels + dialogTexts).joined(separator: " "))
+            if containsWholeTerm(in: allContextText, terms: sensitiveActionTerms) ||
+                IntentRegex.matches(currencyAmountRegex, in: allContextText) {
                 return "Dialog confirmation involves a sensitive or irreversible action."
             }
         }
@@ -376,31 +419,81 @@ public enum DesktopRequest: Equatable, Sendable {
         return nil
     }
 
+    private static let esLocale = Locale(identifier: "es_ES")
+
+    /// Emit the UTF-8 bytes of letters and numbers, and nil for separators.
+    @inline(__always)
+    private static func scanFoldedBytes(_ text: String, emit: (UInt8?) -> Void) {
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            for byte in text.utf8 {
+                switch byte {
+                case 65...90: emit(byte + 32) // A-Z
+                case 97...122, 48...57: emit(byte) // a-z, 0-9
+                default: emit(nil)
+                }
+            }
+            return
+        }
+
+        let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: esLocale)
+        for scalar in folded.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+                 .decimalNumber, .letterNumber, .otherNumber:
+                for byte in scalar.utf8 { emit(byte) }
+            default:
+                emit(nil)
+            }
+        }
+    }
+
     /// Normalizes text for case-insensitive, diacritic-insensitive comparison.
     public static func fold(_ text: String) -> String {
-        let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "es_ES"))
-        let cleaned = folded.replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(text.utf8.count)
+        var pendingSpace = false
+        scanFoldedBytes(text) { byte in
+            if let byte {
+                if pendingSpace { bytes.append(32) }
+                pendingSpace = false
+                bytes.append(byte)
+            } else {
+                pendingSpace = !bytes.isEmpty
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func tokens(_ text: String) -> [String] {
-        fold(text).split(separator: " ").map(String.init)
+        var result: [String] = []
+        var word: [UInt8] = []
+        word.reserveCapacity(min(32, text.utf8.count))
+        scanFoldedBytes(text) { byte in
+            if let byte {
+                word.append(byte)
+            } else if !word.isEmpty {
+                result.append(String(decoding: word, as: UTF8.self))
+                word.removeAll(keepingCapacity: true)
+            }
+        }
+        if !word.isEmpty { result.append(String(decoding: word, as: UTF8.self)) }
+        return result
     }
 
     // MARK: - Private Parsing Helpers
 
     private static func normalizeUtterance(_ input: String) -> String {
         var text = input.trimmingCharacters(in: outerTrimSet)
-        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        text = text.replacingOccurrences(of: politePrefixPattern, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: trailingPolitePattern, with: "", options: .regularExpression)
+        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        text = IntentRegex.replacing(politePrefixRegex, in: text, with: "")
+        text = IntentRegex.replacing(trailingPoliteRegex, in: text, with: "")
         text = text.trimmingCharacters(in: outerTrimSet)
-        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
         return text
     }
 
     private static func stripPoliteModal(_ text: String) -> String {
-        let stripped = text.replacingOccurrences(of: politeModalPattern, with: "", options: .regularExpression)
+        let stripped = IntentRegex.replacing(politeModalRegex, in: text, with: "")
         return stripped.trimmingCharacters(in: .whitespaces)
     }
 
@@ -504,33 +597,32 @@ public enum DesktopRequest: Equatable, Sendable {
         }
     }
 
+    private static let findInPageRegexes: [NSRegularExpression] = [
+        // Spanish: "busca (la palabra|el texto|la frase|el término)? X en (esta|la) página / aquí / este documento"
+        #"(?i)^(?:busca|buscar|encuentra|encontrar|localiza|localizar)\s+(?:(?:la\s+palabra|el\s+texto|la\s+frase|el\s+t[eé]rmino)\s+)?(.+?)\s+(?:en\s+(?:esta\s+p[aá]gina|la\s+p[aá]gina|este\s+documento|el\s+documento|este\s+archivo|el\s+archivo|esta\s+pantalla|la\s+pantalla)|aqu[ií])$"#,
+        // Spanish: "busca en (esta|la) página (la palabra|el texto)? X"
+        #"(?i)^(?:busca|buscar|encuentra|encontrar)\s+en\s+(?:esta\s+p[aá]gina|la\s+p[aá]gina|este\s+documento|el\s+documento)\s+(?:(?:la\s+palabra|el\s+texto|la\s+frase|el\s+t[eé]rmino)\s+)?(.+)$"#,
+        // English: "find/search/look for (the word|the text|the phrase|the term)? X (on|in) (this|the) (page|document|file)"
+        #"(?i)^(?:find|search(?:\s+for)?|look\s+for)\s+(?:(?:the\s+word|the\s+text|the\s+phrase|the\s+term)\s+)?(.+?)\s+(?:on|in)\s+(?:this\s+page|the\s+page|this\s+document|the\s+document|this\s+file|the\s+file|page)$"#,
+        // English: "find/search (on|in) (this|the) page (for)? (the word)? X" or "search (this|the) page for X"
+        #"(?i)^(?:find|search)\s+(?:(?:on|in)\s+)?(?:this\s+page|the\s+page)\s+(?:for\s+)?(?:(?:the\s+word|the\s+text|the\s+phrase)\s+)?(.+)$"#
+    ].map { IntentRegex.compile($0) }
+
+    private static let ambiguousFindQueries: Set<String> = ["eso", "esto", "algo", "that", "this", "it", "something"]
+
     /// Parses direct in-page search commands ("busca la palabra X en esta página", "find X on this page")
     /// preserving the query verbatim so Cloudglide executes native Cmd+F + typeText with zero LLM latency.
     private static func parseFindInPage(_ text: String) -> String? {
-        let patterns: [String] = [
-            // Spanish: "busca (la palabra|el texto|la frase|el término)? X en (esta|la) página / aquí / este documento"
-            #"(?i)^(?:busca|buscar|encuentra|encontrar|localiza|localizar)\s+(?:(?:la\s+palabra|el\s+texto|la\s+frase|el\s+t[eé]rmino)\s+)?(.+?)\s+(?:en\s+(?:esta\s+p[aá]gina|la\s+p[aá]gina|este\s+documento|el\s+documento|este\s+archivo|el\s+archivo|esta\s+pantalla|la\s+pantalla)|aqu[ií])$"#,
-            // Spanish: "busca en (esta|la) página (la palabra|el texto)? X"
-            #"(?i)^(?:busca|buscar|encuentra|encontrar)\s+en\s+(?:esta\s+p[aá]gina|la\s+p[aá]gina|este\s+documento|el\s+documento)\s+(?:(?:la\s+palabra|el\s+texto|la\s+frase|el\s+t[eé]rmino)\s+)?(.+)$"#,
-            // English: "find/search/look for (the word|the text|the phrase|the term)? X (on|in) (this|the) (page|document|file)"
-            #"(?i)^(?:find|search(?:\s+for)?|look\s+for)\s+(?:(?:the\s+word|the\s+text|the\s+phrase|the\s+term)\s+)?(.+?)\s+(?:on|in)\s+(?:this\s+page|the\s+page|this\s+document|the\s+document|this\s+file|the\s+file|page)$"#,
-            // English: "find/search (on|in) (this|the) page (for)? (the word)? X" or "search (this|the) page for X"
-            #"(?i)^(?:find|search)\s+(?:(?:on|in)\s+)?(?:this\s+page|the\s+page)\s+(?:for\s+)?(?:(?:the\s+word|the\s+text|the\s+phrase)\s+)?(.+)$"#
-        ]
-        let ns = text as NSString
-        let fullRange = NSRange(location: 0, length: ns.length)
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: text, range: fullRange),
-                  match.numberOfRanges >= 2 else { continue }
-            let captureRange = match.range(at: 1)
-            guard captureRange.location != NSNotFound else { continue }
-            var query = ns.substring(with: captureRange).trimmingCharacters(in: outerTrimSet)
+        let fullRange = NSRange(location: 0, length: text.utf16.count)
+        for regex in findInPageRegexes {
+            guard let match = regex.firstMatch(in: text, range: fullRange),
+                  let captureRange = Range(match.range(at: 1), in: text) else { continue }
+            var query = String(text[captureRange]).trimmingCharacters(in: outerTrimSet)
             query = stripMatchingOuterQuotes(query).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty, query.count <= 120 else { continue }
             // Never capture generic pronouns as literal search queries.
             let foldedQuery = fold(query)
-            if ["eso", "esto", "algo", "that", "this", "it", "something"].contains(foldedQuery) {
+            if ambiguousFindQueries.contains(foldedQuery) {
                 return nil
             }
             return query
@@ -538,12 +630,60 @@ public enum DesktopRequest: Equatable, Sendable {
         return nil
     }
 
+    private static let blockedScrollSubjects = [
+        "volumen", "brillo", "sonido", "audio", "archivo", "video", "foto", "imagen", "precio", "temperatura",
+        "volume", "brightness", "sound", "file", "photo", "image", "picture", "price", "temperature", "upload"
+    ]
+
+    private static let downExact: Set<String> = [
+        "baja", "bajar", "baja un poco", "baja un poquito", "baja mas", "baja mucho", "baja bastante",
+        "baja la pagina", "baja una pagina", "baja la pantalla", "pagina abajo",
+        "desplazate hacia abajo", "desplazate abajo", "desplazar hacia abajo", "desplazar abajo",
+        "haz scroll hacia abajo", "haz scroll abajo", "scroll hacia abajo", "scroll abajo",
+        "mueve hacia abajo", "desliza hacia abajo", "desliza abajo",
+        "desplazate un poco hacia abajo", "desplazate mas hacia abajo", "baja suavemente",
+        "scroll down", "scroll down a bit", "scroll down a little", "scroll down slightly",
+        "scroll down more", "scroll down a lot", "scroll down a page", "page down", "move down"
+    ]
+
+    private static let upExact: Set<String> = [
+        "sube", "subir", "sube un poco", "sube un poquito", "sube mas", "sube mucho", "sube bastante",
+        "sube la pagina", "sube una pagina", "sube la pantalla", "pagina arriba",
+        "desplazate hacia arriba", "desplazate arriba", "desplazar hacia arriba", "desplazar arriba",
+        "haz scroll hacia arriba", "haz scroll arriba", "scroll hacia arriba", "scroll arriba",
+        "mueve hacia arriba", "desliza hacia arriba", "desliza arriba",
+        "desplazate un poco hacia arriba", "desplazate mas hacia arriba", "sube suavemente",
+        "scroll up", "scroll up a bit", "scroll up a little", "scroll up slightly",
+        "scroll up more", "scroll up a lot", "scroll up a page", "page up", "move up"
+    ]
+
+    private static let leftExact: Set<String> = [
+        "desplazate a la izquierda", "desplazate hacia la izquierda", "desplazate izquierda",
+        "haz scroll a la izquierda", "haz scroll hacia la izquierda", "scroll a la izquierda", "scroll izquierda",
+        "scroll left", "scroll to the left", "scroll left a bit", "scroll left a little", "scroll left more"
+    ]
+
+    private static let rightExact: Set<String> = [
+        "desplazate a la derecha", "desplazate hacia la derecha", "desplazate derecha",
+        "haz scroll a la derecha", "haz scroll hacia la derecha", "scroll a la derecha", "scroll derecha",
+        "scroll right", "scroll to the right", "scroll right a bit", "scroll right a little", "scroll right more"
+    ]
+
     private static func parseScroll(_ folded: String) -> Self? {
+        let direction: ScrollDirection
+        if downExact.contains(folded) {
+            direction = .down
+        } else if upExact.contains(folded) {
+            direction = .up
+        } else if leftExact.contains(folded) {
+            direction = .left
+        } else if rightExact.contains(folded) {
+            direction = .right
+        } else {
+            return nil
+        }
+
         // Explicit exclusions so volume/brightness/upload phrases never scroll.
-        let blockedScrollSubjects = [
-            "volumen", "brillo", "sonido", "audio", "archivo", "video", "foto", "imagen", "precio", "temperatura",
-            "volume", "brightness", "sound", "file", "photo", "image", "picture", "price", "temperature", "upload"
-        ]
         if blockedScrollSubjects.contains(where: { folded.contains($0) }) {
             return nil
         }
@@ -555,63 +695,20 @@ public enum DesktopRequest: Equatable, Sendable {
             || folded.contains("a lot") || folded.contains("more") || folded.contains("a page") || folded.contains("page")
         let amount = small ? 220 : (large ? 640 : 420)
 
-        let downExact: Set<String> = [
-            "baja", "bajar", "baja un poco", "baja un poquito", "baja mas", "baja mucho", "baja bastante",
-            "baja la pagina", "baja una pagina", "baja la pantalla", "pagina abajo",
-            "desplazate hacia abajo", "desplazate abajo", "desplazar hacia abajo", "desplazar abajo",
-            "haz scroll hacia abajo", "haz scroll abajo", "scroll hacia abajo", "scroll abajo",
-            "mueve hacia abajo", "desliza hacia abajo", "desliza abajo",
-            "desplazate un poco hacia abajo", "desplazate mas hacia abajo", "baja suavemente",
-            "scroll down", "scroll down a bit", "scroll down a little", "scroll down slightly",
-            "scroll down more", "scroll down a lot", "scroll down a page", "page down", "move down"
-        ]
-        if downExact.contains(folded) {
-            return .scroll(direction: .down, amount: amount)
-        }
-
-        let upExact: Set<String> = [
-            "sube", "subir", "sube un poco", "sube un poquito", "sube mas", "sube mucho", "sube bastante",
-            "sube la pagina", "sube una pagina", "sube la pantalla", "pagina arriba",
-            "desplazate hacia arriba", "desplazate arriba", "desplazar hacia arriba", "desplazar arriba",
-            "haz scroll hacia arriba", "haz scroll arriba", "scroll hacia arriba", "scroll arriba",
-            "mueve hacia arriba", "desliza hacia arriba", "desliza arriba",
-            "desplazate un poco hacia arriba", "desplazate mas hacia arriba", "sube suavemente",
-            "scroll up", "scroll up a bit", "scroll up a little", "scroll up slightly",
-            "scroll up more", "scroll up a lot", "scroll up a page", "page up", "move up"
-        ]
-        if upExact.contains(folded) {
-            return .scroll(direction: .up, amount: amount)
-        }
-
-        let leftExact: Set<String> = [
-            "desplazate a la izquierda", "desplazate hacia la izquierda", "desplazate izquierda",
-            "haz scroll a la izquierda", "haz scroll hacia la izquierda", "scroll a la izquierda", "scroll izquierda",
-            "scroll left", "scroll to the left", "scroll left a bit", "scroll left a little", "scroll left more"
-        ]
-        if leftExact.contains(folded) {
-            return .scroll(direction: .left, amount: amount)
-        }
-
-        let rightExact: Set<String> = [
-            "desplazate a la derecha", "desplazate hacia la derecha", "desplazate derecha",
-            "haz scroll a la derecha", "haz scroll hacia la derecha", "scroll a la derecha", "scroll derecha",
-            "scroll right", "scroll to the right", "scroll right a bit", "scroll right a little", "scroll right more"
-        ]
-        if rightExact.contains(folded) {
-            return .scroll(direction: .right, amount: amount)
-        }
-
-        return nil
+        return .scroll(direction: direction, amount: amount)
     }
 
+    private static let typeTextRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:escribe|escr[ií]beme|escribeme|escriba|escribir|dicta|dictar|teclea|teclear|pon\s+el\s+texto|type|write|dictate|enter\s+text)(?:\s*:\s*|\s+)"#)
+    private static let directedTypingRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:en\s+(?:el|la|un|una|mi)|(?:in|into)\s+(?:the|a|an|my))\s+"#)
+    private static let dictationSubmitRegex: NSRegularExpression = IntentRegex.compile(#"(?i)(?:\s+y\s+(?:env[ií]a(?:lo|la)?|manda(?:lo|la)?|pulsa\s+enter|dale\s+a\s+enter|presiona\s+enter|busca(?:lo)?)|\s+and\s+(?:send(?:\s+it)?|submit(?:\s+it)?|press\s+enter|hit\s+enter|press\s+return|hit\s+return|search(?:\s+it)?))$"#)
+
     private static func parseTypeText(_ text: String) -> String? {
-        let pattern = #"(?i)^(?:escribe|escr[ií]beme|escribeme|escriba|escribir|dicta|dictar|teclea|teclear|pon\s+el\s+texto|type|write|dictate|enter\s+text)(?:\s*:\s*|\s+)"#
-        guard let match = text.range(of: pattern, options: .regularExpression) else { return nil }
+        guard let match = IntentRegex.firstRange(typeTextRegex, in: text) else { return nil }
         var payload = String(text[match.upperBound...]).trimmingCharacters(in: .whitespaces)
         guard !payload.isEmpty else { return nil }
 
         // Reject target-directed typing like "type in the search box ..." or "escribe en el buscador ..." because we only dictate into focused fields.
-        if payload.range(of: #"(?i)^(?:en\s+(?:el|la|un|una|mi)|(?:in|into)\s+(?:the|a|an|my))\s+"#, options: .regularExpression) != nil {
+        if IntentRegex.matches(directedTypingRegex, in: payload) {
             return nil
         }
 
@@ -620,16 +717,20 @@ public enum DesktopRequest: Equatable, Sendable {
         guard !payload.contains(where: { $0.isNewline }) else { return nil }
 
         // Reject if dictation ends with an explicit submit instruction.
-        if payload.range(of: #"(?i)(?:\s+y\s+(?:env[ií]a(?:lo|la)?|manda(?:lo|la)?|pulsa\s+enter|dale\s+a\s+enter|presiona\s+enter|busca(?:lo)?)|\s+and\s+(?:send(?:\s+it)?|submit(?:\s+it)?|press\s+enter|hit\s+enter|press\s+return|hit\s+return|search(?:\s+it)?))$"#, options: .regularExpression) != nil {
+        if IntentRegex.matches(dictationSubmitRegex, in: payload) {
             return nil
         }
 
         return payload
     }
 
+    private static let moveCursorRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:(?:mueve|mover|pon|poner|lleva|llevar|coloca|colocar|posiciona|posicionar|sit[uú]a|situar)\s+(?:el\s+)?(?:cursor|rat[oó]n|puntero|mouse)\s+(?:a|al|hacia|sobre|en)|(?:move|put|place|position)\s+(?:the\s+)?(?:cursor|mouse|pointer)\s+(?:to|over|on|onto))\s+"#)
+    private static let locateRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:(?:(?:se[ñn]ala|se[ñn][aá]lame|se[ñn]alar(?:me)?|muestra|mu[eé]strame|mostrar(?:me)?|ense[ñn]a|ens[eé][ñn]ame|ense[ñn]ar(?:me)?|indica|ind[ií]came|indicar(?:me)?|apunta|ap[uú]ntame|apuntar(?:me)?|dime|decir(?:me)?)\s+)?d[oó]nde\s+(?:est[aá]|queda|se\s+encuentra)|(?:(?:point\s+out|show(?:\s+me)?|tell\s+me|find)\s+)?where\s+(?:is|are))\s+"#)
+    private static let directPointRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:se[ñn]ala(?:me)?(?:\s+(?:a|al|hacia))?|se[ñn][aá]lame(?:\s+(?:a|al|hacia))?|se[ñn]alar(?:me)?(?:\s+(?:a|al|hacia))?|apunta(?:me)?\s+(?:a|al|hacia)|ap[uú]ntame(?:\s+(?:a|al|hacia))?|apuntar(?:me)?\s+(?:a|al|hacia)|apunta|indica|ind[ií]came|indicar(?:me)?|resalta|res[aá]ltame|resaltar(?:me)?|point\s+(?:to|at)|hover\s+(?:over|on)|highlight)\s+"#)
+    private static let showControlRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:(?:muestra|mu[eé]strame|mostrar(?:me)?|ense[ñn]a|ens[eé][ñn]ame|ense[ñn]ar(?:me)?)\s+(?=(?:el\s+|la\s+)?(?:bot[oó]n|tecla|n[uú]mero|d[ií]gito|pesta[ñn]a|enlace|link|casilla|checkbox|campo|cuadro|caja|opci[oó]n|men[uú]|control|elemento|[ií]cono|icono)\b)|show(?:\s+me)?\s+(?=(?:the\s+)?(?:button|key|number|digit|tab|link|checkbox|field|box|option|menu|control|element|icon)\b))"#)
+
     private static func parsePoint(_ text: String) -> Self? {
-        let moveCursorPattern = #"(?i)^(?:(?:mueve|mover|pon|poner|lleva|llevar|coloca|colocar|posiciona|posicionar|sit[uú]a|situar)\s+(?:el\s+)?(?:cursor|rat[oó]n|puntero|mouse)\s+(?:a|al|hacia|sobre|en)|(?:move|put|place|position)\s+(?:the\s+)?(?:cursor|mouse|pointer)\s+(?:to|over|on|onto))\s+"#
-        if let match = text.range(of: moveCursorPattern, options: .regularExpression) {
+        if let match = IntentRegex.firstRange(moveCursorRegex, in: text) {
             let matchedPrefix = fold(String(text[match]))
             var rawTarget = String(text[match.upperBound...]).trimmingCharacters(in: .whitespaces)
             if matchedPrefix.hasSuffix("al") && !rawTarget.isEmpty {
@@ -639,15 +740,13 @@ public enum DesktopRequest: Equatable, Sendable {
             return .point(target: target, hint: hint, moveCursor: true)
         }
 
-        let locatePattern = #"(?i)^(?:(?:(?:se[ñn]ala|se[ñn][aá]lame|se[ñn]alar(?:me)?|muestra|mu[eé]strame|mostrar(?:me)?|ense[ñn]a|ens[eé][ñn]ame|ense[ñn]ar(?:me)?|indica|ind[ií]came|indicar(?:me)?|apunta|ap[uú]ntame|apuntar(?:me)?|dime|decir(?:me)?)\s+)?d[oó]nde\s+(?:est[aá]|queda|se\s+encuentra)|(?:(?:point\s+out|show(?:\s+me)?|tell\s+me|find)\s+)?where\s+(?:is|are))\s+"#
-        if let match = text.range(of: locatePattern, options: .regularExpression) {
+        if let match = IntentRegex.firstRange(locateRegex, in: text) {
             let rawTarget = String(text[match.upperBound...]).trimmingCharacters(in: .whitespaces)
             guard let (target, hint) = extractControlTarget(rawTarget) else { return nil }
             return .point(target: target, hint: hint, moveCursor: false)
         }
 
-        let directPointPattern = #"(?i)^(?:se[ñn]ala(?:me)?(?:\s+(?:a|al|hacia))?|se[ñn][aá]lame(?:\s+(?:a|al|hacia))?|se[ñn]alar(?:me)?(?:\s+(?:a|al|hacia))?|apunta(?:me)?\s+(?:a|al|hacia)|ap[uú]ntame(?:\s+(?:a|al|hacia))?|apuntar(?:me)?\s+(?:a|al|hacia)|apunta|indica|ind[ií]came|indicar(?:me)?|resalta|res[aá]ltame|resaltar(?:me)?|point\s+(?:to|at)|hover\s+(?:over|on)|highlight)\s+"#
-        if let match = text.range(of: directPointPattern, options: .regularExpression) {
+        if let match = IntentRegex.firstRange(directPointRegex, in: text) {
             let matchedPrefix = fold(String(text[match]))
             var rawTarget = String(text[match.upperBound...]).trimmingCharacters(in: .whitespaces)
             if matchedPrefix.hasSuffix("al") && !rawTarget.isEmpty {
@@ -657,8 +756,7 @@ public enum DesktopRequest: Equatable, Sendable {
             return .point(target: target, hint: hint, moveCursor: false)
         }
 
-        let showControlPattern = #"(?i)^(?:(?:muestra|mu[eé]strame|mostrar(?:me)?|ense[ñn]a|ens[eé][ñn]ame|ense[ñn]ar(?:me)?)\s+(?=(?:el\s+|la\s+)?(?:bot[oó]n|tecla|n[uú]mero|d[ií]gito|pesta[ñn]a|enlace|link|casilla|checkbox|campo|cuadro|caja|opci[oó]n|men[uú]|control|elemento|[ií]cono|icono)\b)|show(?:\s+me)?\s+(?=(?:the\s+)?(?:button|key|number|digit|tab|link|checkbox|field|box|option|menu|control|element|icon)\b))"#
-        if let match = text.range(of: showControlPattern, options: .regularExpression) {
+        if let match = IntentRegex.firstRange(showControlRegex, in: text) {
             let rawTarget = String(text[match.upperBound...]).trimmingCharacters(in: .whitespaces)
             guard let (target, hint) = extractControlTarget(rawTarget) else { return nil }
             return .point(target: target, hint: hint, moveCursor: false)
@@ -667,9 +765,10 @@ public enum DesktopRequest: Equatable, Sendable {
         return nil
     }
 
+    private static let clickRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:haz\s+clic\s+en|haz\s+click\s+en|hacer\s+clic\s+en|hacer\s+click\s+en|clic\s+en|click\s+en|clica\s+en|clickea\s+en|clica|clickea|pulsa\s+en|pulsa|pulsar\s+en|pulsar|presiona\s+en|presiona|presionar|toca\s+en|toca|dale\s+a|dale\s+al|dale\s+en|selecciona\s+la\s+pesta[ñn]a|cambia\s+a\s+la\s+pesta[ñn]a|ve\s+a\s+la\s+pesta[ñn]a|marca\s+la\s+casilla|desmarca\s+la\s+casilla|click\s+on|click|press\s+on|press|tap\s+on|tap|hit|select\s+the\s+tab|switch\s+to\s+the\s+tab|go\s+to\s+the\s+tab|check\s+the\s+checkbox|uncheck\s+the\s+checkbox|check\s+the\s+box|uncheck\s+the\s+box)\s+"#)
+
     private static func parseClick(_ text: String) -> Self? {
-        let pattern = #"(?i)^(?:haz\s+clic\s+en|haz\s+click\s+en|hacer\s+clic\s+en|hacer\s+click\s+en|clic\s+en|click\s+en|clica\s+en|clickea\s+en|clica|clickea|pulsa\s+en|pulsa|pulsar\s+en|pulsar|presiona\s+en|presiona|presionar|toca\s+en|toca|dale\s+a|dale\s+al|dale\s+en|selecciona\s+la\s+pesta[ñn]a|cambia\s+a\s+la\s+pesta[ñn]a|ve\s+a\s+la\s+pesta[ñn]a|marca\s+la\s+casilla|desmarca\s+la\s+casilla|click\s+on|click|press\s+on|press|tap\s+on|tap|hit|select\s+the\s+tab|switch\s+to\s+the\s+tab|go\s+to\s+the\s+tab|check\s+the\s+checkbox|uncheck\s+the\s+checkbox|check\s+the\s+box|uncheck\s+the\s+box)\s+"#
-        guard let match = text.range(of: pattern, options: .regularExpression) else { return nil }
+        guard let match = IntentRegex.firstRange(clickRegex, in: text) else { return nil }
         let matchedPrefix = fold(String(text[match]))
         var rawTarget = String(text[match.upperBound...]).trimmingCharacters(in: .whitespaces)
 
@@ -686,6 +785,48 @@ public enum DesktopRequest: Equatable, Sendable {
         return .click(target: target, hint: parsedHint)
     }
 
+    private static let hintPrefixes: [(NSRegularExpression, ControlHint)] = [
+        (IntentRegex.compile(#"(?i)^(?:el\s+)?bot[oó]n(?:\s+(?:de|del|n[uú]mero))?\s+"#), .button),
+        (IntentRegex.compile(#"(?i)^(?:la\s+)?tecla(?:\s+(?:de|del|n[uú]mero))?\s+"#), .button),
+        (IntentRegex.compile(#"(?i)^(?:el\s+)?(?:n[uú]mero|d[ií]gito)(?:\s+de)?\s+"#), .button),
+        (IntentRegex.compile(#"(?i)^(?:la\s+)?pesta[ñn]a(?:\s+(?:de|del))?\s+"#), .tab),
+        (IntentRegex.compile(#"(?i)^(?:el\s+)?(?:enlace|link)(?:\s+(?:de|del))?\s+"#), .link),
+        (IntentRegex.compile(#"(?i)^(?:la\s+)?casilla(?:\s+(?:de|del))?\s+"#), .checkbox),
+        (IntentRegex.compile(#"(?i)^(?:el\s+)?checkbox(?:\s+(?:de|del))?\s+"#), .checkbox),
+        (IntentRegex.compile(#"(?i)^(?:el\s+)?(?:campo|cuadro|caja)(?:\s+(?:de|del))?\s+"#), .textField),
+        (IntentRegex.compile(#"(?i)^(?:la\s+)?opci[oó]n(?:\s+(?:de|del))?\s+"#), .menuItem),
+        (IntentRegex.compile(#"(?i)^(?:el\s+)?men[uú](?:\s+(?:de|del))?\s+"#), .menuItem),
+        (IntentRegex.compile(#"(?i)^(?:el\s+)?(?:control|elemento|icono|[ií]cono)(?:\s+(?:de|del))?\s+"#), .any),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?button(?:\s+(?:labeled|named))?\s+"#), .button),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?key\s+"#), .button),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?(?:number|digit)\s+"#), .button),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?tab\s+"#), .tab),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?link\s+"#), .link),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?(?:checkbox|check\s+box)\s+"#), .checkbox),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?(?:text\s+field|field|box|input)\s+"#), .textField),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?(?:option|menu\s+item|menu)\s+"#), .menuItem),
+        (IntentRegex.compile(#"(?i)^(?:the\s+)?(?:control|element|icon)\s+"#), .any)
+    ]
+
+    private static let englishHintSuffixes: [(NSRegularExpression, ControlHint)] = [
+        (IntentRegex.compile(#"(?i)\s+button$"#), .button),
+        (IntentRegex.compile(#"(?i)\s+key$"#), .button),
+        (IntentRegex.compile(#"(?i)\s+tab$"#), .tab),
+        (IntentRegex.compile(#"(?i)\s+link$"#), .link),
+        (IntentRegex.compile(#"(?i)\s+(?:checkbox|check\s+box)$"#), .checkbox),
+        (IntentRegex.compile(#"(?i)\s+(?:text\s+field|field)$"#), .textField),
+        (IntentRegex.compile(#"(?i)\s+(?:option|menu\s+item)$"#), .menuItem),
+        (IntentRegex.compile(#"(?i)\s+icon$"#), .any)
+    ]
+
+    private static let englishArticleRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^the\s+"#)
+
+    private static let numericArticleRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:el|la|the)\s+(?=(?:\d{1,3}|cero|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|zero|one|two|three|four|five|six|seven|eight|nine)$)"#)
+
+    private static let positionalTargetRegex: NSRegularExpression = IntentRegex.compile(#"^(?:el|la|un|una|ese|esa|este|esta|the|a|an|that|this)?\s*(?:primer|primero|primera|segundo|segunda|tercer|tercero|tercera|cuarto|cuarta|ultimo|ultima|first|second|third|fourth|last)\b"#)
+
+    private static let appQualifiedTargetRegex: NSRegularExpression = IntentRegex.compile(#"\b(?:en|in)\s+(?:safari|chrome|firefox|brave|arc|aside|finder|slack|discord|mail|correo|notas|notes|spotify|terminal|ajustes|settings|otra\s+ventana|another\s+window|other\s+window|la\s+otra\s+pantalla|the\s+other\s+screen)$"#)
+
     private static func extractControlTarget(_ raw: String, defaultHint: ControlHint = .any) -> (String, ControlHint)? {
         var text = raw.trimmingCharacters(in: outerTrimSet)
         guard !text.isEmpty else { return nil }
@@ -696,32 +837,9 @@ public enum DesktopRequest: Equatable, Sendable {
         }
 
         var hint = defaultHint
-        let hintPrefixes: [(String, ControlHint)] = [
-            (#"(?i)^(?:el\s+)?bot[oó]n(?:\s+(?:de|del|n[uú]mero))?\s+"#, .button),
-            (#"(?i)^(?:la\s+)?tecla(?:\s+(?:de|del|n[uú]mero))?\s+"#, .button),
-            (#"(?i)^(?:el\s+)?(?:n[uú]mero|d[ií]gito)(?:\s+de)?\s+"#, .button),
-            (#"(?i)^(?:la\s+)?pesta[ñn]a(?:\s+(?:de|del))?\s+"#, .tab),
-            (#"(?i)^(?:el\s+)?(?:enlace|link)(?:\s+(?:de|del))?\s+"#, .link),
-            (#"(?i)^(?:la\s+)?casilla(?:\s+(?:de|del))?\s+"#, .checkbox),
-            (#"(?i)^(?:el\s+)?checkbox(?:\s+(?:de|del))?\s+"#, .checkbox),
-            (#"(?i)^(?:el\s+)?(?:campo|cuadro|caja)(?:\s+(?:de|del))?\s+"#, .textField),
-            (#"(?i)^(?:la\s+)?opci[oó]n(?:\s+(?:de|del))?\s+"#, .menuItem),
-            (#"(?i)^(?:el\s+)?men[uú](?:\s+(?:de|del))?\s+"#, .menuItem),
-            (#"(?i)^(?:el\s+)?(?:control|elemento|icono|[ií]cono)(?:\s+(?:de|del))?\s+"#, .any),
-            (#"(?i)^(?:the\s+)?button(?:\s+(?:labeled|named))?\s+"#, .button),
-            (#"(?i)^(?:the\s+)?key\s+"#, .button),
-            (#"(?i)^(?:the\s+)?(?:number|digit)\s+"#, .button),
-            (#"(?i)^(?:the\s+)?tab\s+"#, .tab),
-            (#"(?i)^(?:the\s+)?link\s+"#, .link),
-            (#"(?i)^(?:the\s+)?(?:checkbox|check\s+box)\s+"#, .checkbox),
-            (#"(?i)^(?:the\s+)?(?:text\s+field|field|box|input)\s+"#, .textField),
-            (#"(?i)^(?:the\s+)?(?:option|menu\s+item|menu)\s+"#, .menuItem),
-            (#"(?i)^(?:the\s+)?(?:control|element|icon)\s+"#, .any)
-        ]
-
         var matchedHintPrefix = false
-        for (pattern, candidateHint) in hintPrefixes {
-            if let range = text.range(of: pattern, options: .regularExpression) {
+        for (regex, candidateHint) in hintPrefixes {
+            if let range = IntentRegex.firstRange(regex, in: text) {
                 let remainder = String(text[range.upperBound...]).trimmingCharacters(in: outerTrimSet)
                 if !remainder.isEmpty {
                     text = remainder
@@ -735,20 +853,10 @@ public enum DesktopRequest: Equatable, Sendable {
         }
 
         if !matchedHintPrefix {
-            let englishHintSuffixes: [(String, ControlHint)] = [
-                (#"(?i)\s+button$"#, .button),
-                (#"(?i)\s+key$"#, .button),
-                (#"(?i)\s+tab$"#, .tab),
-                (#"(?i)\s+link$"#, .link),
-                (#"(?i)\s+(?:checkbox|check\s+box)$"#, .checkbox),
-                (#"(?i)\s+(?:text\s+field|field)$"#, .textField),
-                (#"(?i)\s+(?:option|menu\s+item)$"#, .menuItem),
-                (#"(?i)\s+icon$"#, .any)
-            ]
-            for (pattern, candidateHint) in englishHintSuffixes {
-                if let range = text.range(of: pattern, options: .regularExpression) {
+            for (regex, candidateHint) in englishHintSuffixes {
+                if let range = IntentRegex.firstRange(regex, in: text) {
                     var remainder = String(text[..<range.lowerBound]).trimmingCharacters(in: outerTrimSet)
-                    if let theRange = remainder.range(of: #"(?i)^the\s+"#, options: .regularExpression) {
+                    if let theRange = IntentRegex.firstRange(englishArticleRegex, in: remainder) {
                         let withoutThe = String(remainder[theRange.upperBound...]).trimmingCharacters(in: outerTrimSet)
                         if !withoutThe.isEmpty {
                             remainder = withoutThe
@@ -766,10 +874,7 @@ public enum DesktopRequest: Equatable, Sendable {
         }
 
         text = stripMatchingOuterQuotes(text).trimmingCharacters(in: outerTrimSet)
-        if let articleRange = text.range(
-            of: #"(?i)^(?:el|la|the)\s+(?=(?:\d{1,3}|cero|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|zero|one|two|three|four|five|six|seven|eight|nine)$)"#,
-            options: .regularExpression
-        ) {
+        if let articleRange = IntentRegex.firstRange(numericArticleRegex, in: text) {
             text = String(text[articleRange.upperBound...]).trimmingCharacters(in: outerTrimSet)
         }
         guard !text.isEmpty, text.count <= 90 else { return nil }
@@ -782,12 +887,12 @@ public enum DesktopRequest: Equatable, Sendable {
 
         // Reject positional/ordinal descriptions like "the first link" or "el primer enlace"
         // which need visual reasoning rather than AX name lookup.
-        if foldedTarget.range(of: #"^(?:el|la|un|una|ese|esa|este|esta|the|a|an|that|this)?\s*(?:primer|primero|primera|segundo|segunda|tercer|tercero|tercera|cuarto|cuarta|ultimo|ultima|first|second|third|fourth|last)\b"#, options: .regularExpression) != nil {
+        if IntentRegex.matches(positionalTargetRegex, in: foldedTarget) {
             return nil
         }
 
         // Reject app-qualified requests like "Save in Safari" or "Guardar en Safari" so the visual model handles app switching.
-        if foldedTarget.range(of: #"\b(?:en|in)\s+(?:safari|chrome|firefox|brave|arc|aside|finder|slack|discord|mail|correo|notas|notes|spotify|terminal|ajustes|settings|otra\s+ventana|another\s+window|other\s+window|la\s+otra\s+pantalla|the\s+other\s+screen)$"#, options: .regularExpression) != nil {
+        if IntentRegex.matches(appQualifiedTargetRegex, in: foldedTarget) {
             return nil
         }
 
@@ -803,10 +908,14 @@ public enum DesktopRequest: Equatable, Sendable {
     }
 
     private static func containsWholeTerm(in foldedText: String, terms: [String]) -> Bool {
-        let padded = " " + foldedText + " "
         for term in terms {
-            if padded.contains(" " + term + " ") {
-                return true
+            var start = foldedText.startIndex
+            while let match = foldedText.range(of: term, range: start..<foldedText.endIndex) {
+                let beginsWord = match.lowerBound == foldedText.startIndex || foldedText[foldedText.index(before: match.lowerBound)] == " "
+                let endsWord = match.upperBound == foldedText.endIndex || foldedText[match.upperBound] == " "
+                if beginsWord && endsWord { return true }
+                // A partial match must not mask a later whole-word match.
+                start = foldedText.index(after: match.lowerBound)
             }
         }
         return false

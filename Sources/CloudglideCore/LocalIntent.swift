@@ -51,14 +51,23 @@ public enum LocalIntent: Equatable, Sendable {
         "chatgpt", "zoom", "vscode", "cursor", "xcode"
     ]
 
+    private static let locatePointerPhrases: Set<String> = ["señala el cursor", "dónde está el cursor", "donde esta el cursor", "where is my cursor", "muestra el cursor"]
+    private static let inspectDesktopPhrases: Set<String> = ["comprobar permisos", "comprueba los permisos", "check permissions"]
+    private static let queryTrimSet = CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":,"))
+
+    private static let youtubeTokenRegex: NSRegularExpression = IntentRegex.compile(youtubeTokenPattern, options: .caseInsensitive)
+    private static let genericLaunchRegex: NSRegularExpression = IntentRegex.compile(#"^"# + genericLaunchVerbPattern + #"\s+"#, options: .caseInsensitive)
+    // Allow decomposed letters, but not combining marks attached to separators.
+    private static let appNameRegex: NSRegularExpression = IntentRegex.compile(#"^[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}]|[ +_\-.'’&](?!\p{M})){0,127}$"#)
+
     public static func parse(_ input: String) -> Self? {
         guard let text = normalizedEligibleText(input) else { return nil }
 
         let lower = text.lowercased()
-        if ["señala el cursor", "dónde está el cursor", "donde esta el cursor", "where is my cursor", "muestra el cursor"].contains(lower) {
+        if locatePointerPhrases.contains(lower) {
             return .locatePointer
         }
-        if ["comprobar permisos", "comprueba los permisos", "check permissions"].contains(lower) {
+        if inspectDesktopPhrases.contains(lower) {
             return .inspectDesktop
         }
 
@@ -69,13 +78,13 @@ public enum LocalIntent: Equatable, Sendable {
         // If the utterance mentions YouTube but did not match a safe YouTube open/search intent
         // (for example "abre YouTube Studio", "abre YouTube en Safari", or a multi-step task),
         // never fall through to generic app launch.
-        if text.range(of: youtubeTokenPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+        if IntentRegex.matches(youtubeTokenRegex, in: text) {
             return nil
         }
 
-        if let head = capturePrefix(#"^"# + genericLaunchVerbPattern + #"\s+"#, in: text) {
-            let name = String(text.dropFirst(head.count)).trimmingCharacters(in: .whitespaces)
-            if name.range(of: #"^[\p{L}\p{N}][\p{L}\p{N}\p{M} +_\-.'’&]{0,127}$"#, options: .regularExpression) != nil,
+        if let head = IntentRegex.firstRange(genericLaunchRegex, in: text) {
+            let name = String(text.dropFirst(text[head].count)).trimmingCharacters(in: .whitespaces)
+            if IntentRegex.matches(appNameRegex, in: name),
                !name.contains(".."),
                !name.contains("&&") {
                 let normalized = name.lowercased().replacingOccurrences(of: " ", with: "")
@@ -100,6 +109,11 @@ public enum LocalIntent: Equatable, Sendable {
         return parsed.requiresVisualContinuation && !parsed.query.isEmpty
     }
 
+    private static let negatedOrDeferredRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:no|nunca|jam[aá]s|si|cuando|luego|despu[eé]s|m[aá]s\s+tarde|antes|don['’]t|do\s+not|never|if|when|then|later|after|before)\s+"#)
+    private static let whitespaceRegex: NSRegularExpression = IntentRegex.compile(#"\s+"#)
+    private static let politePrefixRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:(?:hey|ey|oye|eh|mira|hola|buenas|cloudglide|por\s+favor|porfa|please|disculpa|perdona|a\s+ver|bueno|vale|ok|okay)[,¿¡!?\s]+)+"#)
+    private static let trailingPoliteRegex: NSRegularExpression = IntentRegex.compile(#"(?i)[,\s]+(?:por\s+favor|porfa|please)$"#)
+
     private static func normalizedEligibleText(_ input: String) -> String? {
         guard !input.isEmpty, input.count < 256, !input.contains(where: \.isNewline) else { return nil }
 
@@ -107,10 +121,7 @@ public enum LocalIntent: Equatable, Sendable {
         guard !text.isEmpty, text.count < 256 else { return nil }
 
         // Never capture negated, conditional, or deferred instructions as immediate local intents.
-        if text.range(
-            of: #"(?i)^(?:no|nunca|jam[aá]s|si|cuando|luego|despu[eé]s|m[aá]s\s+tarde|antes|don['’]t|do\s+not|never|if|when|then|later|after|before)\s+"#,
-            options: .regularExpression
-        ) != nil {
+        if IntentRegex.matches(negatedOrDeferredRegex, in: text) {
             return nil
         }
         return text
@@ -118,101 +129,94 @@ public enum LocalIntent: Equatable, Sendable {
 
     private static func normalizeUtterance(_ input: String) -> String {
         var text = input.trimmingCharacters(in: outerTrimSet)
-        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
         // Strip repeated spoken wake words, greetings, and polite wrappers.
-        text = text.replacingOccurrences(
-            of: #"(?i)^(?:(?:hey|ey|oye|eh|mira|hola|buenas|cloudglide|por\s+favor|porfa|please|disculpa|perdona|a\s+ver|bueno|vale|ok|okay)[,¿¡!?\s]+)+"#,
-            with: "",
-            options: .regularExpression
-        )
-        text = text.replacingOccurrences(
-            of: #"(?i)[,\s]+(?:por\s+favor|porfa|please)$"#,
-            with: "",
-            options: .regularExpression
-        )
+        text = IntentRegex.replacing(politePrefixRegex, in: text, with: "")
+        text = IntentRegex.replacing(trailingPoliteRegex, in: text, with: "")
         text = text.trimmingCharacters(in: outerTrimSet)
-        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
         return text
     }
 
-    private static func capturePrefix(_ pattern: String, in text: String) -> String? {
-        guard let match = text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else { return nil }
-        return String(text[match])
-    }
+    private static let playbackVerbRegex: NSRegularExpression = IntentRegex.compile(#"\b(?:"# + playbackVerbCorePattern + #")\b"#, options: .caseInsensitive)
+    private static let searchYouTubeRegex: NSRegularExpression = IntentRegex.compile(#"^"# + searchYouTubeVerbPattern + #"\s+(?:en|on)\s+"# + youtubeTargetPattern, options: .caseInsensitive)
+    private static let openYouTubeRegex: NSRegularExpression = IntentRegex.compile(#"^"# + openYouTubeVerbPattern + #"\s+"# + youtubeTargetPattern, options: .caseInsensitive)
+    private static let genericBrowserRegex: NSRegularExpression = IntentRegex.compile(#"^(?i)"# + browserGenericPhrasePattern + #"$"#)
+    private static let genericBrowserPrefixRegex: NSRegularExpression = IntentRegex.compile(#"^"# + browserGenericPhrasePattern + #"\b"#, options: .caseInsensitive)
+    private static let searchClauseRegex: NSRegularExpression = IntentRegex.compile(#"^(?:(?:,\s*)?(?:(?:y|and|para)\s+)|,\s*)?(?:(?:me\s+)?(?:puedes|podr[ií]as)\s+)?(?:"# + clauseOpenVerbCorePattern + #"|"# + explicitSearchVerbCorePattern + #"|"# + playbackVerbCorePattern + #")\s+"#, options: .caseInsensitive)
+    private static let clauseOpenVerbRegex: NSRegularExpression = IntentRegex.compile(#"\b(?:"# + clauseOpenVerbCorePattern + #")\b"#)
+    private static let searchVerbRegex: NSRegularExpression = IntentRegex.compile(#"^"# + searchYouTubeVerbPattern + #"\s+"#, options: .caseInsensitive)
+    private static let youtubeSuffixRegex: NSRegularExpression = IntentRegex.compile(#"\s+(?:en|on)\s+"# + youtubeTargetPattern + #"(?:\s+"# + browserGenericPhrasePattern + #")?$"#, options: .caseInsensitive)
 
     private static func isPlaybackVerbPrefix(_ prefix: String) -> Bool {
-        prefix.range(
-            of: #"\b(?:"# + playbackVerbCorePattern + #")\b"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) != nil
+        IntentRegex.matches(playbackVerbRegex, in: prefix)
     }
 
     private static func parseYouTube(_ text: String) -> ParsedYouTubeIntent? {
         // Shape 1: "busca en YouTube <query>" / "búscame en YouTube: <query>" / "ponme en YouTube <query>"
-        if let head = capturePrefix(#"^"# + searchYouTubeVerbPattern + #"\s+(?:en|on)\s+"# + youtubeTargetPattern, in: text) {
-            let tail = String(text.dropFirst(head.count))
-                .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":,")))
+        if let head = IntentRegex.firstRange(searchYouTubeRegex, in: text) {
+            let tail = String(text.dropFirst(text[head].count))
+                .trimmingCharacters(in: queryTrimSet)
             guard let query = validatedYouTubeQuery(tail) else { return nil }
-            return ParsedYouTubeIntent(query: query, requiresVisualContinuation: isPlaybackVerbPrefix(head))
+            return ParsedYouTubeIntent(query: query, requiresVisualContinuation: isPlaybackVerbPrefix(String(text[head])))
         }
 
         // Shape 2: "abre YouTube [en el navegador] [y busca/pon <query>]"
-        if let head = capturePrefix(#"^"# + openYouTubeVerbPattern + #"\s+"# + youtubeTargetPattern, in: text) {
-            var tail = String(text.dropFirst(head.count)).trimmingCharacters(in: .whitespaces)
+        if let head = IntentRegex.firstRange(openYouTubeRegex, in: text) {
+            var tail = String(text.dropFirst(text[head].count)).trimmingCharacters(in: .whitespaces)
             if tail.isEmpty {
                 return ParsedYouTubeIntent(query: "", requiresVisualContinuation: false)
             }
-            if tail.range(of: #"^(?i)"# + browserGenericPhrasePattern + #"$"#, options: .regularExpression) != nil {
+            if IntentRegex.matches(genericBrowserRegex, in: tail) {
                 return ParsedYouTubeIntent(query: "", requiresVisualContinuation: false)
             }
-            if let genericBrowser = capturePrefix(#"^"# + browserGenericPhrasePattern + #"\b"#, in: tail) {
-                tail = String(tail.dropFirst(genericBrowser.count)).trimmingCharacters(in: .whitespaces)
+            if let genericBrowser = IntentRegex.firstRange(genericBrowserPrefixRegex, in: tail) {
+                tail = String(tail.dropFirst(tail[genericBrowser].count)).trimmingCharacters(in: .whitespaces)
                 if tail.isEmpty {
                     return ParsedYouTubeIntent(query: "", requiresVisualContinuation: false)
                 }
             }
 
-            let searchClausePattern = #"^(?:(?:,\s*)?(?:(?:y|and|para)\s+)|,\s*)?(?:(?:me\s+)?(?:puedes|podr[ií]as)\s+)?(?:"# + clauseOpenVerbCorePattern + #"|"# + explicitSearchVerbCorePattern + #"|"# + playbackVerbCorePattern + #")\s+"#
-            guard let prefix = tail.range(of: searchClausePattern, options: [.regularExpression, .caseInsensitive]) else {
+            guard let prefix = IntentRegex.firstRange(searchClauseRegex, in: tail) else {
                 return nil
             }
             let clausePrefix = String(tail[prefix])
-            let usedOpenVerb = clausePrefix.lowercased().range(of: #"\b(?:"# + clauseOpenVerbCorePattern + #")\b"#, options: .regularExpression) != nil
+            let usedOpenVerb = IntentRegex.matches(clauseOpenVerbRegex, in: clausePrefix.lowercased())
             let rawQuery = String(tail[prefix.upperBound...])
             guard let query = validatedYouTubeQuery(rawQuery, disallowAppName: usedOpenVerb) else { return nil }
             return ParsedYouTubeIntent(query: query, requiresVisualContinuation: isPlaybackVerbPrefix(clausePrefix))
         }
 
         // Shape 3: "busca <query> en YouTube" / "ponme <query> en YouTube"
-        if let start = capturePrefix(#"^"# + searchYouTubeVerbPattern + #"\s+"#, in: text),
-           let endRange = text.range(
-               of: #"\s+(?:en|on)\s+"# + youtubeTargetPattern + #"(?:\s+"# + browserGenericPhrasePattern + #")?$"#,
-               options: [.regularExpression, .caseInsensitive]
-           ),
-           start.count < text.distance(from: text.startIndex, to: endRange.lowerBound) {
-            let queryStart = text.index(text.startIndex, offsetBy: start.count)
+        if let start = IntentRegex.firstRange(searchVerbRegex, in: text),
+           let endRange = IntentRegex.firstRange(youtubeSuffixRegex, in: text),
+           text[start].count < text.distance(from: text.startIndex, to: endRange.lowerBound) {
+            let queryStart = text.index(text.startIndex, offsetBy: text[start].count)
             let rawQuery = String(text[queryStart..<endRange.lowerBound])
             guard let query = validatedYouTubeQuery(rawQuery) else { return nil }
-            return ParsedYouTubeIntent(query: query, requiresVisualContinuation: isPlaybackVerbPrefix(start))
+            return ParsedYouTubeIntent(query: query, requiresVisualContinuation: isPlaybackVerbPrefix(String(text[start])))
         }
 
         return nil
     }
 
+    private static let trailingQueryPoliteRegex: NSRegularExpression = IntentRegex.compile(#"(?i)[,\s]+(?:por\s+favor|porfa)$"#)
+    private static let unsafeQueryRegex: NSRegularExpression = IntentRegex.compile(#"(?:;|&&|\|\||\||`|\$|[\r\n<>])"#)
+    private static let browserTargetRegex: NSRegularExpression = IntentRegex.compile(#"(?:^|\s)"# + #"en\s+(?:safari|chrome|google\s+chrome|firefox|brave|arc|edge|opera|vivaldi|zen|aside|helium|inc[oó]gnito|modo\s+inc[oó]gnito|ventana\s+privada|otra\s+ventana|una\s+ventana\s+nueva|otra\s+pesta[ñn]a)"# + #"(?:\s|$)"#)
+    private static let followUpRegex: NSRegularExpression = IntentRegex.compile(#"(?:,|\s+y)\s+(?:luego|despu[eé]s|entonces)\s+"#)
+    private static let leadingCommandRegex: NSRegularExpression = IntentRegex.compile(#"^(?:reproduce|reproducir|dale\s+play|haz\s+clic|clickea|clica|pulsa|presiona|suscr[ií]be(?:te)?|dale\s+(?:like|me\s+gusta)|sube\s+(?:el\s+volumen|un\s+v[ií]deo)|baja\s+el\s+volumen|copia\s+el\s+enlace|cambia\s+de\s+cuenta|inicia\s+sesi[oó]n|cierra\s+sesi[oó]n)\b"#)
+    private static let secondaryActionRegex: NSRegularExpression = IntentRegex.compile(#"(?:,|\s+y)\s+(?:(?:luego|despu[eé]s|entonces|ahora)\s+)?(?:reproduce|reproducir|dale\s+play|pon(?:lo|la|me)?\s+(?:el\s+primer|en\s+pantalla)|abre\s+(?:el\s+primer|la\s+primera|el\s+segundo|el\s+tercer|el\s+v[ií]deo|spotify|safari|chrome|firefox|notas|slack|correo|mail|terminal|finder|ajustes)|haz\s+clic|clickea|clica|pulsa|presiona|escribe|suscr[ií]be(?:te)?|dale\s+(?:like|me\s+gusta)|comenta|descarga|sube\s+(?:el\s+volumen|un\s+v[ií]deo)|baja\s+el\s+volumen|silencia|pausa|cierra|minimiza|copia\s+el\s+enlace|env[ií]a|manda|comparte|cambia\s+de\s+cuenta|inicia\s+sesi[oó]n|cierra\s+sesi[oó]n)\b"#)
+
     private static func validatedYouTubeQuery(_ raw: String, disallowAppName: Bool = false) -> String? {
         var query = raw.trimmingCharacters(in: outerTrimSet)
-        query = query.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        query = query.replacingOccurrences(
-            of: #"(?i)[,\s]+(?:por\s+favor|porfa)$"#,
-            with: "",
-            options: .regularExpression
-        ).trimmingCharacters(in: outerTrimSet)
+        query = IntentRegex.replacing(whitespaceRegex, in: query, with: " ")
+        query = IntentRegex.replacing(trailingQueryPoliteRegex, in: query, with: "").trimmingCharacters(in: outerTrimSet)
 
         guard !query.isEmpty, query.count <= 160 else { return nil }
         guard query.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
 
         // Reject shell/command injection tokens (keep single "&" and "+" for queries like "R&B" or "a+b & c").
-        if query.range(of: #"(?:;|&&|\|\||\||`|\$|[\r\n<>])"#, options: .regularExpression) != nil {
+        if IntentRegex.matches(unsafeQueryRegex, in: query) {
             return nil
         }
 
@@ -225,24 +229,18 @@ public enum LocalIntent: Equatable, Sendable {
         }
 
         // Reject requests specifying a particular browser, private window, or new window/tab mode.
-        let browserTargetPattern = #"en\s+(?:safari|chrome|google\s+chrome|firefox|brave|arc|edge|opera|vivaldi|zen|aside|helium|inc[oó]gnito|modo\s+inc[oó]gnito|ventana\s+privada|otra\s+ventana|una\s+ventana\s+nueva|otra\s+pesta[ñn]a)"#
-        if lower.range(of: #"(?:^|\s)"# + browserTargetPattern + #"(?:\s|$)"#, options: .regularExpression) != nil {
+        if IntentRegex.matches(browserTargetRegex, in: lower) {
             return nil
         }
 
         // Reject multi-step or non-search follow-up instructions embedded in the query.
-        if lower.range(
-            of: #"(?:,|\s+y)\s+(?:luego|despu[eé]s|entonces)\s+"#,
-            options: .regularExpression
-        ) != nil {
+        if IntentRegex.matches(followUpRegex, in: lower) {
             return nil
         }
-        let leadingCommandPattern = #"^(?:reproduce|reproducir|dale\s+play|haz\s+clic|clickea|clica|pulsa|presiona|suscr[ií]be(?:te)?|dale\s+(?:like|me\s+gusta)|sube\s+(?:el\s+volumen|un\s+v[ií]deo)|baja\s+el\s+volumen|copia\s+el\s+enlace|cambia\s+de\s+cuenta|inicia\s+sesi[oó]n|cierra\s+sesi[oó]n)\b"#
-        if lower.range(of: leadingCommandPattern, options: .regularExpression) != nil {
+        if IntentRegex.matches(leadingCommandRegex, in: lower) {
             return nil
         }
-        let secondaryActionPattern = #"(?:,|\s+y)\s+(?:(?:luego|despu[eé]s|entonces|ahora)\s+)?(?:reproduce|reproducir|dale\s+play|pon(?:lo|la|me)?\s+(?:el\s+primer|en\s+pantalla)|abre\s+(?:el\s+primer|la\s+primera|el\s+segundo|el\s+tercer|el\s+v[ií]deo|spotify|safari|chrome|firefox|notas|slack|correo|mail|terminal|finder|ajustes)|haz\s+clic|clickea|clica|pulsa|presiona|escribe|suscr[ií]be(?:te)?|dale\s+(?:like|me\s+gusta)|comenta|descarga|sube\s+(?:el\s+volumen|un\s+v[ií]deo)|baja\s+el\s+volumen|silencia|pausa|cierra|minimiza|copia\s+el\s+enlace|env[ií]a|manda|comparte|cambia\s+de\s+cuenta|inicia\s+sesi[oó]n|cierra\s+sesi[oó]n)\b"#
-        if lower.range(of: secondaryActionPattern, options: .regularExpression) != nil {
+        if IntentRegex.matches(secondaryActionRegex, in: lower) {
             return nil
         }
 

@@ -7,7 +7,8 @@ import Foundation
 
 // Replays synthesized speech through the production voice detector and local recognizer,
 // then measures the preparation steps the speculation controller can request on this Mac.
-// Usage: cloudglide-speculation-bench [--json out.json] [--runs N] [--measure-launch [--launch-runs N]] [--launch-only]
+// Usage: cloudglide-speculation-bench --microbench (no speech model required)
+//        cloudglide-speculation-bench [--json out.json] [--runs N] [--measure-launch [--launch-runs N]] [--launch-only]
 // --measure-launch briefly opens Chess, Dictionary and Font Book; instances already running are left alone.
 
 struct Scenario {
@@ -327,6 +328,11 @@ func main() async throws {
     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: scratch) }
 
+    if CommandLine.arguments.contains("--microbench") {
+        try await Microbench.run(texts: corpus.map(\.text), scratch: scratch)
+        return
+    }
+
     let stt = CohereSTTProvider()
     guard await stt.isAvailable() else { print("Local voice model missing"); exit(2) }
     let backend = try await stt.prepare()
@@ -409,3 +415,239 @@ func main() async throws {
 }
 
 try await main()
+
+// MARK: - Core latency (no model, network, application launches or real input)
+
+private enum Microbench {
+    static func run(texts: [String], scratch: URL) async throws {
+        let commands = texts + [
+            "Open Ghostty", "Abre la consola", "Open iTerm 2", "Open Cursor", "Open VS Code",
+            "Launch Antigravity", "Open Arc", "Abre Chat GPT", "Open Claude", "Abre Figma",
+            "Open Linear", "Open Notion", "Open Xcode", "Abre Google Docs", "Open Google Drive",
+            "No abras Safari", "Don't open Mail", "When ready open Notes", "Open Slack, forget it",
+            "Open Arc, actually open Chrome", "Where is my cursor?", "Check permissions",
+            "Pulsa el botón 7", "Click the Save button", "Copy", "Type Hello and send it"
+        ]
+        let predictor = SpeculativeIntentPredictor()
+        print("Core latency | \(commands.count) English and Spanish commands | warm averages")
+        calls("SpeculativeIntentPredictor.predict", commands) { predictor.predict($0) != nil }
+        calls("LocalIntent.parse", commands) { LocalIntent.parse($0) != nil }
+        calls("DesktopRequest.parse", commands) { DesktopRequest.parse($0) != nil }
+        let short = #"{"statusLabel":"Opening Notes","actions":[{"kind":"openApp","appName":"Notes","reason":"Open the notes window"}],"spokenReply":"","needsVerification":true,"done":false}"#
+        for json in [drawing(), short] {
+            for width in [8, 32] { try stream(json, width: width) }
+        }
+        try await database(path: scratch.appendingPathComponent("latency.sqlite3").path)
+        calls("MemoryStore.containsLikelySecret (benign)", commands) { MemoryStore.containsLikelySecret($0) != nil }
+        try await turns()
+    }
+
+    private static func calls(_ name: String, _ texts: [String], _ test: (String) -> Bool) {
+        let rounds = 1_000
+        var hits = 0
+        for text in texts where test(text) { hits += 1 }
+        let start = MonotonicClock.nowMs()
+        for _ in 0..<rounds {
+            for text in texts where test(text) { hits += 1 }
+        }
+        let micros = (MonotonicClock.nowMs() - start) * 1_000 / Double(rounds * texts.count)
+        print("\(name)  \(number(micros)) µs/call  (\(hits / (rounds + 1)) matches/corpus)")
+    }
+
+    private static func number(_ value: Double) -> String { String(format: "%.3f", value) }
+
+    // 25 strokes of 27 three-digit point pairs give the baseline's 12,441 bytes.
+    private static func drawing() -> String {
+        let strokes = (0..<25).map { row in
+            let points = (0..<27).map { column in
+                #"{"x":\#(100 + column * 10),"y":\#(100 + row * 24 + column % 5)}"#
+            }
+            return "[" + points.joined(separator: ",") + "]"
+        }
+        return """
+        {"actions":[{"kind":"drawPath","strokes":[\(strokes.joined(separator: ","))],"reason":"Draw the rows"}],
+         "annotations":[{"kind":"targetRing","point":{"x":100,"y":100}}],"statusLabel":"Drawing rows",
+         "spokenReply":"","memoryUpdates":[],"needsVerification":true,"done":false}
+        """
+    }
+
+    private static func stream(_ json: String, width: Int) throws {
+        // Both fixtures are ASCII. Chunking and parity checks are outside the timed loop.
+        let bytes = Array(json.utf8)
+        let deltas = stride(from: 0, to: bytes.count, by: width).map {
+            String(decoding: bytes[$0..<min($0 + width, bytes.count)], as: UTF8.self)
+        }
+        let full = try DecisionPrompt.parseDecision(from: json)
+        var parser = StreamingDecisionParser()
+        let chunks = deltas.flatMap { parser.feed($0) }
+        var actions = 0, annotations = 0, labels = 0
+        for chunk in chunks {
+            switch chunk {
+            case .action(let action, let index):
+                guard index == actions, index < full.actions.count,
+                      try fields(action) == fields(full.actions[index]) else { throw mismatch("action \(index)") }
+                actions += 1
+            case .annotation(let annotation, let index):
+                guard index == annotations, index < full.annotations.count,
+                      try fields(annotation) == fields(full.annotations[index]) else { throw mismatch("annotation \(index)") }
+                annotations += 1
+            case .statusLabel(let text):
+                guard text == full.statusLabel else { throw mismatch("status label") }
+                labels += 1
+            }
+        }
+        guard actions == full.actions.count, annotations == full.annotations.count, labels == 1 else {
+            throw mismatch("chunk counts")
+        }
+        let rounds = bytes.count > 1_000 ? 100 : 2_000
+        var emitted = 0
+        let start = MonotonicClock.nowMs()
+        for _ in 0..<rounds {
+            var parser = StreamingDecisionParser()
+            for delta in deltas { emitted += parser.feed(delta).count }
+        }
+        let ms = (MonotonicClock.nowMs() - start) / Double(rounds)
+        guard emitted == chunks.count * rounds else { throw mismatch("repeat count") }
+        print("StreamingDecisionParser.feed  \(bytes.count) B / \(width) B (\(deltas.count) deltas)  "
+            + "\(number(ms)) ms/stream  \(number(ms * 1_000 / Double(deltas.count))) µs/delta  "
+            + "\(number(Double(bytes.count) / (ms * 1_000))) MB/s  parity OK")
+    }
+
+    // Parsing generates a different UUID for each action and annotation.
+    private static func fields<T: Encodable>(_ value: T) throws -> NSDictionary {
+        let data = try JSONEncoder().encode(value)
+        var object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        object?["id"] = nil
+        guard let object else { throw mismatch("expected object") }
+        return object as NSDictionary
+    }
+
+    private static func mismatch(_ detail: String) -> ProviderError {
+        .invalidResponse("Microbench verification failed for \(detail)")
+    }
+
+    private static func database(path: String) async throws {
+        let store = try MemoryStore(databasePath: path)
+        var settings: [String] = []
+        for key in ["journal_mode", "synchronous", "temp_store", "cache_size", "mmap_size", "foreign_keys", "busy_timeout"] {
+            settings.append("\(key)=\(try await store.pragmaValue(key))")
+        }
+        print("SQLite on disk | " + settings.joined(separator: " "))
+        let task = try await store.createTask(title: "Draft project report")
+        let scopes: [MemoryScope] = [.preference, .global, .task(task.id)]
+        try await operations("upsertNote") { index in
+            let note = try await store.upsertNote(
+                scope: scopes[index % scopes.count], key: "report-\(index % 24)",
+                content: "Use the latest draft of section \(index % 24), revision \(index)."
+            )
+            return note.content.utf8.count
+        }
+        try await operations("appendHistory") { index in
+            try await store.appendHistory(taskID: task.id, role: "user", text: "Check the report for revision \(index)")
+            return 1
+        }
+        try await operations("renderContextBlock (24 notes + FTS hint)") { _ in
+            try await store.renderContextBlock(forTaskID: task.id, queryHint: "draft").utf8.count
+        }
+        try await operations("searchNotes (FTS5)") { _ in
+            try await store.searchNotes(query: "section").count
+        }
+    }
+
+    private static func operations(_ name: String, _ operation: (Int) async throws -> Int) async throws {
+        let rounds = 1_000
+        for i in 0..<24 { _ = try await operation(i) }
+        var total = 0
+        let start = MonotonicClock.nowMs()
+        for i in 0..<rounds { total += try await operation(i) }
+        let us = (MonotonicClock.nowMs() - start) * 1_000 / Double(rounds)
+        guard total > 0 else { throw mismatch(name) }
+        print("MemoryStore.\(name)  \(number(us)) µs/op")
+    }
+
+    private static func turns() async throws {
+        func measure(overlap: Bool) async throws -> (start: Double, cached: Double) {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let stub = TurnProbe()
+            let engine = TurnEngine(provider: stub, screen: stub, desktop: stub, memory: store)
+            let start = MonotonicClock.nowMs()
+            if overlap {
+                // Wait only until the simulated synchronous DB operation owns the actor.
+                await withCheckedContinuation { ready in
+                    Task { await store.simulateBusyDatabase(ready: ready) }
+                }
+            } else {
+                await store.simulateBusyDatabase(ready: nil)
+            }
+            let result = await engine.submitInstruction("Show and clear the target")
+            let times = await stub.decisions
+            let reads = await store.readCounts()
+            guard result.succeeded, times.count == 3, reads.context == 1, reads.history == 1 else {
+                throw mismatch("three decisions, one history and one context read")
+            }
+            return (times[0] - start, (times[2] - times[0]) / 2)
+        }
+        var sequential = [Double](), parallel = [Double](), cached = [Double]()
+        for _ in 0..<5 {
+            sequential.append(try await measure(overlap: false).start)
+            let result = try await measure(overlap: true)
+            parallel.append(result.start)
+            cached.append(result.cached)
+        }
+        print("TurnEngine to first decision (median, 40 ms capture + 40 ms simulated busy store)  "
+            + "\(number(percentile(sequential, 0.5))) ms sequential  \(number(percentile(parallel, 0.5))) ms overlapped")
+        print("TurnEngine cached step (instant frames)  \(number(percentile(cached, 0.5))) ms/step  "
+            + "3 decisions, 1 context read, 1 history read")
+    }
+}
+
+private extension MemoryStore {
+    // Deliberately synchronous to model a busy SQLite connection. Suspending
+    // here would let the turn re-enter the actor and bypass the simulated work.
+    func simulateBusyDatabase(ready: CheckedContinuation<Void, Never>?) {
+        ready?.resume()
+        Thread.sleep(forTimeInterval: 0.040)
+    }
+}
+
+private actor TurnProbe: ModelProvider, ScreenCaptureProvider, DesktopToolExecutor {
+    private(set) var decisions: [Double] = []
+    private let display = DisplayDescriptor(
+        displayID: 1, cgBounds: Rect2D(x: 0, y: 0, width: 1440, height: 900), scaleFactor: 2, isPrimary: true
+    )
+    nonisolated let capabilities = ProviderCapabilities(
+        providerID: "bench", displayName: "Bench", authMode: .testDouble, streamingAudioInput: false,
+        streamingAudioOutput: false, streamingVideoInput: false, supportsImages: true, supportsTools: true,
+        supportsStructuredOutput: true, supportsCancellation: true, recommendedPipeline: .cascadedBatch,
+        defaultModel: "bench", availableModels: ["bench"], notes: ""
+    )
+    func healthCheck() -> ProviderHealth {
+        ProviderHealth(providerID: "bench", available: true, reason: "", capabilities: capabilities)
+    }
+    func decide(context: TurnContext) -> ModelDecision {
+        decisions.append(MonotonicClock.nowMs())
+        switch context.stepIndex {
+        case 0:
+            let ring = ScreenAnnotation(kind: .targetRing, point: Point2D(x: 40, y: 50))
+            return ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .annotate, annotation: ring)])
+        case 1:
+            return ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .clearAnnotations)])
+        default:
+            return ModelDecision(spokenReply: "", done: true)
+        }
+    }
+    func latestFrame() async throws -> ScreenFrame {
+        try await Task.sleep(for: .milliseconds(40))
+        return captureFreshFrame()
+    }
+    func captureFreshFrame() -> ScreenFrame {
+        ScreenFrame(sequence: UInt64(decisions.count + 1), monotonicMs: MonotonicClock.nowMs(),
+                    display: display, imageWidth: 1440, imageHeight: 900,
+                    jpegData: Data(), perceptualHash: 0, frontmostApp: "Notes")
+    }
+    func currentDisplayTopology() -> [DisplayDescriptor] { [display] }
+    func execute(action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) throws -> ActionOutcome {
+        throw ProviderError.invalidResponse("Unexpected desktop action in latency benchmark")
+    }
+    func releaseAllHeldInputs() {}
+}
