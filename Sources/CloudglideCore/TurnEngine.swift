@@ -2,15 +2,31 @@ import Foundation
 
 // MARK: - Decoupled Service Protocols
 
+public enum StreamingDecisionChunk: Sendable {
+    case action(DesktopAction, index: Int)
+    case annotation(ScreenAnnotation, index: Int)
+    case statusLabel(String)
+}
+
 public protocol ModelProvider: Sendable {
     var capabilities: ProviderCapabilities { get }
     func healthCheck() async -> ProviderHealth
     func decide(context: TurnContext) async throws -> ModelDecision
+    func decideStreaming(
+        context: TurnContext,
+        onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void
+    ) async throws -> ModelDecision
     func warmUp() async
     func shutdown() async
 }
 
 public extension ModelProvider {
+    func decideStreaming(
+        context: TurnContext,
+        onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void
+    ) async throws -> ModelDecision {
+        try await decide(context: context)
+    }
     func warmUp() async {}
     func shutdown() async {}
 }
@@ -600,13 +616,42 @@ public actor TurnEngine {
                 cancelledTurns += 1
                 return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
             }
-            // 2. Decide next step with active ModelProvider
+            // 2. Decide next step with active ModelProvider (with real-time incremental action & annotation streaming)
+            let displays = await screen.currentDisplayTopology()
+            let primaryHeight = displays.first(where: { $0.isPrimary })?.cgBounds.height ?? frame.display.cgBounds.height
+            let mapper = CoordinateMapper(primaryDisplayHeight: primaryHeight)
+            let currentFrameSnapshot = FrameStateSnapshot(frame: frame)
+            let currentAppKey = Self.resolvedAppKey(for: frame)
+
+            let streamState = StreamedStepState()
+            let mutationsSnapshot = completedMutations
+            let activationsSnapshot = completedAppActivations
+            let lastActivationSnapshot = lastCompletedAppActivation
+            let lastRepeatableSnapshot = lastRepeatableExecution
             let decideStartMs = MonotonicClock.nowMs()
             let decision: ModelDecision
             do {
-                decision = try await provider.decide(context: context)
+                decision = try await provider.decideStreaming(context: context) { [weak self] chunk in
+                    guard let self else { return }
+                    await self.handleStreamedDecisionChunk(
+                        chunk,
+                        streamState: streamState,
+                        epoch: epoch,
+                        turnStartMs: turnStartMs,
+                        frame: frame,
+                        mapper: mapper,
+                        currentFrameSnapshot: currentFrameSnapshot,
+                        currentAppKey: currentAppKey,
+                        completedMutations: mutationsSnapshot,
+                        completedAppActivations: activationsSnapshot,
+                        lastCompletedAppActivation: lastActivationSnapshot,
+                        lastRepeatableExecution: lastRepeatableSnapshot
+                    )
+                }
             } catch {
+                await streamState.cancelRunningAction()
                 if isCancelled(epoch: epoch) {
+                    await desktop.releaseAllHeldInputs()
                     cancelledTurns += 1
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
@@ -617,6 +662,8 @@ public actor TurnEngine {
             let decideMs = MonotonicClock.nowMs() - decideStartMs
 
             if isCancelled(epoch: epoch) {
+                await streamState.cancelRunningAction()
+                await desktop.releaseAllHeldInputs()
                 cancelledTurns += 1
                 return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
             }
@@ -646,8 +693,9 @@ public actor TurnEngine {
                 _ = try? await memory.upsertNote(scope: scope, key: update.key, content: update.value)
             }
 
-            // Show visual annotations immediately if model provided them
-            if !decision.annotations.isEmpty {
+            // Show visual annotations if any were not already streamed live during token arrival
+            let streamedAnnotationCount = await streamState.emittedAnnotationCount()
+            if !decision.annotations.isEmpty && streamedAnnotationCount < decision.annotations.count {
                 await emit(.annotationsUpdated(decision.annotations, display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
             }
 
@@ -658,9 +706,17 @@ public actor TurnEngine {
                 await emit(.spokenOutput(decision.spokenReply))
                 await speech.speak(decision.spokenReply)
                 if isCancelled(epoch: epoch) {
+                    await streamState.cancelRunningAction()
+                    await desktop.releaseAllHeldInputs()
                     cancelledTurns += 1
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
+            }
+
+            // Resolve any action already dispatched during live token streaming
+            let streamedExecution = await streamState.awaitCompletedAction()
+            if await streamState.didRecordFirstAction() {
+                recordedFirstAction = true
             }
 
             let executableActions = decision.actions.filter { $0.kind != .finish }
@@ -700,17 +756,11 @@ public actor TurnEngine {
             }
 
             // 3. Execute planned actions with FrameFence + SafetyPolicy + User Quiet Period
-            let displays = await screen.currentDisplayTopology()
-            let primaryHeight = displays.first(where: { $0.isPrimary })?.cgBounds.height ?? frame.display.cgBounds.height
-            let mapper = CoordinateMapper(primaryDisplayHeight: primaryHeight)
-
             var needsReobserveDueToStale = false
             var needsReplanAfterAction = false
             var blockedDuplicateAction = false
             var executedMutatingAction = false
             var executedAnyStepAction = false
-            let currentFrameSnapshot = FrameStateSnapshot(frame: frame)
-            let currentAppKey = Self.resolvedAppKey(for: frame)
 
             for (actionIndex, action) in decision.actions.enumerated() {
                 if isCancelled(epoch: epoch) {
@@ -721,6 +771,53 @@ public actor TurnEngine {
 
                 if action.kind == .finish {
                     break
+                }
+
+                // If this action was already dispatched & executed while tokens were streaming, reconcile its outcome cleanly
+                if let streamed = streamedExecution, streamed.index == actionIndex {
+                    let outcome = streamed.outcome
+                    let fingerprint = ActionFingerprint(action: action, frame: frame)
+                    allOutcomes.append(outcome)
+                    await emit(.actionCompleted(outcome))
+                    if outcome.cancelled {
+                        await desktop.releaseAllHeldInputs()
+                        cancelledTurns += 1
+                        await setState(.idle)
+                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    }
+                    if outcome.skippedDueToStaleFrame {
+                        needsReobserveDueToStale = true
+                        break
+                    }
+                    if !outcome.succeeded {
+                        await desktop.releaseAllHeldInputs()
+                        if (action.kind == .openApp || action.kind == .focusApp), step + 1 < config.maxStepsPerTurn {
+                            needsReplanAfterAction = true
+                            break
+                        }
+                        try? await memory.updateTask(id: taskRecord.id, state: "active", summary: "Action failed: \(outcome.detail)")
+                        await setState(.idle)
+                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: "Could not complete the action. Check window focus and permissions.", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    }
+                    executedMutatingAction = true
+                    executedAnyStepAction = true
+                    latestLiveObservation = nil
+                    liveObservationLastObservedFrame = nil
+                    if action.kind == .openApp || action.kind == .focusApp {
+                        if let normalizedApp = fingerprint.appName, !normalizedApp.isEmpty {
+                            completedAppActivations.insert(normalizedApp)
+                            lastCompletedAppActivation = (appName: normalizedApp, priorAppKey: currentAppKey)
+                        }
+                    } else if Self.isRepeatableAction(action) {
+                        if let prev = lastRepeatableExecution, prev.fingerprint == fingerprint {
+                            lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: prev.consecutiveCount + 1)
+                        } else {
+                            lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: 1)
+                        }
+                    } else {
+                        completedMutations.insert(fingerprint)
+                    }
+                    continue
                 }
 
                 // Prevent replaying already-completed mutations or spinning on unchanged screens
@@ -1807,5 +1904,224 @@ public actor TurnEngine {
         }
 
         return LiveObservationPolicy.renderUntrustedPriorContext(snapshot: snapshot, ageMs: frameAgeMs)
+    }
+
+    // MARK: - Incremental Streaming Action & Annotation Dispatch
+
+    private struct StreamedActionExecution: Sendable {
+        let index: Int
+        let outcome: ActionOutcome
+    }
+
+    private actor StreamedStepState {
+        private var streamedAnnotations: [ScreenAnnotation] = []
+        private var dispatchedActionIndex: Int?
+        private var actionTask: Task<StreamedActionExecution, Never>?
+        private var recordedFirstActionFlag: Bool = false
+
+        func appendAnnotation(_ ann: ScreenAnnotation) -> [ScreenAnnotation] {
+            streamedAnnotations.append(ann)
+            return streamedAnnotations
+        }
+
+        func emittedAnnotationCount() -> Int {
+            streamedAnnotations.count
+        }
+
+        func hasDispatchedAction() -> Bool {
+            dispatchedActionIndex != nil
+        }
+
+        func markFirstActionRecorded() {
+            recordedFirstActionFlag = true
+        }
+
+        func didRecordFirstAction() -> Bool {
+            recordedFirstActionFlag
+        }
+
+        func registerActionTask(index: Int, task: Task<StreamedActionExecution, Never>) -> Bool {
+            guard dispatchedActionIndex == nil else {
+                task.cancel()
+                return false
+            }
+            dispatchedActionIndex = index
+            actionTask = task
+            return true
+        }
+
+        func cancelRunningAction() {
+            actionTask?.cancel()
+            actionTask = nil
+        }
+
+        func awaitCompletedAction() async -> StreamedActionExecution? {
+            guard let task = actionTask else { return nil }
+            let result = await task.value
+            actionTask = nil
+            return result
+        }
+    }
+
+    private func handleStreamedDecisionChunk(
+        _ chunk: StreamingDecisionChunk,
+        streamState: StreamedStepState,
+        epoch: UInt64,
+        turnStartMs: Double,
+        frame: ScreenFrame,
+        mapper: CoordinateMapper,
+        currentFrameSnapshot: FrameStateSnapshot,
+        currentAppKey: String,
+        completedMutations: Set<ActionFingerprint>,
+        completedAppActivations: Set<String>,
+        lastCompletedAppActivation: (appName: String, priorAppKey: String)?,
+        lastRepeatableExecution: (fingerprint: ActionFingerprint, frame: FrameStateSnapshot, consecutiveCount: Int)?
+    ) async {
+        guard !isCancelled(epoch: epoch) else { return }
+
+        switch chunk {
+        case .statusLabel(let label):
+            if !(await streamState.hasDispatchedAction()), !label.isEmpty {
+                await setState(.thinking(label: label))
+            }
+
+        case .annotation(let ann, _):
+            let allSoFar = await streamState.appendAnnotation(ann)
+            await emit(.annotationsUpdated(allSoFar, display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
+
+        case .action(let action, let index):
+            // Only speculatively dispatch the first reversible non-finish action while tokens stream.
+            guard index == 0,
+                  action.kind != .finish,
+                  action.kind != .annotate,
+                  action.kind != .clearAnnotations,
+                  !(await streamState.hasDispatchedAction()) else {
+                return
+            }
+
+            let fingerprint = ActionFingerprint(action: action, frame: frame)
+            if Self.duplicateSkipReason(
+                action: action,
+                fingerprint: fingerprint,
+                frame: frame,
+                currentFrameSnapshot: currentFrameSnapshot,
+                currentAppKey: currentAppKey,
+                completedMutations: completedMutations,
+                completedAppActivations: completedAppActivations,
+                lastCompletedAppActivation: lastCompletedAppActivation,
+                lastRepeatableExecution: lastRepeatableExecution,
+                maxPreActionHashDelta: config.maxPreActionHashDelta
+            ) != nil {
+                return
+            }
+
+            // Safety first: NEVER speculatively execute consequential or forbidden actions while streaming.
+            let assessment = safety.assess(action: action, targetApp: frame.frontmostApp, bundleID: frame.frontmostBundleID)
+            guard assessment.tier == .safe || assessment.tier == .reversible else {
+                return
+            }
+
+            // Respect user physical input quiet period; defer if user just touched mouse/keyboard.
+            let sincePhysicalMs = MonotonicClock.nowMs() - lastUserPhysicalInputMs
+            if lastUserPhysicalInputMs > 0 && sincePhysicalMs < config.userInterventionQuietMs {
+                return
+            }
+
+            var screenPoint: Point2D?
+            if let ax = action.x, let ay = action.y {
+                screenPoint = mapper.imagePixelToCGScreenPoint(
+                    pixel: Point2D(x: ax, y: ay),
+                    imageWidth: frame.imageWidth,
+                    imageHeight: frame.imageHeight,
+                    display: frame.display
+                )
+            } else if [.openApp, .focusApp, .scroll, .typeText, .pressKey].contains(action.kind) {
+                screenPoint = Point2D(
+                    x: frame.display.cgBounds.x + frame.display.cgBounds.width * 0.5,
+                    y: frame.display.cgBounds.y + frame.display.cgBounds.height * 0.45
+                )
+            }
+
+            // Record true TTFA the instant the streamed action launches cursor/execution!
+            intentToFirstActionSamples.append(MonotonicClock.nowMs() - turnStartMs)
+            await streamState.markFirstActionRecorded()
+
+            let label = action.reason.isEmpty ? action.kind.rawValue : action.reason
+            await setState(.acting(label: label))
+            await emit(.actionStarted(action, screenPoint: screenPoint))
+
+            let isCoordinateAction = [.click, .doubleClick, .rightClick, .drag, .move, .scroll].contains(action.kind)
+            let hasExplicitPoint = isCoordinateAction && action.x != nil && action.y != nil && screenPoint != nil
+            let desktopExec = self.desktop
+            let task = Task<StreamedActionExecution, Never> { [weak self] in
+                guard let self else {
+                    return StreamedActionExecution(
+                        index: index,
+                        outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Engine released", durationMs: 0, cancelled: true)
+                    )
+                }
+                if hasExplicitPoint {
+                    do { try await Task.sleep(for: .milliseconds(215)) } catch {
+                        return StreamedActionExecution(
+                            index: index,
+                            outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)
+                        )
+                    }
+                }
+                let cancelledBeforeFence = await self.isCancelled(epoch: epoch)
+                if Task.isCancelled || cancelledBeforeFence {
+                    return StreamedActionExecution(
+                        index: index,
+                        outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)
+                    )
+                }
+                if isCoordinateAction || [.pressKey, .typeText].contains(action.kind) {
+                    let fence = await self.checkFrameStaleness(decisionFrame: frame)
+                    let cancelledAfterFence = await self.isCancelled(epoch: epoch)
+                    if Task.isCancelled || cancelledAfterFence {
+                        return StreamedActionExecution(
+                            index: index,
+                            outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)
+                        )
+                    }
+                    switch fence {
+                    case .valid:
+                        break
+                    case .reobserve(let reason, let actualSeq):
+                        await self.recordStaleFrameRejection(expectedSeq: frame.sequence, actualSeq: actualSeq, reason: reason)
+                        return StreamedActionExecution(
+                            index: index,
+                            outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Skipped stale action: \(reason)", durationMs: 0, skippedDueToStaleFrame: true)
+                        )
+                    case .reject(let reason, let actualSeq):
+                        await self.recordStaleFrameRejection(expectedSeq: frame.sequence, actualSeq: actualSeq, reason: reason)
+                        return StreamedActionExecution(
+                            index: index,
+                            outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Rejected expired frame: \(reason)", durationMs: 0, skippedDueToStaleFrame: true)
+                        )
+                    }
+                }
+                let startMs = MonotonicClock.nowMs()
+                let outcome: ActionOutcome
+                do {
+                    outcome = try await desktopExec.execute(action: action, frame: frame, mapper: mapper)
+                } catch {
+                    outcome = ActionOutcome(
+                        actionID: action.id,
+                        kind: action.kind,
+                        succeeded: false,
+                        detail: error.localizedDescription,
+                        durationMs: MonotonicClock.nowMs() - startMs
+                    )
+                }
+                return StreamedActionExecution(index: index, outcome: outcome)
+            }
+            _ = await streamState.registerActionTask(index: index, task: task)
+        }
+    }
+
+    private func recordStaleFrameRejection(expectedSeq: UInt64, actualSeq: UInt64, reason: String) async {
+        staleFrameRejections += 1
+        await emit(.staleFrameDetected(expectedSeq: expectedSeq, actualSeq: actualSeq, reason: reason))
     }
 }

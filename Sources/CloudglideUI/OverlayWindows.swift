@@ -233,12 +233,22 @@ public final class AnnotationOverlayController {
         canvas.ink.finishDrawing()
         guard canvas.ink.hasDrawing else { return }
         SoundFeedback.shared.playAnnotation()
-        if let ttl = items.map(\.ttlSeconds).filter(\.isFinite).max(), ttl > 0 {
-            let lifetime = max(ttl, canvas.ink.drawingDuration + 1)
-            clearTask = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(lifetime)) } catch { return }
-                self?.canvas.ink.clearDrawing()
-            }
+        if let rawTTL = items.map(\.ttlSeconds).filter(\.isFinite).max(), rawTTL > 0 {
+            // Balance annotation duration: never vanish prematurely after the pencil finishes drawing,
+            // scale gently with multiple annotations/labels, and stay synchronized if an answer card appears.
+            let labelChars = items.compactMap(\.label).reduce(0) { $0 + $1.count }
+            let baseReadTime = 6.5 + Double(max(0, items.count - 1)) * 1.4 + Double(labelChars) / 28.0
+            let balancedTTL = min(14.0, max(baseReadTime, rawTTL))
+            let lifetime = max(balancedTTL, canvas.ink.drawingDuration + 4.5)
+            scheduleDrawingClear(after: lifetime)
+        }
+    }
+
+    private func scheduleDrawingClear(after seconds: Double) {
+        clearTask?.cancel()
+        clearTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds), tolerance: .milliseconds(50)) } catch { return }
+            self?.canvas.ink.clearDrawing()
         }
     }
 
@@ -266,7 +276,11 @@ public final class AnnotationOverlayController {
         } else {
             panel.orderFrontRegardless()
         }
-        canvas.ink.write(text, fallback: canvas.target ?? panel.convertPoint(fromScreen: mouse))
+        let cardDuration = canvas.ink.write(text, fallback: canvas.target ?? panel.convertPoint(fromScreen: mouse))
+        // Keep active annotations visible for at least the full reading duration of the linked answer card.
+        if canvas.ink.hasDrawing {
+            scheduleDrawingClear(after: max(cardDuration + 0.4, canvas.ink.drawingDuration + 4.5))
+        }
     }
 }
 

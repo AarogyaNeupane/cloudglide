@@ -94,6 +94,7 @@ public actor CodexAppServerSession {
     private var activeTurnAgentText: String = ""
     private var activeTurnUsage: TokenUsage?
     private var activeTurnDisallowedTool: String?
+    private var activeTurnOnDelta: (@Sendable (String) -> Void)?
 
     public struct TurnStreamResult: Sendable {
         public let text: String
@@ -155,6 +156,7 @@ public actor CodexAppServerSession {
         }
         activeTurnID = nil
         activeTurnCompletedResult = nil
+        activeTurnOnDelta = nil
         if let cont = activeTurnContinuation {
             activeTurnContinuation = nil
             cont.resume(throwing: CancellationError())
@@ -164,7 +166,8 @@ public actor CodexAppServerSession {
     public func decide(
         promptText: String,
         imageURL: URL?,
-        timeoutSeconds: Double = 30.0
+        timeoutSeconds: Double = 30.0,
+        onDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> TurnStreamResult {
         try Task.checkCancellation()
         try await ensureReady()
@@ -191,6 +194,7 @@ public actor CodexAppServerSession {
         activeTurnDisallowedTool = nil
         activeTurnID = nil
         activeTurnCompletedResult = nil
+        activeTurnOnDelta = onDelta
 
         var params: [String: Any] = [
             "threadId": tid,
@@ -494,10 +498,20 @@ public actor CodexAppServerSession {
         guard let method = msg["method"] as? String else { return }
         let params = (msg["params"] as? [String: Any]) ?? [:]
 
+        // Ignore stale notifications belonging to an already-interrupted turn
+        if let currentTurnID = activeTurnID {
+            let eventTurnID = (params["turnId"] as? String)
+                ?? ((params["turn"] as? [String: Any])?["id"] as? String)
+            if let eventTurnID, !eventTurnID.isEmpty, eventTurnID != currentTurnID {
+                return
+            }
+        }
+
         switch method {
         case "item/agentMessage/delta":
-            if let delta = params["delta"] as? String {
+            if let delta = params["delta"] as? String, !delta.isEmpty {
                 activeTurnAgentText += delta
+                activeTurnOnDelta?(delta)
             }
 
         case "item/started":

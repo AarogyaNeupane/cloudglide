@@ -66,6 +66,7 @@ public actor ClaudePersistentSession {
 
     private var activeContinuation: CheckedContinuation<TurnResult, Error>?
     private var completedEarlyResult: Result<TurnResult, Error>?
+    private var activeOnDelta: (@Sendable (String) -> Void)?
 
     public init(claudePath: String, model: String, overrideArguments: [String]? = nil) {
         self.claudePath = claudePath
@@ -96,7 +97,8 @@ public actor ClaudePersistentSession {
     public func sendTurn(
         userText: String,
         imageBase64: String,
-        timeoutSeconds: Double = 35.0
+        timeoutSeconds: Double = 35.0,
+        onDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> TurnResult {
         try Task.checkCancellation()
         if turnsOnCurrentProcess >= maxTurnsPerProcess {
@@ -107,6 +109,8 @@ public actor ClaudePersistentSession {
         turnGeneration &+= 1
         let gen = turnGeneration
         completedEarlyResult = nil
+        activeOnDelta = onDelta
+        defer { activeOnDelta = nil }
 
         let payload: [String: Any] = [
             "type": "user",
@@ -181,6 +185,7 @@ public actor ClaudePersistentSession {
         proc.executableURL = URL(fileURLWithPath: claudePath)
         proc.arguments = overrideArguments ?? [
             "-p", "--verbose",
+            "--include-partial-messages",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--tools", "",
@@ -244,6 +249,15 @@ public actor ClaudePersistentSession {
             guard !line.isEmpty,
                   let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let type = obj["type"] as? String else { continue }
+            if type == "stream_event",
+               let event = obj["event"] as? [String: Any],
+               (event["type"] as? String) == "content_block_delta",
+               let delta = event["delta"] as? [String: Any],
+               (delta["type"] as? String) == "text_delta",
+               let text = delta["text"] as? String, !text.isEmpty {
+                activeOnDelta?(text)
+                continue
+            }
             if type == "result" {
                 if (obj["is_error"] as? Bool) == true {
                     let err = (obj["result"] as? String) ?? "Claude stream-json error"
@@ -360,15 +374,35 @@ public final class ClaudeSubscriptionProvider: ModelProvider, Sendable {
     }
 
     public func decide(context: TurnContext) async throws -> ModelDecision {
+        try await decideStreaming(context: context, onChunk: { _ in })
+    }
+
+    public func decideStreaming(
+        context: TurnContext,
+        onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void
+    ) async throws -> ModelDecision {
         guard FileManager.default.isExecutableFile(atPath: claudePath) else {
             throw ProviderError.binaryNotFound(claudePath)
         }
         let b64 = context.frame.jpegData.base64EncodedString()
         let userPrompt = DecisionPrompt.buildUserPrompt(context: context)
 
-        // Primary path: persistent warm stream-json session (no CLI cold-start, cached system prompt)
+        // Primary path: persistent warm stream-json session with incremental action/annotation streaming
         do {
-            let result = try await persistentSession.sendTurn(userText: userPrompt, imageBase64: b64)
+            let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
+            let result = try await persistentSession.sendTurn(
+                userText: userPrompt,
+                imageBase64: b64,
+                onDelta: { delta in
+                    let chunks = parserLock.withLock { $0.feed(delta) }
+                    guard !chunks.isEmpty else { return }
+                    Task {
+                        for chunk in chunks {
+                            await onChunk(chunk)
+                        }
+                    }
+                }
+            )
             return try DecisionPrompt.parseDecision(from: result.text, usage: result.usage)
         } catch is CancellationError {
             throw CancellationError()

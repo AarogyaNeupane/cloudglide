@@ -196,6 +196,13 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
     }
 
     public func decide(context: TurnContext) async throws -> ModelDecision {
+        try await decideStreaming(context: context, onChunk: { _ in })
+    }
+
+    public func decideStreaming(
+        context: TurnContext,
+        onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void
+    ) async throws -> ModelDecision {
         if Task.isCancelled {
             throw ProviderError.cancelled
         }
@@ -237,15 +244,25 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
             tempImageURL = imageURL
         }
 
-        // Fast path: persistent warm `codex app-server` JSON-RPC thread (KV cache + ultrafast tier).
+        // Fast path: persistent warm `codex app-server` JSON-RPC thread (KV cache + ultrafast tier + streaming action dispatch).
         // Automatically falls back to isolated `codex exec` if app-server is unavailable.
         if let appServer, !appServerFailedLock.withLock({ $0 }) {
             do {
                 let userPrompt = DecisionPrompt.buildUserPrompt(context: context)
+                let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
                 let streamRes = try await appServer.decide(
                     promptText: userPrompt,
                     imageURL: tempImageURL,
-                    timeoutSeconds: timeoutSeconds
+                    timeoutSeconds: timeoutSeconds,
+                    onDelta: { delta in
+                        let chunks = parserLock.withLock { $0.feed(delta) }
+                        guard !chunks.isEmpty else { return }
+                        Task {
+                            for chunk in chunks {
+                                await onChunk(chunk)
+                            }
+                        }
+                    }
                 )
                 let trimmed = streamRes.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {

@@ -318,6 +318,7 @@ struct CloudglideTestRunner {
             ("ClaudePersistentSession warm stream-json multi-turn reuse", testClaudePersistentWarmReuse),
             ("ACPPersistentSession warm session/new multi-turn reuse", testACPPersistentWarmReuse),
             ("ACP auth, mode/model config, thought filtering & usage parsing", testACPSubscriptionsAuthConfigAndThoughtFiltering),
+            ("StreamingDecisionParser & TurnEngine live streaming dispatch overlap", testStreamingActionDispatchStartsBeforeTurnCompletes),
             ("DecisionPrompt parses Spanish & English annotation requests", testAnnotationDecisionParsing)
         ]
 
@@ -1895,6 +1896,91 @@ struct CloudglideTestRunner {
         try expectEqual(ProviderRegistry.makeProvider(id: "acp-antigravity", model: "gemini-4-neon-low").capabilities.providerID, "acp-antigravity")
         try expectEqual(ProviderRegistry.makeProvider(id: "acp-cursor").capabilities.providerID, "acp-cursor")
         try expectEqual(ProviderRegistry.makeProvider(id: "acp-devin").capabilities.providerID, "acp-devin")
+    }
+
+    static func testStreamingActionDispatchStartsBeforeTurnCompletes() async throws {
+        // 1. Unit test StreamingDecisionParser on chunked JSON deltas
+        var parser = StreamingDecisionParser()
+        let deltas = [
+            "{\"actions\":[{\"kind\":\"click\",\"x\":320,\"y\":210,\"reason\":\"Click search\"",
+            "}],\"annotations\":[{\"kind\":\"targetRing\",\"point\":{\"x\":320,\"y\":210},\"colorHex\":\"#F7D96E\"",
+            "}],\"statusLabel\":\"Clicking search\",",
+            "\"spokenReply\":\"Opening search now.\",\"taskTitle\":\"Search\",\"memoryUpdates\":[],\"needsVerification\":false,\"done\":true}"
+        ]
+        var chunks: [StreamingDecisionChunk] = []
+        let c0 = parser.feed(deltas[0])
+        try expectEqual(c0.count, 0, "Incomplete action object must not emit prematurely")
+        let c1 = parser.feed(deltas[1])
+        try expectEqual(c1.count, 1, "Action must emit the instant its closing brace arrives")
+        chunks.append(contentsOf: c1)
+        let c2 = parser.feed(deltas[2])
+        try expectEqual(c2.count, 2, "Annotation and statusLabel must emit before spokenReply finishes")
+        chunks.append(contentsOf: c2)
+        let c3 = parser.feed(deltas[3])
+        try expectEqual(c3.count, 0, "Already emitted items must not duplicate at end of stream")
+
+        // 2. End-to-end TurnEngine test proving streaming dispatches cursor + action BEFORE trailing 450ms tokens finish
+        final class DelayedTrailingStreamProvider: ModelProvider, @unchecked Sendable {
+            var capabilities: ProviderCapabilities {
+                ProviderCapabilities(
+                    providerID: "streaming-double",
+                    displayName: "Streaming Double",
+                    authMode: .subscriptionCLI,
+                    streamingAudioInput: false,
+                    streamingAudioOutput: false,
+                    streamingVideoInput: false,
+                    supportsImages: true,
+                    supportsTools: true,
+                    supportsStructuredOutput: true,
+                    supportsCancellation: true,
+                    recommendedPipeline: .hybridProgressiveCascaded,
+                    defaultModel: "stream-v1",
+                    availableModels: ["stream-v1"],
+                    notes: "Test double"
+                )
+            }
+            func healthCheck() async -> ProviderHealth {
+                ProviderHealth(providerID: "streaming-double", available: true, reason: "OK", capabilities: capabilities)
+            }
+            func decide(context: TurnContext) async throws -> ModelDecision {
+                try await decideStreaming(context: context, onChunk: { _ in })
+            }
+            func decideStreaming(
+                context: TurnContext,
+                onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void
+            ) async throws -> ModelDecision {
+                let action = DesktopAction(kind: .scroll, deltaY: -300, reason: "Scroll down")
+                try await Task.sleep(for: .milliseconds(30))
+                await onChunk(.action(action, index: 0))
+                // Simulate 450ms of trailing spokenReply/memoryUpdates tokens still streaming
+                try await Task.sleep(for: .milliseconds(450))
+                return ModelDecision(
+                    taskTitle: "Scroll",
+                    spokenReply: "Scrolled down to show more content.",
+                    statusLabel: "Scrolling",
+                    actions: [action],
+                    annotations: [],
+                    memoryUpdates: [],
+                    needsVerification: false,
+                    done: true
+                )
+            }
+        }
+
+        let desktop = FakeDesktopExecutor()
+        let engine = TurnEngine(
+            provider: DelayedTrailingStreamProvider(),
+            screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+            desktop: desktop,
+            memory: try MemoryStore(databasePath: ":memory:"),
+            config: TurnEngineConfig(verificationSettleMs: 0)
+        )
+        let res = await engine.submitInstruction("Scroll down")
+        try expect(res.succeeded, "Streaming turn must succeed")
+        let executed = await desktop.executedActions
+        try expectEqual(executed.count, 1, "Streamed action must execute exactly once without duplicate replay")
+        let metrics = await engine.metricsSnapshot()
+        try expect(metrics.intentToFirstAction.p50Ms < 250.0, "TTFA (\(metrics.intentToFirstAction.p50Ms)ms) must fire BEFORE the 450ms trailing token stream finishes")
     }
 
     static func testAnnotationDecisionParsing() async throws {

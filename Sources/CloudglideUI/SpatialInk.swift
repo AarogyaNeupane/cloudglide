@@ -46,7 +46,8 @@ final class SpatialInk {
         answer = nil
     }
 
-    func write(_ text: String, fallback point: CGPoint) {
+    @discardableResult
+    func write(_ text: String, fallback point: CGPoint) -> Double {
         clearAnswer()
         captions.forEach { $0.removeFromSuperview() }
         captions.removeAll()
@@ -57,11 +58,26 @@ final class SpatialInk {
         host.addSubview(card)
         answer = card
         card.present(reduced: reduced)
-        let seconds = max(7, Double(text.count) / 15)
+        let seconds = Self.readingDuration(for: text)
         answerTimeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds), tolerance: .milliseconds(35)) } catch { return }
             self?.clearAnswer()
         }
+        return seconds
+    }
+
+    /// Balanced reading-speed lifetime for speech/answer cards:
+    /// snappy for short confirmations (~3.8s), comfortable for explanations (~6-14s), capped at 18s.
+    static func readingDuration(for text: String) -> Double {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chars = trimmed.count
+        let words = trimmed.split(whereSeparator: \.isWhitespace).count
+        if chars <= 28 && words <= 4 {
+            return 3.8
+        }
+        // ~14 chars/sec + 2.4s visual orienting time, smoothly bounded to 5.0...18.0s
+        let estimated = 2.4 + Double(chars) / 14.0
+        return min(18.0, max(5.0, estimated))
     }
 
     func showActivity(_ label: String?, at target: CGPoint) {

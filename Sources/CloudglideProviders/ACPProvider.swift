@@ -78,6 +78,7 @@ public actor ACPPersistentSession {
     private var pendingRPC: [Int: CheckedContinuation<ACPObjectBox, Error>] = [:]
     private var activePromptRequestID: Int?
     private var activeCollectedText: String = ""
+    private var activeOnDelta: (@Sendable (String) -> Void)?
 
     public init(
         commandPath: String,
@@ -147,7 +148,8 @@ public actor ACPPersistentSession {
         systemInstructions: String,
         userPrompt: String,
         imageBase64: String,
-        timeoutSeconds: Double = 40.0
+        timeoutSeconds: Double = 40.0,
+        onDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> PromptResult {
         try Task.checkCancellation()
         try await ensureReady()
@@ -168,12 +170,14 @@ public actor ACPPersistentSession {
             """
         } else {
             promptText = """
-            Respond with ONLY one raw JSON object matching the Cloudglide schema (no markdown prose outside JSON).
+            Respond with ONLY one raw JSON object matching the Cloudglide schema (actions first, then annotations, statusLabel, spokenReply, taskTitle, memoryUpdates, needsVerification, done).
             \(userPrompt)
             """
         }
 
         activeCollectedText = ""
+        activeOnDelta = onDelta
+        defer { activeOnDelta = nil }
         let reqID = allocateRequestID()
         activePromptRequestID = reqID
 
@@ -469,6 +473,17 @@ public actor ACPPersistentSession {
     }
 
     private func dispatchMessage(_ msg: [String: Any]) {
+        // Decline server-initiated permission requests immediately so read-only planning never stalls.
+        if let reqID = msg["id"], let method = msg["method"] as? String,
+           method == "session/request_permission" {
+            try? writeJSONLine([
+                "jsonrpc": "2.0",
+                "id": reqID,
+                "result": ["outcome": ["outcome": "cancelled"]]
+            ])
+            return
+        }
+
         if (msg["method"] as? String) == "session/update",
            let params = msg["params"] as? [String: Any],
            let update = params["update"] as? [String: Any] {
@@ -481,10 +496,12 @@ public actor ACPPersistentSession {
                 return
             }
             if let content = update["content"] as? [String: Any],
-               let text = content["text"] as? String {
+               let text = content["text"] as? String, !text.isEmpty {
                 activeCollectedText += text
-            } else if let text = update["text"] as? String {
+                activeOnDelta?(text)
+            } else if let text = update["text"] as? String, !text.isEmpty {
                 activeCollectedText += text
+                activeOnDelta?(text)
             }
             return
         }
@@ -793,13 +810,30 @@ public final class ACPProvider: ModelProvider, Sendable {
     }
 
     public func decide(context: TurnContext) async throws -> ModelDecision {
+        try await decideStreaming(context: context, onChunk: { _ in })
+    }
+
+    public func decideStreaming(
+        context: TurnContext,
+        onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void
+    ) async throws -> ModelDecision {
         guard FileManager.default.isExecutableFile(atPath: commandPath) else {
             throw ProviderError.binaryNotFound(commandPath)
         }
+        let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
         let result = try await persistentSession.promptWithUsage(
             systemInstructions: DecisionPrompt.buildSystemInstructions(),
             userPrompt: DecisionPrompt.buildUserPrompt(context: context),
-            imageBase64: context.frame.jpegData.base64EncodedString()
+            imageBase64: context.frame.jpegData.base64EncodedString(),
+            onDelta: { delta in
+                let chunks = parserLock.withLock { $0.feed(delta) }
+                guard !chunks.isEmpty else { return }
+                Task {
+                    for chunk in chunks {
+                        await onChunk(chunk)
+                    }
+                }
+            }
         )
         return try DecisionPrompt.parseDecision(from: result.text, usage: result.usage)
     }
