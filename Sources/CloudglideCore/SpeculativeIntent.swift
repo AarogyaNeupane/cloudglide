@@ -37,8 +37,8 @@ public struct SpeculativePrediction: Equatable, Sendable {
     public let verb: SpeculativeVerb?
     /// Confidence for this transcript alone, before stability across partials is considered.
     public let confidence: Double
-    /// False when the target sits at the end of the transcript and could still grow
-    /// ("YouTube" becoming "YouTube Studio", "Google" becoming "Google Chrome").
+    /// True when the target sits at the end of the transcript and could still grow
+    /// ("YouTube" becoming "YouTube Studio", "Google" becoming "Google Drive").
     public let targetMayGrow: Bool
 }
 
@@ -78,6 +78,8 @@ public struct SpeculativeIntentPredictor: Sendable {
         Site(name: "Netflix", host: "www.netflix.com", aliases: ["netflix"]),
         Site(name: "Instagram", host: "www.instagram.com", aliases: ["instagram"]),
         Site(name: "LinkedIn", host: "www.linkedin.com", aliases: ["linkedin", "linked in"]),
+        Site(name: "Linear", host: "linear.app", aliases: ["linear"]),
+        Site(name: "Notion", host: "www.notion.so", aliases: ["notion"]),
         Site(name: "Google", host: "www.google.com", aliases: ["google"])
     ]
 
@@ -100,7 +102,17 @@ public struct SpeculativeIntentPredictor: Sendable {
         App(name: "Discord", aliases: []),
         App(name: "Zoom", aliases: []),
         App(name: "Xcode", aliases: []),
-        App(name: "Google Chrome", aliases: ["chrome"])
+        App(name: "Google Chrome", aliases: ["chrome"]),
+        App(name: "Ghostty", aliases: ["ghosty"]),
+        App(name: "Terminal", aliases: ["consola"]),
+        App(name: "iTerm", aliases: ["iterm2", "iterm 2", "i term"]),
+        App(name: "Cursor", aliases: []),
+        App(name: "Visual Studio Code", aliases: ["vs code", "vscode"]),
+        App(name: "Antigravity", aliases: ["anti gravity"]),
+        App(name: "Arc", aliases: ["arc browser"]),
+        App(name: "ChatGPT", aliases: ["chat gpt"]),
+        App(name: "Claude", aliases: ["claude desktop"]),
+        App(name: "Figma", aliases: [])
     ]
 
     private static let verbs: [String: SpeculativeVerb] = [
@@ -126,12 +138,12 @@ public struct SpeculativeIntentPredictor: Sendable {
     private static let deferredLead: Set<String> = [
         "no", "nunca", "jamas", "si", "cuando", "luego", "despues", "dont", "don", "never", "if", "when", "later", "after", "before"
     ]
-    private static let correctionMarkers: [[String]] = [
+    private static let correctionMarkers = Dictionary(grouping: [
         ["no", "mejor"], ["mejor"], ["espera"], ["perdon"], ["en", "realidad"], ["actually"], ["instead"], ["wait"], ["sorry"], ["no", "no"]
-    ]
-    private static let abandonMarkers: [[String]] = [
+    ], by: { $0[0] })
+    private static let abandonMarkers = Dictionary(grouping: [
         ["never", "mind"], ["nevermind"], ["olvidalo"], ["olvida", "eso"], ["dejalo"], ["cancela"], ["cancel"], ["forget", "it"]
-    ]
+    ], by: { $0[0] })
     private static let phraseStops: Set<String> = [
         "y", "and", "then", "luego", "para", "to", "en", "in", "with", "con", "que", "that", "por", "on", "a", "al"
     ]
@@ -142,16 +154,52 @@ public struct SpeculativeIntentPredictor: Sendable {
     public let sites: [Site]
     public let apps: [App]
 
+    private struct IndexedAlias<Target: Sendable>: Sendable {
+        let target: Target
+        let tokens: [String]
+        let hasLongerOtherTarget: Bool
+    }
+
+    private typealias IndexedSiteAlias = IndexedAlias<Site>
+    private typealias IndexedAppAlias = IndexedAlias<App>
+    private let siteAliases: [String: [IndexedSiteAlias]]
+    private let appAliases: [String: [IndexedAppAlias]]
+
     public init(sites: [Site] = SpeculativeIntentPredictor.defaultSites, apps: [App] = SpeculativeIntentPredictor.defaultApps) {
         self.sites = sites
         self.apps = apps
+        siteAliases = Self.indexAliases(sites, aliases: \.aliases, identity: \.host)
+        appAliases = Self.indexAliases(apps, aliases: \.aliases, identity: \.name)
+    }
+
+    private static func indexAliases<Target: Sendable>(
+        _ targets: [Target], aliases: (Target) -> [[String]], identity: (Target) -> String
+    ) -> [String: [IndexedAlias<Target>]] {
+        var groups: [String: [(target: Target, tokens: [String])]] = [:]
+        for target in targets {
+            for alias in aliases(target) {
+                guard let first = alias.first else { continue }
+                groups[first, default: []].append((target, alias))
+            }
+        }
+        return groups.mapValues { group in
+            group.map { entry in
+                // A longer spelling for the same target would prepare exactly the same lookup.
+                let grows = group.contains { other in
+                    other.tokens.count > entry.tokens.count &&
+                        identity(other.target) != identity(entry.target) &&
+                        other.tokens.starts(with: entry.tokens)
+                }
+                return IndexedAlias(target: entry.target, tokens: entry.tokens, hasLongerOtherTarget: grows)
+            }
+        }
     }
 
     public func predict(_ transcript: String) -> SpeculativePrediction? {
-        guard transcript.count <= 280 else { return nil }
+        guard transcript.utf8.count <= 280 || transcript.count <= 280 else { return nil }
         var tokens = DesktopRequest.tokens(transcript)
         guard !tokens.isEmpty else { return nil }
-        if Self.lastMatch(of: Self.abandonMarkers, in: tokens) != nil { return nil }
+        if Self.containsAbandonMarker(in: tokens) { return nil }
         tokens = Self.lastClause(tokens)
         tokens = Self.dropLead(tokens)
         guard let first = tokens.first else { return nil }
@@ -159,18 +207,28 @@ public struct SpeculativeIntentPredictor: Sendable {
 
         let verbIndex = tokens.firstIndex { Self.verbs[$0] != nil }
         let verb = verbIndex.map { Self.verbs[tokens[$0]]! }
-        let searchFrom = verbIndex.map { $0 + 1 } ?? 0
+        let positions = (verbIndex.map { $0 + 1 } ?? 0)..<tokens.count
 
-        if let (site, end, grows) = matchSite(tokens, from: searchFrom) {
+        if let (alias, start) = match(siteAliases, in: tokens, at: positions) {
+            // Preserve site priority for distinct targets, but let a longer open
+            // target at the same position win ("Google Chrome" over "Google").
+            if verb == .open,
+               let (app, _) = match(appAliases, in: tokens, at: start..<(start + 1)),
+               app.tokens.count > alias.tokens.count {
+                return make(.application(name: app.target.name), verb: verb, endsAt: start + app.tokens.count,
+                            count: tokens.count, grows: app.hasLongerOtherTarget)
+            }
+            let site = alias.target
             let target: SpeculativeTarget = site.host == "www.google.com" && verb == .search
                 ? .webSearch : .website(name: site.name, host: site.host)
-            return make(target, verb: verb, endsAt: end, count: tokens.count, grows: grows)
+            return make(target, verb: verb, endsAt: start + alias.tokens.count, count: tokens.count, grows: alias.hasLongerOtherTarget)
         }
         if verb == .search {
             return SpeculativePrediction(target: .webSearch, verb: verb, confidence: 0.5, targetMayGrow: false)
         }
-        if let (app, end, grows) = matchApp(tokens, from: searchFrom) {
-            return make(.application(name: app.name), verb: verb, endsAt: end, count: tokens.count, grows: grows)
+        if let (app, start) = match(appAliases, in: tokens, at: positions) {
+            return make(.application(name: app.target.name), verb: verb, endsAt: start + app.tokens.count,
+                        count: tokens.count, grows: app.hasLongerOtherTarget)
         }
         guard let verbIndex, verb == .open else { return nil }
         var phrase: [String] = []
@@ -192,79 +250,66 @@ public struct SpeculativeIntentPredictor: Sendable {
         return SpeculativePrediction(target: target, verb: verb, confidence: confidence, targetMayGrow: mayGrow)
     }
 
-    private func matchSite(_ tokens: [String], from start: Int) -> (Site, Int, Bool)? {
-        var best: (Site, Int, Int, Bool)?
-        for site in sites {
-            for alias in site.aliases {
-                guard let at = Self.find(alias, in: tokens, from: start) else { continue }
-                if best == nil || alias.count > best!.2 || (alias.count == best!.2 && at < best!.1 - best!.2) {
-                    let longer = sites.contains { other in
-                        other.aliases.contains { $0.count > alias.count && Array($0.prefix(alias.count)) == alias }
-                    }
-                    best = (site, at + alias.count, alias.count, longer)
-                }
-            }
-        }
-        return best.map { ($0.0, $0.1, $0.3) }
-    }
-
-    private func matchApp(_ tokens: [String], from start: Int) -> (App, Int, Bool)? {
-        var best: (App, Int, Int)?
-        for app in apps {
-            for alias in app.aliases {
-                guard let at = Self.find(alias, in: tokens, from: start) else { continue }
-                if best == nil || alias.count > best!.2 { best = (app, at + alias.count, alias.count) }
+    // Scanning left-to-right and replacing only on a longer match keeps the earliest tie.
+    private func match<Target: Sendable>(
+        _ aliases: [String: [IndexedAlias<Target>]], in tokens: [String], at positions: Range<Int>
+    ) -> (IndexedAlias<Target>, Int)? {
+        var best: IndexedAlias<Target>?
+        var bestStart = 0
+        for index in positions {
+            guard let candidates = aliases[tokens[index]] else { continue }
+            for candidate in candidates {
+                if let best, candidate.tokens.count <= best.tokens.count { continue }
+                guard Self.matches(candidate.tokens, in: tokens, at: index) else { continue }
+                best = candidate
+                bestStart = index
             }
         }
         guard let best else { return nil }
-        let matched = best.2
-        let longer = apps.contains { other in
-            other.aliases.contains { $0.count > matched && Array($0.prefix(matched)) == Array(tokens[(best.1 - matched)..<best.1]) }
-        }
-        return (best.0, best.1, longer)
+        return (best, bestStart)
     }
 
-    private static func find(_ alias: [String], in tokens: [String], from start: Int) -> Int? {
-        guard !alias.isEmpty, tokens.count - start >= alias.count, start >= 0 else { return nil }
-        var i = start
-        while i + alias.count <= tokens.count {
-            if Array(tokens[i..<(i + alias.count)]) == alias { return i }
-            i += 1
+    private static func matches(_ alias: [String], in tokens: [String], at index: Int) -> Bool {
+        guard !alias.isEmpty, index >= 0, alias.count <= tokens.count - index else { return false }
+        for offset in alias.indices {
+            if alias[offset] != tokens[index + offset] { return false }
         }
-        return nil
+        return true
     }
 
-    private static func lastMatch(of markers: [[String]], in tokens: [String]) -> Int? {
-        var result: Int?
-        for marker in markers {
-            var i = 0
-            while i + marker.count <= tokens.count {
-                if Array(tokens[i..<(i + marker.count)]) == marker {
-                    let end = i + marker.count
-                    if result == nil || end > result! { result = end }
-                }
-                i += 1
+    private static func containsAbandonMarker(in tokens: [String]) -> Bool {
+        for index in tokens.indices {
+            guard let markers = abandonMarkers[tokens[index]] else { continue }
+            for marker in markers where matches(marker, in: tokens, at: index) {
+                return true
             }
         }
-        return result
+        return false
     }
 
     /// The words after the last self-correction ("abre YouTube, no, mejor Spotify"), ignoring
     /// a trailing marker such as "instead" that leaves nothing after it.
     private static func lastClause(_ tokens: [String]) -> [String] {
-        var clauses: [[String]] = [[]]
-        var i = 0
-        while i < tokens.count {
-            if let marker = correctionMarkers.filter({ i + $0.count <= tokens.count && Array(tokens[i..<(i + $0.count)]) == $0 })
-                .max(by: { $0.count < $1.count }) {
-                clauses.append([])
-                i += marker.count
+        var previous = 0..<0
+        var start = 0
+        var index = 0
+        while index < tokens.count {
+            var length = 0
+            if let markers = correctionMarkers[tokens[index]] {
+                for marker in markers where marker.count > length && matches(marker, in: tokens, at: index) {
+                    length = marker.count
+                }
+            }
+            if length == 0 {
+                index += 1
             } else {
-                clauses[clauses.count - 1].append(tokens[i])
-                i += 1
+                if start < index { previous = start..<index }
+                index += length
+                start = index
             }
         }
-        return clauses.last(where: { !$0.isEmpty }) ?? []
+        if start == 0 { return tokens }
+        return start < tokens.count ? Array(tokens[start...]) : Array(tokens[previous])
     }
 
     private static func dropLead(_ tokens: [String]) -> [String] {
@@ -276,7 +321,7 @@ public struct SpeculativeIntentPredictor: Sendable {
             }
             index += 1
         }
-        return Array(tokens[index...])
+        return index == 0 ? tokens : Array(tokens[index...])
     }
 }
 

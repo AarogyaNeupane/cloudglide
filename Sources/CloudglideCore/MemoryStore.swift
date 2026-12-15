@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLite3
 
 public enum MemoryScope: Codable, Sendable, Equatable {
@@ -78,8 +79,34 @@ public enum MemoryError: Error, LocalizedError, Sendable {
 /// - `history_entries` holds minimal text conversation turns (never raw screenshots or secrets)
 /// - Full user transparency: inspect, search, edit, forget individual items, or clear a scope.
 public actor MemoryStore {
-    private nonisolated(unsafe) var db: OpaquePointer?
+    // Confine both the connection and its statement cache to the actor. The owner
+    // releases them together, including when schema setup fails during init.
+    private final class Connection {
+        let handle: OpaquePointer
+        var statements: [Statement: OpaquePointer] = [:]
+
+        init(_ handle: OpaquePointer) {
+            self.handle = handle
+        }
+
+        deinit {
+            for statement in statements.values {
+                sqlite3_finalize(statement)
+            }
+            sqlite3_close(handle)
+        }
+    }
+
+    private let connection: Connection
+    private var db: OpaquePointer { connection.handle }
     public nonisolated let databasePath: String
+
+    private let revisions = OSAllocatedUnfairLock(initialState: (notes: UInt64(0), history: UInt64(0)))
+    public nonisolated var notesRevision: UInt64 { revisions.withLock { $0.notes } }
+    public nonisolated var historyRevision: UInt64 { revisions.withLock { $0.history } }
+
+    private var reads = (context: 0, history: 0)
+    package func readCounts() -> (context: Int, history: Int) { reads }
 
     private static let transientDestructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -101,25 +128,24 @@ public actor MemoryStore {
         }
 
         var handle: OpaquePointer?
-        if sqlite3_open_v2(resolvedPath, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(resolvedPath, &handle, flags, nil) == SQLITE_OK, let handle else {
             let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
             sqlite3_close(handle)
             throw MemoryError.databaseOpenFailed(msg)
         }
-        self.db = handle
+        self.connection = Connection(handle)
         try Self.bootstrapSchema(db: handle)
     }
 
-    deinit {
-        if let db {
-            sqlite3_close(db)
-        }
-    }
-
-    private static func bootstrapSchema(db: OpaquePointer?) throws {
+    private static func bootstrapSchema(db: OpaquePointer) throws {
         let sql = """
         PRAGMA busy_timeout = 2000;
         PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -4000;
+        PRAGMA mmap_size = 16777216;
         PRAGMA foreign_keys = ON;
 
         CREATE TABLE IF NOT EXISTS tasks (
@@ -166,16 +192,45 @@ public actor MemoryStore {
         }
     }
 
+    /// Reads a configured SQLite setting without allowing arbitrary PRAGMA commands.
+    public func pragmaValue(_ name: String) throws -> String {
+        let setting = name.lowercased()
+        switch setting {
+        case "busy_timeout", "journal_mode", "synchronous", "temp_store", "cache_size", "mmap_size", "foreign_keys":
+            break
+        default:
+            throw MemoryError.sqlError("Unsupported PRAGMA")
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA \(setting);", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw MemoryError.sqlError(lastError())
+        }
+        defer { sqlite3_finalize(stmt) }
+        return try hasRow(stmt) ? columnText(stmt, 0) : ""
+    }
+
+    private static let secretRegexes: [(NSRegularExpression, String)] = [
+        (try! NSRegularExpression(pattern: "sk-[A-Za-z0-9_-]{20,}"), "API key pattern (sk-...)"),
+        (try! NSRegularExpression(pattern: "ghp_[A-Za-z0-9]{20,}"), "GitHub token pattern"),
+        (try! NSRegularExpression(pattern: "AIza[0-9A-Za-z_-]{30,}"), "Google API key pattern"),
+        (try! NSRegularExpression(pattern: "-----BEGIN [A-Z ]*PRIVATE KEY-----"), "Private key block")
+    ]
+
     /// Data minimization guard: blocks accidental persistence of API keys, tokens, or raw passwords.
     public static func containsLikelySecret(_ text: String) -> String? {
-        let patterns: [(String, String)] = [
-            ("sk-[A-Za-z0-9_-]{20,}", "API key pattern (sk-...)"),
-            ("ghp_[A-Za-z0-9]{20,}", "GitHub token pattern"),
-            ("AIza[0-9A-Za-z_-]{30,}", "Google API key pattern"),
-            ("-----BEGIN [A-Z ]*PRIVATE KEY-----", "Private key block")
-        ]
-        for (pattern, label) in patterns {
-            if text.range(of: pattern, options: .regularExpression) != nil {
+        // Every pattern starts with an ASCII literal. Scan UTF-8 without bridging
+        // ordinary messages to NSString, falling back to regexes for noncontiguous storage.
+        let possible = text.utf8.withContiguousStorageIfAvailable { bytes in
+            guard bytes.count >= 23, let start = bytes.baseAddress else { return false }
+            func contains(_ prefix: StaticString) -> Bool {
+                memmem(start, bytes.count, prefix.utf8Start, prefix.utf8CodeUnitCount) != nil
+            }
+            return contains("sk-") || contains("ghp_") || contains("AIza") || contains("-----BEGIN ")
+        }
+        guard possible != false else { return nil }
+        let range = NSRange(location: 0, length: text.utf16.count)
+        for (regex, label) in secretRegexes {
+            if regex.firstMatch(in: text, range: range) != nil {
                 return label
             }
         }
@@ -186,19 +241,12 @@ public actor MemoryStore {
 
     public func createTask(title: String, state: String = "active", summary: String = "") throws -> TaskRecord {
         let now = Date().timeIntervalSince1970
-        let sql = "INSERT INTO tasks(title, state, last_summary, created_at, updated_at) VALUES(?, ?, ?, ?, ?);"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
-        }
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, title)
-        bindText(stmt, 2, state)
-        bindText(stmt, 3, summary)
-        sqlite3_bind_double(stmt, 4, now)
-        sqlite3_bind_double(stmt, 5, now)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw MemoryError.sqlError(lastError())
+        try execute(.createTask) { stmt in
+            try bindText(stmt, 1, title)
+            try bindText(stmt, 2, state)
+            try bindText(stmt, 3, summary)
+            sqlite3_bind_double(stmt, 4, now)
+            sqlite3_bind_double(stmt, 5, now)
         }
         let id = sqlite3_last_insert_rowid(db)
         return TaskRecord(
@@ -212,64 +260,37 @@ public actor MemoryStore {
     }
 
     public func updateTask(id: Int64, title: String? = nil, state: String? = nil, summary: String? = nil) throws {
-        guard let existing = try getTask(id: id) else { return }
-        let now = Date().timeIntervalSince1970
-        let sql = "UPDATE tasks SET title = ?, state = ?, last_summary = ?, updated_at = ? WHERE id = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
-        }
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, title ?? existing.title)
-        bindText(stmt, 2, state ?? existing.state)
-        bindText(stmt, 3, summary ?? existing.lastSummary)
-        sqlite3_bind_double(stmt, 4, now)
-        sqlite3_bind_int64(stmt, 5, id)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw MemoryError.sqlError(lastError())
+        try execute(.updateTask) { stmt in
+            try bindText(stmt, 1, title)
+            try bindText(stmt, 2, state)
+            try bindText(stmt, 3, summary)
+            sqlite3_bind_double(stmt, 4, Date().timeIntervalSince1970)
+            sqlite3_bind_int64(stmt, 5, id)
         }
     }
 
     public func getTask(id: Int64) throws -> TaskRecord? {
-        let sql = "SELECT id, title, state, last_summary, created_at, updated_at FROM tasks WHERE id = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
+        try withStatement(.getTask) { stmt in
+            sqlite3_bind_int64(stmt, 1, id)
+            return try hasRow(stmt) ? readTaskRow(stmt) : nil
         }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, id)
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return readTaskRow(stmt)
-        }
-        return nil
     }
 
     public func latestResumableTask() throws -> TaskRecord? {
-        let sql = "SELECT id, title, state, last_summary, created_at, updated_at FROM tasks WHERE state IN ('active', 'paused', 'interrupted') ORDER BY updated_at DESC LIMIT 1;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
+        try withStatement(.latestResumableTask) { stmt in
+            try hasRow(stmt) ? readTaskRow(stmt) : nil
         }
-        defer { sqlite3_finalize(stmt) }
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return readTaskRow(stmt)
-        }
-        return nil
     }
 
     public func listTasks(limit: Int = 20) throws -> [TaskRecord] {
-        let sql = "SELECT id, title, state, last_summary, created_at, updated_at FROM tasks ORDER BY updated_at DESC LIMIT ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
+        try withStatement(.listTasks) { stmt in
+            sqlite3_bind_int64(stmt, 1, Int64(limit))
+            var tasks: [TaskRecord] = []
+            while try hasRow(stmt) {
+                tasks.append(readTaskRow(stmt))
+            }
+            return tasks
         }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int(stmt, 1, Int32(limit))
-        var out: [TaskRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            out.append(readTaskRow(stmt))
-        }
-        return out
     }
 
     // MARK: - Notes & Preferences (Review, Edit, Forget)
@@ -282,115 +303,80 @@ public actor MemoryStore {
             throw MemoryError.secretRejected(secretKind)
         }
 
-        let now = Date().timeIntervalSince1970
-        let existingID = try findNoteID(taskID: scope.taskIDValue, scopeKind: scope.kindString, key: trimmedKey)
-        let recordID = existingID ?? UUID().uuidString
-
-        let sql = """
-        INSERT INTO note_files(id, task_id, scope_kind, key_path, content, created_at, updated_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(task_id, scope_kind, key_path) DO UPDATE SET
-            content = excluded.content,
-            updated_at = excluded.updated_at;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
+        return try writeNotes {
+            let now = Date()
+            let existingID = try findNoteID(scope: scope, key: trimmedKey)
+            let recordID = existingID ?? UUID().uuidString
+            try execute(.upsertNote) { stmt in
+                try bindText(stmt, 1, recordID)
+                sqlite3_bind_int64(stmt, 2, scope.taskIDValue)
+                try bindText(stmt, 3, scope.kindString)
+                try bindText(stmt, 4, trimmedKey)
+                try bindText(stmt, 5, trimmedContent)
+                sqlite3_bind_double(stmt, 6, now.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 7, now.timeIntervalSince1970)
+            }
+            // record_id is unindexed in FTS5. A new UUID has no previous row to scan for.
+            if let existingID {
+                try execute(.deleteSearch) { try bindText($0, 1, existingID) }
+            }
+            try execute(.insertSearch) { stmt in
+                try bindText(stmt, 1, recordID)
+                try bindText(stmt, 2, trimmedKey)
+                try bindText(stmt, 3, trimmedContent)
+            }
+            return MemoryRecord(
+                id: recordID, scope: scope, key: trimmedKey, content: trimmedContent,
+                createdAt: now, updatedAt: now
+            )
         }
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, recordID)
-        sqlite3_bind_int64(stmt, 2, scope.taskIDValue)
-        bindText(stmt, 3, scope.kindString)
-        bindText(stmt, 4, trimmedKey)
-        bindText(stmt, 5, trimmedContent)
-        sqlite3_bind_double(stmt, 6, now)
-        sqlite3_bind_double(stmt, 7, now)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw MemoryError.sqlError(lastError())
-        }
-
-        // Keep FTS5 index synchronized
-        try execBind("DELETE FROM note_search WHERE record_id = ?;", texts: [recordID])
-        try execBind("INSERT INTO note_search(record_id, key_path, content) VALUES(?, ?, ?);", texts: [recordID, trimmedKey, trimmedContent])
-
-        return MemoryRecord(
-            id: recordID,
-            scope: scope,
-            key: trimmedKey,
-            content: trimmedContent,
-            createdAt: Date(timeIntervalSince1970: now),
-            updatedAt: Date(timeIntervalSince1970: now)
-        )
     }
 
     public func listNotes(scope: MemoryScope? = nil) throws -> [MemoryRecord] {
-        let sql: String
-        if scope != nil {
-            sql = "SELECT id, task_id, scope_kind, key_path, content, created_at, updated_at FROM note_files WHERE task_id = ? AND scope_kind = ? ORDER BY updated_at DESC;"
-        } else {
-            sql = "SELECT id, task_id, scope_kind, key_path, content, created_at, updated_at FROM note_files ORDER BY task_id ASC, updated_at DESC;"
+        try withStatement(scope == nil ? .listNotes : .listNotesByScope) { stmt in
+            if let scope {
+                try bindScope(stmt, scope)
+            }
+            return try readNotes(stmt)
         }
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
-        }
-        defer { sqlite3_finalize(stmt) }
-        if let scope {
-            sqlite3_bind_int64(stmt, 1, scope.taskIDValue)
-            bindText(stmt, 2, scope.kindString)
-        }
-        var records: [MemoryRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            records.append(readNoteRow(stmt))
-        }
-        return records
     }
 
     public func searchNotes(query: String, limit: Int = 10) throws -> [MemoryRecord] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return try listNotes() }
+        return try matchingNotes(query: trimmed, limit: limit)
+    }
+
+    private func matchingNotes(query: String, limit: Int) throws -> [MemoryRecord] {
         // Sanitize FTS5 query by quoting alphanumeric tokens
-        let tokens = trimmed.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let tokens = query.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
         guard !tokens.isEmpty else { return [] }
         let ftsQuery = tokens.map { "\"\($0)\"*" }.joined(separator: " OR ")
 
-        let sql = """
-        SELECT n.id, n.task_id, n.scope_kind, n.key_path, n.content, n.created_at, n.updated_at
-        FROM note_search s
-        JOIN note_files n ON n.id = s.record_id
-        WHERE note_search MATCH ?
-        ORDER BY bm25(note_search)
-        LIMIT ?;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
+        return try withStatement(.searchNotes) { stmt in
+            try bindText(stmt, 1, ftsQuery)
+            sqlite3_bind_int64(stmt, 2, Int64(limit))
+            return try readNotes(stmt)
         }
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, ftsQuery)
-        sqlite3_bind_int(stmt, 2, Int32(limit))
-        var records: [MemoryRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            records.append(readNoteRow(stmt))
-        }
-        return records
     }
 
     public func forgetNote(id: String) throws {
-        try execBind("DELETE FROM note_files WHERE id = ?;", texts: [id])
-        try execBind("DELETE FROM note_search WHERE record_id = ?;", texts: [id])
+        try writeNotes { try deleteNote(id: id) }
     }
 
     public func forgetNote(scope: MemoryScope, key: String) throws {
-        if let id = try findNoteID(taskID: scope.taskIDValue, scopeKind: scope.kindString, key: key) {
-            try forgetNote(id: id)
+        try writeNotes {
+            if let id = try findNoteID(scope: scope, key: key) {
+                try deleteNote(id: id)
+            }
         }
     }
 
     public func clearScope(_ scope: MemoryScope) throws {
-        let existing = try listNotes(scope: scope)
-        for item in existing {
-            try forgetNote(id: item.id)
+        try writeNotes {
+            // The search index needs the record IDs before note_files is cleared.
+            try execute(.clearScopeSearch) { try bindScope($0, scope) }
+            try execute(.clearScope) { try bindScope($0, scope) }
         }
     }
 
@@ -398,69 +384,75 @@ public actor MemoryStore {
 
     public func appendHistory(taskID: Int64, role: String, text: String) throws {
         let sanitized = Self.containsLikelySecret(text) != nil ? "[redacted sensitive content]" : text
-        let now = Date().timeIntervalSince1970
-        let sql = "INSERT INTO history_entries(task_id, role, text, created_at) VALUES(?, ?, ?, ?);"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
+        try execute(.appendHistory) { stmt in
+            sqlite3_bind_int64(stmt, 1, taskID)
+            try bindText(stmt, 2, role)
+            try bindText(stmt, 3, sanitized)
+            sqlite3_bind_double(stmt, 4, Date().timeIntervalSince1970)
         }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, taskID)
-        bindText(stmt, 2, role)
-        bindText(stmt, 3, sanitized)
-        sqlite3_bind_double(stmt, 4, now)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw MemoryError.sqlError(lastError())
-        }
+        revisions.withLock { $0.history &+= 1 }
     }
 
     public func recentHistory(taskID: Int64, limit: Int = 12) throws -> [ConversationMessage] {
-        let sql = "SELECT role, text, created_at FROM history_entries WHERE task_id = ? ORDER BY id DESC LIMIT ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
+        reads.history &+= 1
+        return try withStatement(.recentHistory) { stmt in
+            sqlite3_bind_int64(stmt, 1, taskID)
+            sqlite3_bind_int64(stmt, 2, Int64(limit))
+            var rows: [ConversationMessage] = []
+            while try hasRow(stmt) {
+                let role = columnText(stmt, 0)
+                let text = columnText(stmt, 1)
+                let ts = sqlite3_column_double(stmt, 2)
+                rows.append(ConversationMessage(role: role, text: text, timestamp: Date(timeIntervalSince1970: ts)))
+            }
+            return rows.reversed()
         }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, taskID)
-        sqlite3_bind_int(stmt, 2, Int32(limit))
-        var rows: [ConversationMessage] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let role = columnText(stmt, 0)
-            let text = columnText(stmt, 1)
-            let ts = sqlite3_column_double(stmt, 2)
-            rows.append(ConversationMessage(role: role, text: text, timestamp: Date(timeIntervalSince1970: ts)))
-        }
-        return rows.reversed()
     }
 
     /// Renders a compact prompt context combining user preferences, global notes, and active task notes.
     public func renderContextBlock(forTaskID taskID: Int64, queryHint: String = "") throws -> String {
-        let prefs = try listNotes(scope: .preference)
-        let globals = try listNotes(scope: .global)
-        let taskNotes = try listNotes(scope: .task(taskID))
-        var lines: [String] = []
-
-        if !prefs.isEmpty {
-            lines.append("[User Preferences]")
-            for p in prefs.prefix(12) {
-                lines.append("- \(p.key): \(p.content)")
+        reads.context &+= 1
+        let matches = queryHint.isEmpty ? [] : try matchingNotes(query: queryHint, limit: 5)
+        var existingIDs: Set<String>? = matches.isEmpty ? nil : []
+        var preferences: [String] = []
+        var globals: [String] = []
+        var taskNotes: [String] = []
+        let limit = 12
+        try withStatement(.renderContextNotes) { stmt in
+            sqlite3_bind_int64(stmt, 1, taskID)
+            while try hasRow(stmt) {
+                // Exclude even older notes from these scopes from the related-notes section.
+                existingIDs?.insert(columnText(stmt, 0))
+                switch columnText(stmt, 1) {
+                case "preference" where preferences.count < limit:
+                    preferences.append(contextLine(stmt))
+                case "global" where globals.count < limit:
+                    globals.append(contextLine(stmt))
+                case "task" where taskNotes.count < limit:
+                    taskNotes.append(contextLine(stmt))
+                default:
+                    continue
+                }
+                if matches.isEmpty && preferences.count == limit && globals.count == limit && taskNotes.count == limit {
+                    break
+                }
             }
+        }
+
+        var lines: [String] = []
+        if !preferences.isEmpty {
+            lines.append("[User Preferences]")
+            lines.append(contentsOf: preferences)
         }
         if !globals.isEmpty {
             lines.append("[Persistent Memory]")
-            for g in globals.prefix(12) {
-                lines.append("- \(g.key): \(g.content)")
-            }
+            lines.append(contentsOf: globals)
         }
         if !taskNotes.isEmpty {
             lines.append("[Current Task Notes & Progress]")
-            for n in taskNotes.prefix(12) {
-                lines.append("- \(n.key): \(n.content)")
-            }
+            lines.append(contentsOf: taskNotes)
         }
-        if !queryHint.isEmpty {
-            let matches = try searchNotes(query: queryHint, limit: 5)
-            let existingIDs = Set((prefs + globals + taskNotes).map(\.id))
+        if let existingIDs {
             let extra = matches.filter { !existingIDs.contains($0.id) }
             if !extra.isEmpty {
                 lines.append("[Related Prior Notes]")
@@ -472,40 +464,162 @@ public actor MemoryStore {
         return lines.joined(separator: "\n")
     }
 
-    // MARK: - Helpers
-
-    private func findNoteID(taskID: Int64, scopeKind: String, key: String) throws -> String? {
-        let sql = "SELECT id FROM note_files WHERE task_id = ? AND scope_kind = ? AND key_path = ? LIMIT 1;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
-        }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, taskID)
-        bindText(stmt, 2, scopeKind)
-        bindText(stmt, 3, key)
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return columnText(stmt, 0)
-        }
-        return nil
+    private func contextLine(_ stmt: OpaquePointer) -> String {
+        "- \(columnText(stmt, 2)): \(columnText(stmt, 3))"
     }
 
-    private func execBind(_ sql: String, texts: [String]) throws {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw MemoryError.sqlError(lastError())
-        }
-        defer { sqlite3_finalize(stmt) }
-        for (idx, val) in texts.enumerated() {
-            bindText(stmt, Int32(idx + 1), val)
-        }
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw MemoryError.sqlError(lastError())
+    // MARK: - Note transactions
+
+    private func writeNotes<T>(_ changes: () throws -> T) throws -> T {
+        try execute(.begin)
+        do {
+            let result = try changes()
+            try execute(.commit)
+            revisions.withLock { $0.notes &+= 1 }
+            return result
+        } catch {
+            try? execute(.rollback)
+            throw error
         }
     }
 
-    private func bindText(_ stmt: OpaquePointer?, _ index: Int32, _ value: String) {
-        sqlite3_bind_text(stmt, index, value, -1, Self.transientDestructor)
+    private func findNoteID(scope: MemoryScope, key: String) throws -> String? {
+        try withStatement(.findNoteID) { stmt in
+            try bindScope(stmt, scope)
+            try bindText(stmt, 3, key)
+            return try hasRow(stmt) ? columnText(stmt, 0) : nil
+        }
+    }
+
+    private func deleteNote(id: String) throws {
+        try execute(.deleteNote) { try bindText($0, 1, id) }
+        try execute(.deleteSearch) { try bindText($0, 1, id) }
+    }
+
+    // MARK: - Prepared statements
+
+    private enum Statement: String {
+        case begin = "BEGIN IMMEDIATE;"
+        case commit = "COMMIT;"
+        case rollback = "ROLLBACK;"
+
+        case createTask = "INSERT INTO tasks(title, state, last_summary, created_at, updated_at) VALUES(?, ?, ?, ?, ?);"
+        case updateTask = """
+            UPDATE tasks SET title = COALESCE(?, title), state = COALESCE(?, state),
+                last_summary = COALESCE(?, last_summary), updated_at = ?
+            WHERE id = ?;
+            """
+        case getTask = "SELECT id, title, state, last_summary, created_at, updated_at FROM tasks WHERE id = ?;"
+        case latestResumableTask = """
+            SELECT id, title, state, last_summary, created_at, updated_at FROM tasks
+            WHERE state IN ('active', 'paused', 'interrupted') ORDER BY updated_at DESC LIMIT 1;
+            """
+        case listTasks = """
+            SELECT id, title, state, last_summary, created_at, updated_at FROM tasks
+            ORDER BY updated_at DESC LIMIT ?;
+            """
+
+        case findNoteID = "SELECT id FROM note_files WHERE task_id = ? AND scope_kind = ? AND key_path = ? LIMIT 1;"
+        case upsertNote = """
+            INSERT INTO note_files(id, task_id, scope_kind, key_path, content, created_at, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id, scope_kind, key_path) DO UPDATE SET
+                content = excluded.content,
+                updated_at = excluded.updated_at;
+            """
+        case deleteNote = "DELETE FROM note_files WHERE id = ?;"
+        case deleteSearch = "DELETE FROM note_search WHERE record_id = ?;"
+        case insertSearch = "INSERT INTO note_search(record_id, key_path, content) VALUES(?, ?, ?);"
+        case clearScopeSearch = """
+            DELETE FROM note_search WHERE record_id IN (
+                SELECT id FROM note_files WHERE task_id = ? AND scope_kind = ?
+            );
+            """
+        case clearScope = "DELETE FROM note_files WHERE task_id = ? AND scope_kind = ?;"
+        case listNotes = """
+            SELECT id, task_id, scope_kind, key_path, content, created_at, updated_at FROM note_files
+            ORDER BY task_id ASC, updated_at DESC;
+            """
+        case listNotesByScope = """
+            SELECT id, task_id, scope_kind, key_path, content, created_at, updated_at FROM note_files
+            WHERE task_id = ? AND scope_kind = ? ORDER BY updated_at DESC;
+            """
+        case renderContextNotes = """
+            SELECT id, scope_kind, key_path, content FROM note_files
+            WHERE (task_id = 0 AND scope_kind IN ('preference', 'global')) OR (task_id = ? AND scope_kind = 'task')
+            ORDER BY updated_at DESC;
+            """
+        case searchNotes = """
+            SELECT n.id, n.task_id, n.scope_kind, n.key_path, n.content, n.created_at, n.updated_at
+            FROM note_search s
+            JOIN note_files n ON n.id = s.record_id
+            WHERE note_search MATCH ?
+            ORDER BY bm25(note_search)
+            LIMIT ?;
+            """
+
+        case appendHistory = "INSERT INTO history_entries(task_id, role, text, created_at) VALUES(?, ?, ?, ?);"
+        case recentHistory = "SELECT role, text, created_at FROM history_entries WHERE task_id = ? ORDER BY id DESC LIMIT ?;"
+    }
+
+    // Synchronous actor isolation keeps each cached statement exclusive until reset.
+    private func withStatement<T>(_ query: Statement, _ body: (OpaquePointer) throws -> T) throws -> T {
+        let stmt: OpaquePointer
+        if let cached = connection.statements[query] {
+            stmt = cached
+        } else {
+            var prepared: OpaquePointer?
+            guard sqlite3_prepare_v2(db, query.rawValue, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+                throw MemoryError.sqlError(lastError())
+            }
+            connection.statements[query] = prepared
+            stmt = prepared
+        }
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+        return try body(stmt)
+    }
+
+    private func execute(_ query: Statement, bind: (OpaquePointer) throws -> Void = { _ in }) throws {
+        try withStatement(query) { stmt in
+            try bind(stmt)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw MemoryError.sqlError(lastError())
+            }
+        }
+    }
+
+    private func hasRow(_ stmt: OpaquePointer) throws -> Bool {
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw MemoryError.sqlError(lastError())
+        }
+    }
+
+    private func readNotes(_ stmt: OpaquePointer) throws -> [MemoryRecord] {
+        var records: [MemoryRecord] = []
+        while try hasRow(stmt) {
+            records.append(readNoteRow(stmt))
+        }
+        return records
+    }
+
+    private func bindScope(_ stmt: OpaquePointer, _ scope: MemoryScope) throws {
+        sqlite3_bind_int64(stmt, 1, scope.taskIDValue)
+        try bindText(stmt, 2, scope.kindString)
+    }
+
+    private func bindText(_ stmt: OpaquePointer, _ index: Int32, _ value: String?) throws {
+        let result: Int32
+        if let value {
+            result = sqlite3_bind_text(stmt, index, value, -1, Self.transientDestructor)
+        } else {
+            result = sqlite3_bind_null(stmt, index)
+        }
+        guard result == SQLITE_OK else { throw MemoryError.sqlError(lastError()) }
     }
 
     private func columnText(_ stmt: OpaquePointer?, _ index: Int32) -> String {
@@ -544,6 +658,6 @@ public actor MemoryStore {
     }
 
     private func lastError() -> String {
-        db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown sqlite error"
+        String(cString: sqlite3_errmsg(db))
     }
 }
