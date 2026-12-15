@@ -1,0 +1,13 @@
+.build/
+.swiftpm/
+*.xcuserstate
+.DS_Store
+dist/
+docs/evidence/
+*.zip
+*.dmg
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+.env.*

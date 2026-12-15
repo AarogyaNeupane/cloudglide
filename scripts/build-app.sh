@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_NAME="Cloudglide"
+BUILD_CONFIG="${1:-release}"
+DIST_DIR="$ROOT_DIR/dist"
+APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
+
+# Detect any prior stable (non-ad-hoc) signing authority before replacing the bundle so rebuilds
+# do not silently downgrade to ad-hoc and invalidate macOS TCC permissions.
+PREV_AUTHORITY=""
+for EXISTING_BUNDLE in "$APP_BUNDLE" "/Applications/${APP_NAME}.app"; do
+  if [[ -d "$EXISTING_BUNDLE" ]]; then
+    CODESIGN_INFO="$(codesign -dvv "$EXISTING_BUNDLE" 2>&1 || true)"
+    if ! grep -q '^Signature=adhoc$' <<<"$CODESIGN_INFO"; then
+      PREV_AUTHORITY="$(awk -F= '/^Authority=/ {print $2; exit}' <<<"$CODESIGN_INFO")"
+      if [[ -n "$PREV_AUTHORITY" ]]; then
+        break
+      fi
+    fi
+  fi
+done
+
+SIGN_IDENTITY="${CLOUDGLIDE_SIGN_IDENTITY:-}"
+IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="$(awk -F'"' '/Developer ID Application:/ {print $2; exit}' <<<"$IDENTITIES")"
+fi
+if [[ -z "$SIGN_IDENTITY" && -n "$PREV_AUTHORITY" ]]; then
+  if grep -Fq "\"$PREV_AUTHORITY\"" <<<"$IDENTITIES"; then
+    SIGN_IDENTITY="$PREV_AUTHORITY"
+  fi
+fi
+if [[ -z "$SIGN_IDENTITY" && -n "$PREV_AUTHORITY" && "${CLOUDGLIDE_ALLOW_ADHOC:-0}" != "1" ]]; then
+  echo "Error: existing bundle uses stable signature '$PREV_AUTHORITY', but no stable signing identity is available." >&2
+  echo "Refusing to fall back to ad-hoc signing so macOS permissions are preserved. Set CLOUDGLIDE_SIGN_IDENTITY or CLOUDGLIDE_ALLOW_ADHOC=1 to override." >&2
+  exit 1
+fi
+
+echo "Building Cloudglide ($BUILD_CONFIG)..."
+cd "$ROOT_DIR"
+swift build -c "$BUILD_CONFIG"
+
+BIN_PATH="$ROOT_DIR/.build/${BUILD_CONFIG}/cloudglide"
+if [[ ! -x "$BIN_PATH" ]]; then
+  BIN_PATH="$(swift build -c "$BUILD_CONFIG" --show-bin-path)/cloudglide"
+fi
+
+rm -rf "$APP_BUNDLE"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Cloudglide"
+chmod +x "$APP_BUNDLE/Contents/MacOS/Cloudglide"
+mkdir -p "$APP_BUNDLE/Contents/Frameworks"
+cp -RX "$(dirname "$BIN_PATH")/CTranscribe.framework" "$APP_BUNDLE/Contents/Frameworks/"
+cp -X .build/artifacts/cloudglide/CTranscribe/TranscribeCpp.xcframework/LICENSE* "$APP_BUNDLE/Contents/Resources/"
+
+if [[ -f "$ROOT_DIR/assets/icon.svg" ]]; then
+  bash scripts/icon.sh "$APP_BUNDLE/Contents/Resources/Cloudglide.icns"
+fi
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Cloudglide</string>
+  <key>CFBundleExecutable</key>
+  <string>Cloudglide</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.cloudglide.desktop</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleIconFile</key>
+  <string>Cloudglide.icns</string>
+  <key>CFBundleName</key>
+  <string>Cloudglide</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.3.0</string>
+  <key>CFBundleVersion</key>
+  <string>3</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Cloudglide uses your microphone so you can speak naturally to your Mac assistant.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Cloudglide views your screen to understand context and verify desktop actions.</string>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>Cloudglide uses Accessibility to inspect UI controls and perform mouse and keyboard actions when you ask.</string>
+</dict>
+</plist>
+PLIST
+
+# Sign with the resolved stable signing identity when available so macOS preserves
+# Screen Recording / Accessibility / Microphone permissions across rebuilds; fallback to ad-hoc
+# only when no prior stable signature exists (or CLOUDGLIDE_ALLOW_ADHOC=1).
+codesign --force --timestamp=none --sign "${SIGN_IDENTITY:--}" "$APP_BUNDLE/Contents/Frameworks/CTranscribe.framework"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "Signing with identity: $SIGN_IDENTITY"
+  codesign --force --deep --options runtime --entitlements "$ROOT_DIR/scripts/Cloudglide.entitlements" --sign "$SIGN_IDENTITY" "$APP_BUNDLE" 2>/dev/null || codesign --force --deep --entitlements "$ROOT_DIR/scripts/Cloudglide.entitlements" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+  echo "No stable signing identity found; using ad-hoc signature"
+  codesign --force --deep --entitlements "$ROOT_DIR/scripts/Cloudglide.entitlements" --sign - "$APP_BUNDLE"
+fi
+
+codesign --verify --deep --strict "$APP_BUNDLE"
+
+echo "Built standalone app bundle: $APP_BUNDLE"
+echo "Launch with: open \"$APP_BUNDLE\""
