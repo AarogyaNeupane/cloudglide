@@ -4,6 +4,56 @@ import Darwin
 import os
 import CloudglideCore
 
+/// Incrementally splits a byte stream on LF, accepting CRLF and a final unterminated line.
+public struct JSONLLineFramer: Sendable {
+    private var buffer = Data()
+    private var readOffset: Int = 0
+
+    public init() {}
+
+    public var unconsumedByteCount: Int { buffer.count - readOffset }
+    public var readCursorOffset: Int { readOffset }
+    public var storageByteCount: Int { buffer.count }
+
+    public mutating func append(_ chunk: Data) -> [Data] {
+        // A previous append already searched every byte of the unfinished line.
+        let previousCount = buffer.count
+        buffer.append(chunk)
+        var searchStart = buffer.startIndex + previousCount
+        var lines: [Data] = []
+        while let newline = buffer[searchStart...].firstIndex(of: 0x0A) {
+            lines.append(line(endingAt: newline))
+            searchStart = newline + 1
+            readOffset = searchStart - buffer.startIndex
+        }
+
+        if readOffset == buffer.count {
+            buffer.removeAll(keepingCapacity: buffer.count <= 64 * 1024)
+            readOffset = 0
+        } else if readOffset >= 4096 && readOffset * 2 >= buffer.count {
+            buffer = buffer.subdata(in: (buffer.startIndex + readOffset)..<buffer.endIndex)
+            readOffset = 0
+        }
+        return lines
+    }
+
+    public mutating func finish() -> Data? {
+        defer { reset() }
+        return unconsumedByteCount == 0 ? nil : line(endingAt: buffer.endIndex)
+    }
+
+    public mutating func reset() {
+        buffer = Data()
+        readOffset = 0
+    }
+
+    private func line(endingAt end: Data.Index) -> Data {
+        let start = buffer.startIndex + readOffset
+        let hasCR = end > start && buffer[end - 1] == 0x0D
+        return buffer.subdata(in: start..<(hasCR ? end - 1 : end))
+    }
+}
+
 private struct JSONObjectBox: @unchecked Sendable {
     let value: [String: Any]
 }
@@ -15,13 +65,31 @@ private final class AppServerProcessHandle: @unchecked Sendable {
     private var stdinHandle: FileHandle?
     private var sessionWorkDir: URL?
 
-    func attach(process: Process, stdin: FileHandle, readSource: DispatchSourceRead, workDir: URL) {
+    func attach(process: Process, stdin: FileHandle, stdout: FileHandle, workDir: URL) -> AsyncStream<Data> {
+        // Dispatch serializes events from this source. A single consumer preserves their order
+        // across the actor boundary, including the last bytes before EOF.
+        let (chunks, output) = AsyncStream<Data>.makeStream()
+        let source = DispatchSource.makeReadSource(fileDescriptor: stdout.fileDescriptor, queue: .global(qos: .userInitiated))
+        source.setEventHandler { [weak source] in
+            let chunk = stdout.availableData
+            if chunk.isEmpty {
+                source?.cancel()
+            } else {
+                output.yield(chunk)
+            }
+        }
+        source.setCancelHandler {
+            try? stdout.close()
+            output.finish()
+        }
         lock.withLock {
             self.process = process
             self.stdinHandle = stdin
-            self.stdoutReadSource = readSource
+            self.stdoutReadSource = source
             self.sessionWorkDir = workDir
         }
+        source.resume()
+        return chunks
     }
 
     var isRunning: Bool {
@@ -53,6 +121,9 @@ private final class AppServerProcessHandle: @unchecked Sendable {
         try? stdin?.close()
         if let proc, proc.isRunning {
             proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(300)) {
+                if proc.isRunning { _ = Darwin.kill(proc.processIdentifier, SIGKILL) }
+            }
         }
         if let dir {
             try? FileManager.default.removeItem(at: dir)
@@ -80,9 +151,10 @@ public actor CodexAppServerSession {
     private let serviceTier: String
 
     private let handle = AppServerProcessHandle()
-    private var stdoutBuffer = Data()
+    private var stdoutFramer = JSONLLineFramer()
     private var threadID: String?
     private var activeTurnID: String?
+    private var interruptedTurnIDs = Set<String>()
     private var activeTurnGeneration: UInt64 = 0
     private var processGeneration = 0
     private var nextRequestID: Int = 1
@@ -112,9 +184,25 @@ public actor CodexAppServerSession {
     ) {
         self.codexPath = codexPath
         self.overrideArguments = overrideArguments
-        self.model = model
-        self.reasoningEffort = reasoningEffort
-        self.serviceTier = serviceTier
+        self.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reasoningEffort = Self.normalizeReasoningEffort(reasoningEffort, for: model)
+        self.serviceTier = Self.resolveServiceTier(for: model, requested: serviceTier)
+    }
+
+    public static func resolveServiceTier(for model: String, requested: String) -> String {
+        let tier = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard tier.isEmpty || tier == "ultrafast" else { return tier }
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return name == "gpt-6.2-sol" ? "ultrafast" : "priority"
+    }
+
+    public static func normalizeReasoningEffort(_ effort: String, for model: String) -> String {
+        let value = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value.isEmpty || (name == "gpt-6.3-astra" && value == "none") {
+            return "low"
+        }
+        return value
     }
 
     deinit {
@@ -134,17 +222,25 @@ public actor CodexAppServerSession {
         processGeneration &+= 1
         failAllPending(ProviderError.cancelled)
         handle.tearDown()
-        stdoutBuffer = Data()
+        stdoutFramer.reset()
         threadID = nil
+        interruptedTurnIDs.removeAll()
         activeTurnID = nil
         activeTurnCompletedResult = nil
+        activeTurnOnDelta = nil
         turnsOnCurrentThread = 0
     }
 
     public func interruptActiveTurn() async {
+        interruptTurn(generation: activeTurnGeneration)
+    }
+
+    private func interruptTurn(generation: UInt64) {
+        guard generation == activeTurnGeneration else { return }
         let tid = threadID
         let turnID = activeTurnID
         if let tid, let turnID {
+            interruptedTurnIDs.insert(turnID)
             let reqID = allocateRequestID()
             let payload: [String: Any] = [
                 "jsonrpc": "2.0",
@@ -175,10 +271,6 @@ public actor CodexAppServerSession {
         try Task.checkCancellation()
         try await ensureReady()
 
-        // Recycle thread periodically to keep context window lean & fast
-        if turnsOnCurrentThread >= maxTurnsPerThread {
-            try await startFreshThread()
-        }
         guard let tid = threadID else {
             throw ProviderError.invalidResponse("codex app-server thread not initialized")
         }
@@ -198,17 +290,27 @@ public actor CodexAppServerSession {
         activeTurnID = nil
         activeTurnCompletedResult = nil
         activeTurnOnDelta = onDelta
+        defer {
+            if activeTurnGeneration == turnGen {
+                activeTurnOnDelta = nil
+                activeTurnID = nil
+            }
+        }
 
-        var params: [String: Any] = [
+        let params: [String: Any] = [
             "threadId": tid,
+            "model": model,
+            "serviceTier": serviceTier,
             "effort": reasoningEffort,
             "input": inputs
         ]
-        if !effectiveServiceTier.isEmpty {
-            params["serviceTier"] = effectiveServiceTier
-        }
 
+        let generation = processGeneration
         let startReplyBox = try await sendRequest(method: "turn/start", params: params, timeoutSeconds: 10.0)
+        guard generation == processGeneration else { throw ProviderError.cancelled }
+        if threadID == nil && activeTurnCompletedResult == nil {
+            throw ProviderError.processFailed(-1, "codex app-server disconnected")
+        }
         let startReply = startReplyBox.value
         if let turnObj = startReply["turn"] as? [String: Any], let id = turnObj["id"] as? String {
             activeTurnID = id
@@ -224,7 +326,7 @@ public actor CodexAppServerSession {
                     return
                 }
                 if Task.isCancelled {
-                    Task { [weak self] in await self?.interruptActiveTurn() }
+                    self.interruptTurn(generation: turnGen)
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -236,7 +338,7 @@ public actor CodexAppServerSession {
             }
         } onCancel: {
             Task { [weak self] in
-                await self?.interruptActiveTurn()
+                await self?.interruptTurn(generation: turnGen)
             }
         }
 
@@ -246,97 +348,87 @@ public actor CodexAppServerSession {
 
     // MARK: - Lifecycle
 
-    private var effectiveServiceTier: String {
-        // `gpt-6.2-sol` supports "ultrafast"; other Codex models support "priority".
-        if serviceTier == "ultrafast" && model != "gpt-6.2-sol" {
-            return "priority"
-        }
-        return serviceTier
-    }
-
     private func ensureReady() async throws {
-        if handle.isRunning, threadID != nil {
+        try Task.checkCancellation()
+        let needsLaunch = !handle.isRunning || threadID == nil
+        if needsLaunch {
+            shutdown()
+        } else if turnsOnCurrentThread < maxTurnsPerThread {
             return
         }
-        shutdown()
 
+        let generation = processGeneration
+        do {
+            if needsLaunch {
+                try launchServer(generation: generation)
+                _ = try await sendRequest(
+                    method: "initialize",
+                    params: ["clientInfo": ["name": "cloudglide", "version": "0.2.0"]],
+                    timeoutSeconds: 8.0
+                )
+                try checkServer(generation: generation)
+                try writeJSONLine([
+                    "jsonrpc": "2.0",
+                    "method": "initialized",
+                    "params": [:]
+                ])
+            }
+            // A new ephemeral thread also bounds context on long-running sessions.
+            try await startFreshThread()
+        } catch {
+            // Another request may already have replaced this process while we were suspended.
+            if generation == processGeneration { shutdown() }
+            throw error
+        }
+    }
+
+    private func checkServer(generation: Int) throws {
+        try Task.checkCancellation()
+        guard generation == processGeneration else { throw ProviderError.cancelled }
+        guard handle.isRunning else {
+            throw ProviderError.processFailed(-1, "codex app-server disconnected")
+        }
+    }
+
+    private func launchServer(generation: Int) throws {
         guard FileManager.default.isExecutableFile(atPath: codexPath) else {
             throw ProviderError.binaryNotFound("codex")
         }
 
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("cloudglide-appserver-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: Int16(0o700))])
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: codexPath)
         proc.arguments = overrideArguments ?? Self.leanServerArguments(reasoningEffort: reasoningEffort)
         proc.currentDirectoryURL = workDir
 
-        var env = ProcessInfo.processInfo.environment
-        let home = NSHomeDirectory()
-        let requiredPaths = ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        let existing = (env["PATH"] ?? "").split(separator: ":").map(String.init)
-        env["PATH"] = (requiredPaths + existing).reduce(into: [String]()) { acc, item in
-            if !item.isEmpty && !acc.contains(item) { acc.append(item) }
-        }.joined(separator: ":")
-        proc.environment = env
+        proc.environment = CodexSubscriptionProvider.buildSubprocessEnvironment()
 
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        proc.standardError = FileHandle.nullDevice
 
         do {
             try Task.checkCancellation()
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: Int16(0o700))])
             try CancellableProcess.prepareInput(inPipe)
             try proc.run()
         } catch {
             try? fm.removeItem(at: workDir)
             throw error
         }
-        self.stdoutBuffer = Data()
 
-        // Drain stderr passively so pipe never blocks
-        errPipe.fileHandleForReading.readabilityHandler = { h in
-            _ = h.availableData
-        }
-
-        // Async non-blocking DispatchSource reader for stdout JSONL lines
-        let outFD = outPipe.fileHandleForReading.fileDescriptor
-        let source = DispatchSource.makeReadSource(fileDescriptor: outFD, queue: DispatchQueue.global(qos: .userInitiated))
-        let generation = processGeneration
-        source.setEventHandler { [weak self] in
-            let chunk = outPipe.fileHandleForReading.availableData
-            Task { [weak self] in
+        let chunks = handle.attach(process: proc, stdin: inPipe.fileHandleForWriting,
+                                   stdout: outPipe.fileHandleForReading, workDir: workDir)
+        Task { [weak self] in
+            for await chunk in chunks {
                 await self?.handleStdoutChunk(chunk, generation: generation)
             }
+            await self?.handleStdoutChunk(Data(), generation: generation)
         }
-        source.setCancelHandler {
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
-        }
-        handle.attach(process: proc, stdin: inPipe.fileHandleForWriting, readSource: source, workDir: workDir)
-        source.resume()
-
-        // 1. JSON-RPC initialize handshake
-        _ = try await sendRequest(
-            method: "initialize",
-            params: [
-                "clientInfo": ["name": "cloudglide", "version": "0.2.0"]
-            ],
-            timeoutSeconds: 8.0
-        )
-        try writeJSONLine([
-            "jsonrpc": "2.0",
-            "method": "initialized",
-            "params": [:]
-        ])
-
-        // 2. Start warm ephemeral thread with system instructions loaded ONCE for KV-cache hits
-        try await startFreshThread()
     }
 
     private static func leanServerArguments(reasoningEffort: String) -> [String] {
@@ -378,20 +470,20 @@ public actor CodexAppServerSession {
     private func startFreshThread() async throws {
         var params: [String: Any] = [
             "model": model,
+            "serviceTier": serviceTier,
             "sandbox": "read-only",
             "approvalPolicy": "never",
             "ephemeral": true,
             "baseInstructions": DecisionPrompt.buildSystemInstructions(),
             "developerInstructions": ""
         ]
-        if !effectiveServiceTier.isEmpty {
-            params["serviceTier"] = effectiveServiceTier
-        }
         if let dir = handle.workDir {
             params["cwd"] = dir.path
         }
 
+        let generation = processGeneration
         let res = try await sendRequest(method: "thread/start", params: params, timeoutSeconds: 10.0).value
+        try checkServer(generation: generation)
         let tid = (res["thread"] as? [String: Any])?["id"] as? String
             ?? (res["threadId"] as? String)
             ?? (res["id"] as? String)
@@ -399,6 +491,7 @@ public actor CodexAppServerSession {
             throw ProviderError.invalidResponse("codex app-server thread/start did not return thread id")
         }
         self.threadID = tid
+        interruptedTurnIDs.removeAll()
         self.turnsOnCurrentThread = 0
     }
 
@@ -466,7 +559,7 @@ public actor CodexAppServerSession {
         guard generation == activeTurnGeneration else { return }
         if let cont = activeTurnContinuation {
             activeTurnContinuation = nil
-            Task { await interruptActiveTurn() }
+            interruptTurn(generation: generation)
             cont.resume(throwing: ProviderError.processFailed(-1, "codex app-server turn timed out"))
         }
     }
@@ -474,19 +567,20 @@ public actor CodexAppServerSession {
     private func handleStdoutChunk(_ chunk: Data, generation: Int) {
         guard generation == processGeneration else { return }
         if chunk.isEmpty {
+            if let trailing = stdoutFramer.finish() { dispatchJSONLine(trailing) }
             failAllPending(ProviderError.processFailed(-1, "codex app-server disconnected"))
+            // Preserve a completed turn that arrived just before EOF until decide() resumes.
+            handle.tearDown()
+            threadID = nil
             return
         }
-        stdoutBuffer.append(chunk)
-        while let newlineIdx = stdoutBuffer.firstIndex(of: 0x0A) {
-            let lineData = stdoutBuffer.subdata(in: stdoutBuffer.startIndex..<newlineIdx)
-            stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...newlineIdx)
-            guard !lineData.isEmpty,
-                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                continue
-            }
-            dispatchJSONRPC(obj)
-        }
+        for line in stdoutFramer.append(chunk) { dispatchJSONLine(line) }
+    }
+
+    private func dispatchJSONLine(_ line: Data) {
+        guard !line.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        dispatchJSONRPC(obj)
     }
 
     private func finishActiveTurn(_ result: Result<TurnStreamResult, Error>) {
@@ -505,8 +599,10 @@ public actor CodexAppServerSession {
             if let err = msg["error"] as? [String: Any] {
                 let message = (err["message"] as? String) ?? "\(err)"
                 cont.resume(throwing: ProviderError.processFailed(-1, message))
+            } else if let result = msg["result"] as? [String: Any] {
+                cont.resume(returning: JSONObjectBox(value: result))
             } else {
-                cont.resume(returning: JSONObjectBox(value: (msg["result"] as? [String: Any]) ?? [:]))
+                cont.resume(throwing: ProviderError.invalidResponse("Invalid codex app-server response"))
             }
             return
         }
@@ -527,12 +623,11 @@ public actor CodexAppServerSession {
         let params = (msg["params"] as? [String: Any]) ?? [:]
 
         // Ignore stale notifications belonging to an already-interrupted turn
-        if let currentTurnID = activeTurnID {
-            let eventTurnID = (params["turnId"] as? String)
-                ?? ((params["turn"] as? [String: Any])?["id"] as? String)
-            if let eventTurnID, !eventTurnID.isEmpty, eventTurnID != currentTurnID {
-                return
-            }
+        let eventTurnID = (params["turnId"] as? String)
+            ?? ((params["turn"] as? [String: Any])?["id"] as? String)
+        if let eventTurnID, !eventTurnID.isEmpty {
+            if interruptedTurnIDs.contains(eventTurnID) { return }
+            if let activeTurnID, activeTurnID != eventTurnID { return }
         }
 
         switch method {
