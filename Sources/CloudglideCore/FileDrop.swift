@@ -76,8 +76,10 @@ public enum FileDrop {
             let attributes = try? fileManager.attributesOfItem(atPath: (path as NSString).resolvingSymlinksInPath)
             guard attributes?[.type] as? FileAttributeType == .typeRegular else { return .failure(.notAFile(raw)) }
             guard fileManager.isReadableFile(atPath: path) else { return .failure(.unreadable(raw)) }
-            if seen.insert(path).inserted {
-                urls.append(URL(fileURLWithPath: path))
+            // Drop the file the path resolves to now, so a symbolic link cannot be retargeted after this check.
+            let resolved = (path as NSString).resolvingSymlinksInPath
+            if seen.insert(resolved).inserted {
+                urls.append(URL(fileURLWithPath: resolved))
             }
         }
         return .success(urls)
@@ -171,7 +173,19 @@ public enum FileDrop {
         if secretExtensions.contains((name as NSString).pathExtension) {
             return "its file type usually holds keys or credentials"
         }
+        // .key is both a Keynote document and a common private key extension. Keynote documents
+        // are zip archives; anything else with this extension is treated as a key.
+        if (name as NSString).pathExtension == "key" && !isZipArchive(atPath: path) {
+            return "it looks like a private key file"
+        }
         return nil
+    }
+
+    private static func isZipArchive(atPath path: String) -> Bool {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? handle.close() }
+        let magic = (try? handle.read(upToCount: 4)) ?? Data()
+        return magic == Data([0x50, 0x4B, 0x03, 0x04])
     }
 
     /// Where Cloudglide's drag source appears when the action has no explicit start: a short,

@@ -144,11 +144,11 @@ enum DragAndDropTests {
         guard case .success(let fromHome) = FileDrop.resolve(["~/photo.jpg"], home: root.path) else {
             throw TestFailure(message: "~ paths should expand against the home folder")
         }
-        try expectEqual(fromHome.first?.path, (photo.path as NSString).standardizingPath)
+        try expectEqual(fromHome.first?.path, (photo.path as NSString).resolvingSymlinksInPath)
         guard case .success(let fromURL) = FileDrop.resolve([photo.absoluteString]) else {
             throw TestFailure(message: "file:// URLs should resolve")
         }
-        try expectEqual(fromURL.first?.path, (photo.path as NSString).standardizingPath)
+        try expectEqual(fromURL.first?.path, (photo.path as NSString).resolvingSymlinksInPath)
         guard case .success = FileDrop.resolve(["\"\(photo.path)\""]) else {
             throw TestFailure(message: "Quoted paths should resolve")
         }
@@ -160,7 +160,7 @@ enum DragAndDropTests {
         guard case .success(let viaLink) = FileDrop.resolve([link.path]) else {
             throw TestFailure(message: "A symlink to a regular file resolves")
         }
-        try expectEqual(viaLink.count, 1)
+        try expectEqual(viaLink.first?.path, (photo.path as NSString).resolvingSymlinksInPath, "A link is pinned to the file it points to now")
         try expectEqual(FileDrop.canonicalPaths(["~/photo.jpg", root.path + "/photo.jpg", " "], home: root.path), [((root.path as NSString).appendingPathComponent("photo.jpg") as NSString).standardizingPath],
                         "Equivalent spellings of the same file collapse for the replay guard")
 
@@ -188,8 +188,7 @@ enum DragAndDropTests {
         try expectEqual(FileDrop.sensitivityReason(for: "~/Downloads/photo.jpg", home: home), nil, "Ordinary images")
         try expectEqual(FileDrop.sensitivityReason(for: "~/Library/Mobile Documents/com~apple~CloudDocs/report.pdf", home: home), nil, "iCloud Drive files")
         try expectEqual(FileDrop.sensitivityReason(for: "~/Library/CloudStorage/Dropbox/deck.key.pdf", home: home), nil, "Cloud storage files")
-        try expectEqual(FileDrop.sensitivityReason(for: "~/Documents/Quarterly.key", home: home), nil, "Keynote decks")
-        try expect(FileDrop.sensitivityReason(for: "/users/TESTER/library/Keychains/login.keychain-db", home: home) != nil, "Case-insensitive home and Library match")
+        try expect(FileDrop.sensitivityReason(for: "/users/TESTER/library/Preferences/notes.txt", home: home) != nil, "Case-insensitive home and Library match")
         try expect(FileDrop.sensitivityReason(for: "~", home: home) != nil, "The whole home folder")
 
         let fm = FileManager.default
@@ -202,6 +201,13 @@ enum DragAndDropTests {
         let innocent = fakeHome.appendingPathComponent("Desktop/notes.txt")
         try fm.createSymbolicLink(at: innocent, withDestinationURL: secretFile)
         try expect(FileDrop.sensitivityReason(for: innocent.path, home: fakeHome.path) != nil, "A harmless-looking symlink to a hidden file still needs confirmation")
+
+        let keynote = fakeHome.appendingPathComponent("Desktop/Quarterly.key")
+        try Data([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00]).write(to: keynote)
+        try expectEqual(FileDrop.sensitivityReason(for: keynote.path, home: fakeHome.path), nil, "Keynote decks (zip archives) are ordinary files")
+        let tlsKey = fakeHome.appendingPathComponent("Desktop/server.key")
+        try Data("-----BEGIN PRIVATE KEY-----\nMIIE\n".utf8).write(to: tlsKey)
+        try expect(FileDrop.sensitivityReason(for: tlsKey.path, home: fakeHome.path) != nil, "PEM private keys with a .key extension need confirmation")
 
         let policy = SafetyPolicy()
         let upload = policy.assess(
@@ -216,7 +222,16 @@ enum DragAndDropTests {
             bundleID: "com.google.Chrome"
         )
         try expectEqual(secret.tier, .consequential, "Dropping a credential file requires confirmation")
-        try expect(secret.reason.contains("id_rsa") && secret.reason.contains("Google Chrome"), "Confirmation names the file and the destination app")
+        try expect(secret.reason.contains("id_rsa"), "Confirmation names the file")
+        let several = policy.assess(
+            action: DesktopAction(kind: .drag, toX: 900, toY: 500, filePaths: ["~/Movies/clip.mp4", "~/.ssh/id_rsa", "~/.aws/credentials"], reason: "Drop files"),
+            targetApp: "Finder",
+            bundleID: "com.apple.finder"
+        )
+        try expectEqual(several.tier, .consequential)
+        try expect(several.reason.contains("2 sensitive files") && several.reason.contains("~/.ssh/id_rsa") && several.reason.contains("~/.aws/credentials"),
+                   "Confirmation lists every sensitive file: \(several.reason)")
+        try expect(!several.reason.contains("Finder"), "Confirmation does not claim an unverified destination")
     }
 
     static func testSourcePointPlacement() throws {
@@ -247,6 +262,12 @@ enum DragAndDropTests {
         try expectEqual(single?.filePaths, ["/tmp/a.png"], "A single string path is accepted")
         let plain = DecisionPrompt.parseAction(["kind": "drag", "x": 1, "y": 2, "toX": 10, "toY": 10, "filePaths": NSNull()])
         try expect(plain?.isFileDrop == false, "null filePaths keeps an ordinary drag")
+        try expect(DecisionPrompt.parseAction(["kind": "drag", "x": 1, "y": 2, "toX": 10, "toY": 10, "filePaths": ["/tmp/a.png", 7]]) == nil,
+                   "A mixed file list is rejected instead of dropping a subset")
+        try expect(DecisionPrompt.parseAction(["kind": "drag", "x": 1, "y": 2, "toX": 10, "toY": 10, "filePaths": ["key": "value"]]) == nil,
+                   "A malformed file list never falls back to a plain drag")
+        try expect(DecisionPrompt.parseAction(["kind": "drag", "x": 1, "y": 2, "toX": 10, "toY": 10, "filePaths": ["/tmp/a.png", " "]]) == nil,
+                   "Blank entries make the file list malformed")
 
         var parser = StreamingDecisionParser()
         let chunks = parser.feed(raw)

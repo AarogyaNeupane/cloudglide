@@ -195,6 +195,8 @@ public enum DecisionPrompt {
               let kind = DesktopActionKind(rawValue: kindStr) else { return nil }
         let points = parsePointList(item["points"])
         let strokes = parseStrokeList(item["strokes"])
+        // A malformed file list must not silently turn into a plain drag or drop only some files.
+        guard let filePaths = parseFilePaths(item["filePaths"]) else { return nil }
         return DesktopAction(
             kind: kind,
             x: toDouble(item["x"]),
@@ -211,22 +213,28 @@ public enum DecisionPrompt {
             appName: item["appName"] as? String,
             durationMs: (item["durationMs"] as? NSNumber)?.intValue,
             annotation: parseAnnotation(item["annotation"] as? [String: Any]),
-            filePaths: parseStringList(item["filePaths"]),
+            filePaths: filePaths.isEmpty ? nil : filePaths,
             reason: (item["reason"] as? String) ?? ""
         )
     }
 
-    private static func parseStringList(_ raw: Any?) -> [String]? {
+    /// Returns the cleaned paths, an empty list when the field is absent, null or an empty list, and
+    /// nil when the field is present but malformed.
+    private static func parseFilePaths(_ raw: Any?) -> [String]? {
+        guard let raw, !(raw is NSNull) else { return [] }
         let values: [String]
         if let single = raw as? String {
             values = [single]
         } else if let list = raw as? [Any] {
-            values = list.compactMap { $0 as? String }
+            let strings = list.compactMap { $0 as? String }
+            guard strings.count == list.count else { return nil }
+            values = strings
         } else {
             return nil
         }
-        let cleaned = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        return cleaned.isEmpty ? nil : cleaned
+        let cleaned = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !cleaned.contains(where: \.isEmpty) else { return nil }
+        return cleaned
     }
 
     private static func parsePoint(_ raw: Any) -> Point2D? {

@@ -33,6 +33,9 @@ public actor MacOSInputController: DesktopToolExecutor {
     /// The drag source of a file drop in progress. An interrupted drop is cancelled with Escape
     /// before the button is released, so the release cannot complete it.
     private var activeFileDragSource: FileDragSource?
+    /// Set when held inputs are released while a file drop is in progress, including before its
+    /// press, so the drop stops instead of pressing after the user interrupted.
+    private var fileDropAbortRequested = false
 
     public init() {
         let src = CGEventSource(stateID: .privateState)
@@ -95,6 +98,7 @@ public actor MacOSInputController: DesktopToolExecutor {
     }
 
     public func releaseAllHeldInputs() async {
+        if activeFileDragSource != nil { fileDropAbortRequested = true }
         await releaseAllHeldInputs(at: nil)
     }
 
@@ -359,6 +363,7 @@ public actor MacOSInputController: DesktopToolExecutor {
         do {
             for (index, step) in steps.enumerated() {
                 try Task.checkCancellation()
+                if activeFileDragSource != nil && fileDropAbortRequested { throw CancellationError() }
                 let point = CGPoint(x: step.point.x, y: step.point.y)
                 switch step.event {
                 case .move:
@@ -439,7 +444,11 @@ public actor MacOSInputController: DesktopToolExecutor {
         let source = await MainActor.run { FileDragSource(fileURLs: urls, center: start) }
         await MainActor.run { source.show() }
         activeFileDragSource = source
-        defer { activeFileDragSource = nil }
+        fileDropAbortRequested = false
+        defer {
+            activeFileDragSource = nil
+            fileDropAbortRequested = false
+        }
 
         do {
             guard try await waitForWindowOnScreen(source, at: start) else { throw DragPickupError.sourceNotVisible }
@@ -470,7 +479,8 @@ public actor MacOSInputController: DesktopToolExecutor {
             case .sourceNotVisible:
                 return failure("Could not pick up \(label): another window covers the spot where Cloudglide shows the file. Nothing was pressed or dropped.")
             case .notPressed:
-                return failure("Could not pick up \(label): the press did not reach Cloudglide's drag source. Nothing was dropped.")
+                // The press went to whatever else was there, so the screen may have changed.
+                return failure("Could not pick up \(label): the press did not reach Cloudglide's drag source, so another window may have received a click. Nothing was dropped. Check the screen before retrying.", nothingDropped: false)
             case .sessionDidNotStart:
                 return failure("Could not start dragging \(label). Nothing was dropped.")
             }
@@ -498,36 +508,50 @@ public actor MacOSInputController: DesktopToolExecutor {
         if operation.isEmpty {
             return failure("The target at \(at) rejected \(label); nothing was uploaded. Make sure the drop zone is visible (open the upload dialog first) or use the site's file picker.")
         }
-        if targetIsBrowser, let opened = try await openedDroppedFileInstead(at: target, titleBefore: titleBefore, names: names) {
-            return failure("The browser opened \(opened) in the window instead of uploading it, because the page did not accept the drop at \(at). Go back (cmd+[), make sure the upload drop zone is visible, and drop onto it, or use the site's file picker.")
+        var note = "Check the screen to confirm the upload started"
+        if targetIsBrowser {
+            switch try await openedDroppedFileInstead(at: target, titleBefore: titleBefore, names: names) {
+            case .fileURL(let opened):
+                return failure("The browser opened \(opened) in the window instead of uploading it, because the page did not accept the drop at \(at). Go back (cmd+[), make sure the upload drop zone is visible, and drop onto it, or use the site's file picker.")
+            case .title(let opened):
+                note = "The window title now shows \(opened), so the browser may have opened the file instead of uploading it. Check the screen; if the file is open in the tab, go back (cmd+[) and drop onto the visible upload area"
+            case nil:
+                break
+            }
         }
         return ActionOutcome(
             actionID: action.id,
             kind: .drag,
             succeeded: true,
-            detail: "Dropped \(label) at \(at); the target accepted the drop. Check the screen to confirm the upload started",
+            detail: "Dropped \(label) at \(at); the target accepted the drop. \(note)",
             durationMs: MonotonicClock.nowMs() - t0
         )
     }
 
-    /// A browser that receives a file drop its page did not accept opens the file itself and titles
-    /// the window after it. Detects that so the outcome does not report an upload that never happened.
-    private func openedDroppedFileInstead(at point: CGPoint, titleBefore: String?, names: [String]) async throws -> String? {
+    private enum OpenedFileEvidence {
+        /// The web area now shows the dropped file's file:// URL.
+        case fileURL(String)
+        /// Only the window title changed to the file's name; an app could also do that after a successful import.
+        case title(String)
+    }
+
+    /// A browser that receives a file drop its page did not accept opens the file itself. Detects that
+    /// so the outcome does not report an upload that never happened.
+    private func openedDroppedFileInstead(at point: CGPoint, titleBefore: String?, names: [String]) async throws -> OpenedFileEvidence? {
         let deadline = MonotonicClock.nowMs() + 800
+        var titleMatch: String?
         repeat {
-            // Prefer the web area's URL: a browser that opened the file shows a file:// URL for it.
-            // Fall back to the window title, which browsers set to the file's name.
             if let url = Self.webAreaURL(at: point) {
                 if url.isFileURL, let name = names.first(where: { $0 == url.lastPathComponent }) {
-                    return name
+                    return .fileURL(name)
                 }
             } else if let title = Self.windowTitle(at: point), title != titleBefore,
                       let name = names.first(where: { title.hasPrefix($0) }) {
-                return name
+                titleMatch = name
             }
             try await Task.sleep(nanoseconds: 100_000_000)
         } while MonotonicClock.nowMs() < deadline
-        return nil
+        return titleMatch.map { .title($0) }
     }
 
     /// True when the app that owns the window under `point` is registered to open https URLs.

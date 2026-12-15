@@ -112,11 +112,14 @@ public struct SafetyPolicy: Sendable {
 
         case .click, .doubleClick, .rightClick, .drag, .drawPath:
             if action.isFileDrop {
-                for path in action.filePaths ?? [] {
-                    if let why = FileDrop.sensitivityReason(for: path) {
-                        let destination = targetApp.isEmpty ? "" : " into \(targetApp)"
-                        return SafetyAssessment(tier: .consequential, reason: "Dropping \(path)\(destination) could share private data: \(why).")
-                    }
+                let sensitive = (action.filePaths ?? []).compactMap { path in
+                    FileDrop.sensitivityReason(for: path).map { (path, $0) }
+                }
+                if let first = sensitive.first {
+                    let subject = sensitive.count == 1
+                        ? "Dropping \(first.0)"
+                        : "Dropping \(sensitive.count) sensitive files (\(sensitive.map(\.0).joined(separator: ", ")))"
+                    return SafetyAssessment(tier: .consequential, reason: "\(subject) could share private data: \(first.1).")
                 }
             }
             let lowerReason = action.reason.lowercased()

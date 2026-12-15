@@ -115,7 +115,9 @@ def main():
         if args.mode == 'reject':
             # The page must receive nothing, and Cloudglide must report the drop as failed whether the
             # browser refused it or opened the file itself.
-            ok = probe.returncode == 0 and ready and not drops and reported is False
+            detail = outcome.get('detail', '')
+            ok = (probe.returncode == 0 and ready and not drops and reported is False
+                  and ('opened' in detail or 'rejected' in detail))
         else:
             ok = (probe.returncode == 0 and ready and len(drops) == 1 and file_count == len(expected)
                   and received == expected and reported is not False)
