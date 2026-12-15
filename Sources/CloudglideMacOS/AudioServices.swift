@@ -10,17 +10,23 @@ public final class AudioCaptureService {
         public var onAudioLevel: (Float) -> Void
         public var onSpeechStart: () -> Void
         public var onPreview: ([Float]) -> Void
+        public var onEndpointCandidate: ([Float]) -> Void
+        public var onEndpointCandidateRevoked: () -> Void
         public var onUtteranceAudioReady: ([Float], Double) -> Void
 
         public init(
             onAudioLevel: @escaping (Float) -> Void = { _ in },
             onSpeechStart: @escaping () -> Void = {},
             onPreview: @escaping ([Float]) -> Void = { _ in },
+            onEndpointCandidate: @escaping ([Float]) -> Void = { _ in },
+            onEndpointCandidateRevoked: @escaping () -> Void = {},
             onUtteranceAudioReady: @escaping ([Float], Double) -> Void = { _, _ in }
         ) {
             self.onAudioLevel = onAudioLevel
             self.onSpeechStart = onSpeechStart
             self.onPreview = onPreview
+            self.onEndpointCandidate = onEndpointCandidate
+            self.onEndpointCandidateRevoked = onEndpointCandidateRevoked
             self.onUtteranceAudioReady = onUtteranceAudioReady
         }
     }
@@ -388,6 +394,10 @@ public final class AudioCaptureService {
                 callbacks.onSpeechStart()
             case .previewReady(let samples):
                 callbacks.onPreview(samples)
+            case .endpointCandidate(let samples):
+                callbacks.onEndpointCandidate(samples)
+            case .endpointCandidateRevoked:
+                callbacks.onEndpointCandidateRevoked()
             case .utteranceCompleted(let samples, let voiceEndMs):
                 callbacks.onUtteranceAudioReady(samples, voiceEndMs)
             }
