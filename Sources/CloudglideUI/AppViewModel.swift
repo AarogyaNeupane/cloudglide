@@ -991,13 +991,22 @@ public final class CloudglideViewModel: ObservableObject {
             guard token == generation else { return }
             activeEngineTurnGeneration = nil
             if !result.cancelled && !result.succeeded {
-                if !fromVoice { composerText = text }
-                let reason = result.finalReply
-                if reason.contains("Model error") {
-                    fail("Couldn't connect to " + selectedModel + ". Check Subscriptions.")
-                } else if reason.contains("Screen capture") {
-                    fail("Screen unavailable. Check Permissions.")
-                } else { fail(reason) }
+                let reason = result.finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reason.isEmpty && reason == lastOverlayReply {
+                    // The reply is already shown in the floating on-screen card; do not duplicate it in the island.
+                    holdActivityLabel(nil)
+                    turn = nil
+                    localExecutionActive = false
+                    activeEngineTurnGeneration = nil
+                    state = isListening ? .listening(partialTranscript: "") : .idle
+                } else {
+                    if !fromVoice { composerText = text }
+                    if reason.contains("Model error") {
+                        fail("Couldn't connect to " + selectedModel + ". Check Subscriptions.")
+                    } else if reason.contains("Screen capture") {
+                        fail("Screen unavailable. Check Permissions.")
+                    } else { fail(reason) }
+                }
             } else {
                 if result.succeeded && !result.cancelled {
                     SoundFeedback.shared.playComplete()
@@ -1622,6 +1631,7 @@ public final class CloudglideViewModel: ObservableObject {
             let reply = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !reply.isEmpty, reply != lastOverlayReply else { return }
             lastOverlayReply = reply
+            dismissToast()
             onCursorChatBubble?(reply)
         case .interrupted:
             onClearOverlay?()
@@ -1638,8 +1648,10 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     private func showAmbientToast(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != lastOverlayReply else { return }
         toastDismissTask?.cancel()
-        ambientToast = text
+        ambientToast = trimmed
         toastDismissTask = Task {
             try? await Task.sleep(nanoseconds: 5_500_000_000)
             if !Task.isCancelled {
