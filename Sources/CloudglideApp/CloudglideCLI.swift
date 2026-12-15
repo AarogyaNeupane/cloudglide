@@ -714,6 +714,9 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         vm.onVoiceHotkeyModeChanged = { [weak self] raw in
             self?.hotkeyManager.voiceHotkeyMode = VoiceHotkeyMode(rawValue: raw) ?? .hybrid
         }
+        vm.onStopOrPause = { [weak self] in
+            self?.hotkeyManager.cancelActiveHold()
+        }
         hotkeyManager.registerHotkeys(
             onVoiceTrigger: { [weak self] in
                 guard let self else { return }

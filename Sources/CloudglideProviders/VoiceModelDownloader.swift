@@ -18,7 +18,9 @@ public enum VoiceModelDownloadError: Error, LocalizedError, Equatable {
 /// hashing never run on the caller's actor. An interrupted download keeps its `.part` file and
 /// resumes with an HTTP range request; a prefix that cannot be resumed is discarded.
 public enum VoiceModelDownloader {
+    #if compiler(>=6.2)
     @concurrent
+    #endif
     @discardableResult
     public static func download(
         _ model: LocalVoiceModelOption,

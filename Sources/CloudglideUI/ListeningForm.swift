@@ -6,14 +6,14 @@ import SwiftUI
 
 /// Mirrors the Metal constant buffer. The two arrays begin at bytes 0 and 112
 /// and the final eight bytes round the stride up to 176 (16-byte alignment).
-struct StrokeUniforms {
-    private(set) var strokes: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-                               SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) =
+package struct StrokeUniforms {
+    package private(set) var strokes: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+                                       SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) =
         (.zero, .zero, .zero, .zero, .zero, .zero, .zero)
-    private(set) var directions: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>,
-                                  SIMD2<Float>, SIMD2<Float>, SIMD2<Float>) =
+    package private(set) var directions: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>,
+                                          SIMD2<Float>, SIMD2<Float>, SIMD2<Float>) =
         (.zero, .zero, .zero, .zero, .zero, .zero, .zero)
-    let padding: SIMD2<Float> = .zero
+    package let padding: SIMD2<Float> = .zero
 
     mutating func setStroke(_ stroke: SIMD4<Float>, direction: SIMD2<Float>, at index: Int) {
         switch index {
@@ -28,7 +28,7 @@ struct StrokeUniforms {
         }
     }
 
-    func stroke(at index: Int) -> SIMD4<Float> {
+    package func stroke(at index: Int) -> SIMD4<Float> {
         switch index {
         case 0: strokes.0
         case 1: strokes.1
@@ -44,11 +44,11 @@ struct StrokeUniforms {
 
 /// Local points in a fixed viewport. A split pair needs horizontal clearance
 /// before it can close its vertical gap. The same path runs backwards on stop.
-struct MarkFrame {
-    static let size = CGSize(width: 64, height: 64)
-    private(set) var strokeUniforms = StrokeUniforms()
-    private(set) var axes = SIMD8<Float>.zero
-    let material: SIMD4<Float>
+package struct MarkFrame {
+    package static let size = CGSize(width: 64, height: 64)
+    package private(set) var strokeUniforms = StrokeUniforms()
+    package private(set) var axes = SIMD8<Float>.zero
+    package let material: SIMD4<Float>
 
     static let spacing = 2 * Double.pi / 7
     private static let quietLengths = [5.0, 7.5, 11, 14, 11, 7.5, 5.0]
@@ -59,7 +59,7 @@ struct MarkFrame {
     fileprivate static let rearRadius = 2.2
     fileprivate static let radiusGain = 1.0
 
-    init(time: Double, unfolding: Double, signal: GlideSignal, emphasis: Double, still: Bool, bloom: Double = 0, rotation: Double = 0) {
+    package init(time: Double, unfolding: Double, signal: GlideSignal, emphasis: Double, still: Bool, bloom: Double = 0, rotation: Double = 0) {
         let open = min(1, max(0, unfolding))
         let phase = still ? 0 : time
         let fold = max(0, min(1, bloom))
@@ -129,7 +129,7 @@ struct MarkFrame {
 }
 
 @MainActor
-struct ListeningForm: View, Animatable {
+package struct ListeningForm: View, Animatable {
     nonisolated var unfolding: Double
     nonisolated var signal: GlideSignal
     nonisolated var emphasis: Double
@@ -139,17 +139,19 @@ struct ListeningForm: View, Animatable {
     @Environment(\.colorSchemeContrast) private var contrast
     @StateObject private var film = FilmState()
 
-    nonisolated static func targetFrameRate(idle: Bool, reducedMotion: Bool, lowPowerMode: Bool, displayMaxFPS: Int) -> Int {
+    package nonisolated static func targetFrameRate(idle: Bool, reducedMotion: Bool, lowPowerMode: Bool, displayMaxFPS: Int) -> Int {
         if reducedMotion || (idle && lowPowerMode) { return 0 }
         return idle ? 8 : max(60, displayMaxFPS)
     }
 
-    nonisolated var animatableData: AnimatablePair<AnimatablePair<Double, Double>, AnimatablePair<Double, GlideSignal>> {
+    package nonisolated static var metalShaderSource: String { FilmRenderer.source }
+
+    package nonisolated var animatableData: AnimatablePair<AnimatablePair<Double, Double>, AnimatablePair<Double, GlideSignal>> {
         get { .init(.init(unfolding, emphasis), .init(bloom, signal)) }
         set { unfolding = newValue.first.first; emphasis = newValue.first.second; bloom = newValue.second.first; signal = newValue.second.second }
     }
 
-    var body: some View {
+    package var body: some View {
         let solid = opaque || contrast == .increased
         let inputs = FilmInputs(unfolding: unfolding, signal: signal, emphasis: emphasis, bloom: bloom, reduced: reduced)
         Group {
@@ -296,7 +298,7 @@ private final class FilmRenderer: @unchecked Sendable {
         buffer.commit()
     }
 
-    private static let source = """
+    fileprivate static let source = """
     #include <metal_stdlib>
     using namespace metal;
     struct Vertex { float4 position [[position]]; float2 point; };

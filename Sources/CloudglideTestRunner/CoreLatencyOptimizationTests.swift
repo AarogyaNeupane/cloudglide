@@ -152,6 +152,15 @@ extension CoreLatencyOptimizationTests {
         let budget = Duration.milliseconds(5)
         #endif
         try expect(best < budget, "Streaming \(raw.utf8.count) bytes took \(best), budget \(budget)")
+
+        // Prose containing braces before the JSON root must not prematurely terminate streaming.
+        var proseParser = StreamingDecisionParser()
+        let proseInput = "Opening {Settings} now:\n```json\n{\"statusLabel\":\"Clicking\",\"actions\":[{\"kind\":\"click\",\"x\":42,\"y\":84}]}\n```"
+        var proseChunks: [StreamingDecisionChunk] = []
+        for delta in deltas(proseInput, width: 7) {
+            proseChunks.append(contentsOf: proseParser.feed(delta))
+        }
+        try expectEqual(proseChunks.count, 2, "Streaming parser must recover after prose braces before JSON root")
     }
 }
 

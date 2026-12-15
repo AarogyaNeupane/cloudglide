@@ -63,7 +63,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CloudglideTestRunner",
-            dependencies: ["CloudglideCore", "CloudglideProviders", "CloudglideMacOS"]
+            dependencies: ["CloudglideCore", "CloudglideProviders", "CloudglideMacOS", "CloudglideUI"]
         )
     ]
 )

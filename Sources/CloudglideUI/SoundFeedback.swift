@@ -34,7 +34,7 @@ public final class SoundFeedback {
             guard let self else { return }
             sounds = data.compactMapValues { NSSound(data: $0) }
             isWarmingUp = false
-            for cue in pendingCues { play(cue) }
+            if let last = pendingCues.last { play(last) }
             pendingCues.removeAll()
         }
     }
@@ -69,13 +69,13 @@ public final class SoundFeedback {
                                           &size, &device) == noErr && device != kAudioObjectUnknown
     }
 
-    private enum Cue: CaseIterable, Sendable {
+    package enum Cue: CaseIterable, Sendable {
         case start, stop, pttStart, pttEnd, click, annotation, cancel, complete
 
         // Time in milliseconds. A rounded attack and a damped, windowed
         // release bring every partial to zero at both ends of the buffer.
-        typealias Tone = (hz: Double, delay: Double, gain: Double)
-        var recipe: (length: Int, attack: Double, decay: Double, tones: [Tone]) {
+        package typealias Tone = (hz: Double, delay: Double, gain: Double)
+        package var recipe: (length: Int, attack: Double, decay: Double, tones: [Tone]) {
             switch self {
             case .start: (140, 7, 2.3, [(523.25, 0, 0.068), (784, 43, 0.052), (1046.5, 0, 0.009)])
             case .stop: (120, 6, 2.6, [(698.46, 0, 0.055), (466.16, 37, 0.064)])
@@ -88,7 +88,7 @@ public final class SoundFeedback {
             }
         }
 
-        func wave() -> Data {
+        package func wave() -> Data {
             let (length, attack, decay, tones) = recipe
             let rate = 48_000
             let count = rate * length / 1000

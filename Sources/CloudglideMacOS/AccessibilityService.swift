@@ -284,34 +284,36 @@ public enum AccessibilityService {
         package let height: Double
     }
 
-    private struct WindowListState: Sendable {
-        var entries: [WindowListEntry] = []
-        var refreshedMs: Double?
-        var refreshCount: UInt64 = 0
-    }
+    private final class WindowListCache: @unchecked Sendable {
+        // Use NSLock rather than an unfair spin lock because cache misses perform WindowServer Mach IPC.
+        private let lock = NSLock()
+        private var entries: [WindowListEntry] = []
+        private var refreshedMs: Double?
+        private var _refreshCount: UInt64 = 0
 
-    private static let windowList = OSAllocatedUnfairLock(initialState: WindowListState())
-    package static var windowListRefreshCount: UInt64 { windowList.withLock { $0.refreshCount } }
-    package static let snapshotCache = FrontmostSnapshotCache()
-
-    package static func invalidateCaches() {
-        snapshotCache.invalidate()
-        windowList.withLock {
-            $0.entries = []
-            $0.refreshedMs = nil
+        var refreshCount: UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return _refreshCount
         }
-    }
 
-    package static func cachedOnScreenWindowList(forceRefresh: Bool = false) -> [WindowListEntry] {
-        // Serialize misses so concurrent AX and capture work share a single WindowServer query.
-        windowList.withLock { state in
-            if !forceRefresh, let time = state.refreshedMs, MonotonicClock.nowMs() - time < 40 {
-                return state.entries
+        func invalidate() {
+            lock.lock()
+            entries = []
+            refreshedMs = nil
+            lock.unlock()
+        }
+
+        func read(forceRefresh: Bool) -> [WindowListEntry] {
+            lock.lock()
+            defer { lock.unlock() }
+            if !forceRefresh, let time = refreshedMs, MonotonicClock.nowMs() - time < 40 {
+                return entries
             }
             let windows = CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
             ) as? [[String: Any]] ?? []
-            state.entries = windows.compactMap { info in
+            entries = windows.compactMap { info in
                 guard let owner = info[kCGWindowOwnerPID as String] as? NSNumber, owner.int32Value > 0 else { return nil }
                 let bounds = info[kCGWindowBounds as String] as? [String: Any]
                 return WindowListEntry(
@@ -322,10 +324,23 @@ public enum AccessibilityService {
                     height: (bounds?["Height"] as? NSNumber)?.doubleValue ?? .infinity
                 )
             }
-            state.refreshedMs = MonotonicClock.nowMs()
-            state.refreshCount &+= 1
-            return state.entries
+            refreshedMs = MonotonicClock.nowMs()
+            _refreshCount &+= 1
+            return entries
         }
+    }
+
+    private static let windowList = WindowListCache()
+    package static var windowListRefreshCount: UInt64 { windowList.refreshCount }
+    package static let snapshotCache = FrontmostSnapshotCache()
+
+    package static func invalidateCaches() {
+        snapshotCache.invalidate()
+        windowList.invalidate()
+    }
+
+    package static func cachedOnScreenWindowList(forceRefresh: Bool = false) -> [WindowListEntry] {
+        windowList.read(forceRefresh: forceRefresh)
     }
 
     package static func topWindowNumber(

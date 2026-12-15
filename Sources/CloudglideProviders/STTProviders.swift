@@ -574,7 +574,7 @@ public actor CohereSTTProvider: STTProvider {
         do {
             return try await compute(loaded) { runtime, flag in
                 // Never trim individual chunks. That would lose pauses and move the audio cursors.
-                let pcm = Self.conditionPCM(samples, sampleRate: 16_000, trimSilence: false)
+                let pcm = SpeechVADEngine.conditionForSTT(samples, sampleRate: 16_000, trimSilence: false)
                 if flag.isCancelled { throw CancellationError() }
                 var update = transcribe_stream_update()
                 transcribe_stream_update_init(&update)
@@ -781,58 +781,21 @@ extension CohereSTTProvider {
     }
 
     public static func preconditionPCM(_ samples: [Float], sampleRate: Int = 16_000) -> [Float] {
-        conditionPCM(samples, sampleRate: sampleRate, trimSilence: true)
+        SpeechVADEngine.conditionForSTT(samples, sampleRate: sampleRate, trimSilence: true)
     }
 
-    private static func conditionPCM(_ samples: [Float], sampleRate: Int, trimSilence: Bool) -> [Float] {
-        guard !samples.isEmpty else { return [] }
-        let mean = samples.reduce(0.0) { $0 + ($1.isFinite ? Double($1) : 0) } / Double(samples.count)
-        var pcm = samples.map { sample -> Float in
-            let centered = (sample.isFinite ? Double(sample) : 0) - mean
-            return Float(max(-1, min(1, centered)))
-        }
+    private static let controlTokenRegex = try! NSRegularExpression(pattern: #"<\|[\s\S]*?\|>"#)
+    private static let nonSpeechTagRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:\[\s*|\(\s*)(?:blank[ _]+audio|silence|no[ _]+speech|inaudible|music|applause|laughter|noise|sound|audio|unintelligible|crosstalk|static|cough|sigh|breath|background[ _]+noise)\s*[\])]|[♪♫]"#
+    )
 
-        let width = max(1, sampleRate / 100)
-        var first = pcm.count
-        var end = 0
-        var peak: Float = 0
-        for start in stride(from: 0, to: pcm.count, by: width) {
-            let stop = min(start + width, pcm.count)
-            var energy = 0.0
-            var framePeak: Float = 0
-            for i in start..<stop {
-                let value = Double(pcm[i])
-                energy += value * value
-                framePeak = max(framePeak, abs(pcm[i]))
-            }
-            peak = max(peak, framePeak)
-            if framePeak >= 0.018 || energy >= 0.006 * 0.006 * Double(stop - start) {
-                first = min(start, first)
-                end = stop
-            }
-        }
-
-        // Silence (including the one-second Metal warmup) must reach the decoder intact.
-        guard first < end else { return pcm }
-        if peak >= 0.015 && peak < 0.55 {
-            let energy = pcm[first..<end].reduce(0.0) { $0 + Double($1) * Double($1) }
-            let rms = (energy / Double(end - first)).squareRoot()
-            if rms >= 0.004 && rms < 0.075 {
-                let gain = min(6, Float(0.085 / rms), 0.88 / peak)
-                if gain > 1.05 {
-                    for i in pcm.indices { pcm[i] = min(0.88, max(-0.88, pcm[i] * gain)) }
-                }
-            }
-        }
-        guard trimSilence else { return pcm }
-        let margin = Int(Double(max(0, sampleRate)) * 0.12)
-        let lower = max(0, first - margin)
-        let upper = min(pcm.count, end + margin)
-        return lower == 0 && upper == pcm.count ? pcm : Array(pcm[lower..<upper])
+    private static func replacing(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
     }
 
     private static func stripControlTokens(_ text: String) -> String {
-        text.replacingOccurrences(of: #"<\|[\s\S]*?\|>"#, with: " ", options: .regularExpression)
+        replacing(controlTokenRegex, in: text, with: " ")
     }
 
     private static func collapseWhitespace(_ text: String) -> String {
@@ -873,11 +836,8 @@ extension CohereSTTProvider {
         return prompt.isEmpty ? nil : prompt
     }
 
-    private static let nonSpeechTag = #"(?i)(?:\[\s*|\(\s*)(?:blank[ _]+audio|silence|no[ _]+speech|inaudible|music|applause|laughter|noise|sound|audio|unintelligible|crosstalk|static|cough|sigh|breath|background[ _]+noise)\s*[\])]|[♪♫]"#
-
     public static func filterHallucinations(_ text: String) -> String {
-        let clean = collapseWhitespace(stripControlTokens(text)
-            .replacingOccurrences(of: nonSpeechTag, with: " ", options: .regularExpression))
+        let clean = collapseWhitespace(replacing(nonSpeechTagRegex, in: stripControlTokens(text), with: " "))
         guard clean.contains(where: { $0.isLetter || $0.isNumber }) else { return "" }
 
         let normalized = clean.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))

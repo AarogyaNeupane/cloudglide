@@ -456,54 +456,123 @@ public struct SpeechVADEngine: Sendable {
 
     // MARK: - STT audio conditioning
 
-    /// Apply once to a completed 16 kHz clip, outside the real-time capture path.
-    /// VAD candidates and finals continue to carry identical, unmodified PCM.
-    public static func conditionForSTT(_ samples: [Float]) -> [Float] {
+    /// Canonical 16 kHz PCM conditioner shared by offline and streaming STT paths:
+    /// sanitizes non-finite values, removes DC offset / slow mic drift without distorting
+    /// already-centered audio, boosts quiet speech with peak-safe AGC (never boosting
+    /// noise floors or silent warmups), soft-limits hot peaks, and optionally trims
+    /// leading/trailing silence while preserving a 120 ms acoustic margin.
+    public static func conditionForSTT(
+        _ samples: [Float],
+        sampleRate: Int = 16_000,
+        trimSilence: Bool = true
+    ) -> [Float] {
         guard !samples.isEmpty else { return [] }
-        let initial = samples.prefix(frameSamples)
-        var dc = initial.reduce(0.0) { $0 + ($1.isFinite ? Double($1) : 0) } / Double(initial.count)
+        let frameWidth = max(1, sampleRate / 100)
+        let frames = (samples.count + frameWidth - 1) / frameWidth
+
+        // Sanitize non-finite samples and inspect global / split means in one pass.
         var clean = samples
-        let frames = (samples.count + frameSamples - 1) / frameSamples
-        var rms = [Float](repeating: 0, count: frames)
+        var hasNonFinite = false
+        var firstHalfSum = 0.0
+        var secondHalfSum = 0.0
+        let midpoint = clean.count / 2
         clean.withUnsafeMutableBufferPointer { buffer in
             let data = buffer.baseAddress!
-            for i in buffer.indices {
-                let x = data[i].isFinite ? Double(data[i]) : 0
-                dc += 0.002 * (x - dc)
-                let value = Float(x - dc)
-                data[i] = value.isFinite ? value : (value.sign == .minus ? -Float.greatestFiniteMagnitude : .greatestFiniteMagnitude)
+            for i in 0..<buffer.count {
+                let raw = data[i]
+                if raw.isFinite {
+                    if i < midpoint { firstHalfSum += Double(raw) } else { secondHalfSum += Double(raw) }
+                } else {
+                    data[i] = 0
+                    hasNonFinite = true
+                }
             }
+        }
+        let globalMean = (firstHalfSum + secondHalfSum) / Double(clean.count)
+        let firstMean = midpoint > 0 ? firstHalfSum / Double(midpoint) : globalMean
+        let secondMean = (clean.count - midpoint) > 0 ? secondHalfSum / Double(clean.count - midpoint) : globalMean
+        let hasSlowDrift = clean.count >= frameWidth * 4 && abs(secondMean - firstMean) > 0.002
+
+        var rms = [Float](repeating: 0, count: frames)
+        var framePeaks = [Float](repeating: 0, count: frames)
+        var overallPeak: Float = 0
+
+        clean.withUnsafeMutableBufferPointer { buffer in
+            let data = buffer.baseAddress!
+            if hasSlowDrift {
+                let initCount = min(frameWidth, buffer.count)
+                var dc = 0.0
+                for i in 0..<initCount { dc += Double(data[i]) }
+                dc /= Double(initCount)
+                for i in 0..<buffer.count {
+                    let x = Double(data[i])
+                    dc += 0.002 * (x - dc)
+                    data[i] = Float(x - dc)
+                }
+            } else if abs(globalMean) > 1e-5 {
+                var negMean = Float(-globalMean)
+                #if canImport(Accelerate)
+                vDSP_vsadd(data, 1, &negMean, data, 1, vDSP_Length(buffer.count))
+                #else
+                for i in 0..<buffer.count { data[i] += negMean }
+                #endif
+            }
+
             for frame in 0..<frames {
-                let start = frame * frameSamples
-                let count = min(frameSamples, buffer.count - start)
+                let start = frame * frameWidth
+                let count = min(frameWidth, buffer.count - start)
                 #if canImport(Accelerate)
                 vDSP_rmsqv(data + start, 1, &rms[frame], vDSP_Length(count))
+                vDSP_maxmgv(data + start, 1, &framePeaks[frame], vDSP_Length(count))
                 #else
                 var sum: Float = 0
-                for i in start..<(start + count) { sum += data[i] * data[i] }
+                var fPeak: Float = 0
+                for i in start..<(start + count) {
+                    let v = data[i]
+                    sum += v * v
+                    fPeak = max(fPeak, abs(v))
+                }
                 rms[frame] = sqrt(sum / Float(count))
+                framePeaks[frame] = fPeak
                 #endif
+                overallPeak = max(overallPeak, framePeaks[frame])
             }
         }
 
-        let floor = min(0.008, max(0.002, (rms.max() ?? 0) * 0.03))
-        guard let first = rms.firstIndex(where: { $0 >= floor }),
-              let last = rms.lastIndex(where: { $0 >= floor }) else { return clean }
+        // Speech activity boundary detection (preserves pure-silence warmup clips intact).
+        let activityFloor = min(0.006, max(0.002, overallPeak * 0.03))
+        var firstActive: Int?
+        var lastActive: Int?
+        for frame in 0..<frames {
+            if framePeaks[frame] >= 0.015 || rms[frame] >= activityFloor {
+                if firstActive == nil { firstActive = frame }
+                lastActive = frame
+            }
+        }
+        guard let first = firstActive, let last = lastActive else {
+            return (!hasNonFinite && !hasSlowDrift && abs(globalMean) <= 1e-5) ? samples : clean
+        }
+
         var activeEnergy = 0.0
         var activeCount = 0
-        for frame in first...last where rms[frame] >= floor {
-            let count = min(frameSamples, clean.count - frame * frameSamples)
+        for frame in first...last where framePeaks[frame] >= 0.015 || rms[frame] >= activityFloor {
+            let count = min(frameWidth, clean.count - frame * frameWidth)
             let level = Double(rms[frame])
             activeEnergy += level * level * Double(count)
             activeCount += count
         }
-        let activeRMS = Float(sqrt(activeEnergy / Double(activeCount)))
-        let padding = 12 * frameSamples
-        let start = max(0, first * frameSamples - padding)
-        let end = min(clean.count, (last + 1) * frameSamples + padding)
-        if start > 0 || end < clean.count {
-            clean = Array(clean[start..<end])
+        let activeRMS = activeCount > 0 ? Float(sqrt(activeEnergy / Double(activeCount))) : 0
+
+        if trimSilence {
+            let margin = Int(Double(max(0, sampleRate)) * 0.12)
+            let lower = max(0, first * frameWidth - margin)
+            let upper = min(clean.count, (last + 1) * frameWidth + margin)
+            if lower > 0 || upper < clean.count {
+                clean = Array(clean[lower..<upper])
+            }
         }
+
+        // Peak-safe AGC for quiet speech + smooth C1 soft limiter for hot signals.
         clean.withUnsafeMutableBufferPointer { buffer in
             let data = buffer.baseAddress!
             var peak: Float = 0
@@ -512,23 +581,27 @@ public struct SpeechVADEngine: Sendable {
             #else
             for x in buffer { peak = max(peak, abs(x)) }
             #endif
+
             var gain: Float = 1
             if peak > 0.95 {
                 gain = 0.95 / peak
-            } else if activeRMS >= 0.003, activeRMS < 0.09, peak >= 0.01 {
-                gain = min(6, 0.11 / activeRMS, 1.35 / peak)
+            } else if peak >= 0.015 && peak < 0.55 && activeRMS >= 0.004 && activeRMS < 0.075 {
+                let candidate = min(6.0, 0.095 / activeRMS, 0.88 / peak)
+                if candidate > 1.05 { gain = candidate }
             }
+
             if gain != 1 {
                 #if canImport(Accelerate)
                 vDSP_vsmul(data, 1, &gain, data, 1, vDSP_Length(buffer.count))
                 #else
-                for i in buffer.indices { data[i] *= gain }
+                for i in 0..<buffer.count { data[i] *= gain }
                 #endif
             }
-            guard peak * gain > 0.85 else { return }
-            // tanhf can round to 1. Keep even a saturated Float below the ceiling.
+
+            let effectivePeak = peak * gain
+            guard effectivePeak > 0.88 else { return }
             let limit = Float(0.98).nextDown
-            for i in buffer.indices {
+            for i in 0..<buffer.count {
                 let magnitude = abs(data[i])
                 if magnitude > 0.85 {
                     let limited = 0.85 + 0.13 * tanhf((magnitude - 0.85) / 0.13)

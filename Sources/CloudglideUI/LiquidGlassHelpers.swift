@@ -2,13 +2,14 @@ import SwiftUI
 import AppKit
 
 /// Seven microphone samples travel as one animation vector. The final lane is padding.
-struct GlideSignal: VectorArithmetic {
-    var samples = SIMD8<Double>.zero
-    static let zero = GlideSignal()
-    static func + (a: Self, b: Self) -> Self { Self(samples: a.samples + b.samples) }
-    static func - (a: Self, b: Self) -> Self { Self(samples: a.samples - b.samples) }
-    mutating func scale(by rhs: Double) { samples *= rhs }
-    var magnitudeSquared: Double { (samples * samples).sum() }
+package struct GlideSignal: VectorArithmetic {
+    package var samples = SIMD8<Double>.zero
+    package static let zero = GlideSignal()
+    package init(samples: SIMD8<Double> = .zero) { self.samples = samples }
+    package static func + (a: Self, b: Self) -> Self { Self(samples: a.samples + b.samples) }
+    package static func - (a: Self, b: Self) -> Self { Self(samples: a.samples - b.samples) }
+    package mutating func scale(by rhs: Double) { samples *= rhs }
+    package var magnitudeSquared: Double { (samples * samples).sum() }
 }
 
 struct GlideMark: Shape {

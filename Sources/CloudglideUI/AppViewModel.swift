@@ -118,6 +118,7 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var isPushToTalkActive: Bool = false
     @Published public var voiceHotkeyModeRaw: String
     public var onVoiceHotkeyModeChanged: ((String) -> Void)?
+    public var onStopOrPause: (() -> Void)?
     private var enteredViaPushToTalk = false
     @Published public var partialTranscript: String = ""
     @Published public var composerText: String = ""
@@ -216,8 +217,13 @@ public final class CloudglideViewModel: ObservableObject {
     private var activeProvider: any ModelProvider
     private var eventBridge: BridgeListener?
     private var permissionPollTask: Task<Void, Never>?
+    private var didBecomeActiveObserver: (any NSObjectProtocol)?
 
-    public init(memoryStore: MemoryStore, initialProvider: any ModelProvider) {
+    public init(
+        memoryStore: MemoryStore,
+        initialProvider: any ModelProvider,
+        startBackgroundServices: Bool = true
+    ) {
         self.voiceHotkeyModeRaw = Self.normalizedVoiceHotkeyMode(UserDefaults.standard.string(forKey: "voiceHotkeyMode"))
         self.memoryStore = memoryStore
         self.screenService = ScreenCaptureService()
@@ -241,32 +247,38 @@ public final class CloudglideViewModel: ObservableObject {
             config: TurnEngineConfig()
         )
 
-        refreshKeychainFlags()
-        startPermissionWatcher()
-        SoundFeedback.shared.prewarm()
-        Task(priority: .utility) { await InstalledApplicationIndex.shared.warmUp() }
-        Task(priority: .utility) { await initialProvider.warmUp() }
-        Task {
-            guard (try? await sttProvider.prepare()) != nil else { return }
-            _ = try? await sttProvider.transcribe(samples: Array(repeating: 0, count: 16000), languageHint: nil)
-        }
-        let bridge = BridgeListener(owner: self)
-        self.eventBridge = bridge
-
-        Task {
-            _ = await engine.addListener(bridge)
-
-            await refreshDiagnostics()
-            await refreshMemory()
-            if let resumed = await engine.resumeLastTaskIfAvailable() {
-                self.activeTaskTitle = resumed.title
+        if startBackgroundServices {
+            refreshKeychainFlags()
+            startPermissionWatcher()
+            SoundFeedback.shared.prewarm()
+            Task(priority: .utility) { await InstalledApplicationIndex.shared.warmUp() }
+            Task(priority: .utility) { await initialProvider.warmUp() }
+            Task {
+                guard (try? await sttProvider.prepare()) != nil else { return }
+                _ = try? await sttProvider.transcribe(samples: Array(repeating: 0, count: 16000), languageHint: nil)
             }
-        }
+            let bridge = BridgeListener(owner: self)
+            self.eventBridge = bridge
 
-        // Refresh TCC permissions automatically whenever app activates or while any core permission is still pending
-        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshAccess()
+            Task {
+                _ = await engine.addListener(bridge)
+
+                await refreshDiagnostics()
+                await refreshMemory()
+                if let resumed = await engine.resumeLastTaskIfAvailable() {
+                    self.activeTaskTitle = resumed.title
+                }
+            }
+
+            // Refresh TCC permissions automatically whenever app activates or while any core permission is still pending
+            didBecomeActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshAccess()
+                }
             }
         }
     }
@@ -912,6 +924,19 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func shutdown() async {
+        permissionPollTask?.cancel()
+        permissionPollTask = nil
+        activityLabelTask?.cancel()
+        activityLabelTask = nil
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        consentDismissTask?.cancel()
+        consentDismissTask = nil
+        if let observer = didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            didBecomeActiveObserver = nil
+        }
+        physicalMonitor.stop()
         await engine.stopLiveObservation()
         cancelLogin()
         stopOrPause()
@@ -1026,7 +1051,7 @@ public final class CloudglideViewModel: ObservableObject {
         beginMic()
     }
 
-    private static func normalizedVoiceHotkeyMode(_ raw: String?) -> String {
+    package static func normalizedVoiceHotkeyMode(_ raw: String?) -> String {
         switch raw {
         case "pushToTalk": "pushToTalk"
         case "toggle": "toggle"
@@ -1328,25 +1353,29 @@ public final class CloudglideViewModel: ObservableObject {
         "abortar", "aborta", "no gracias"
     ]
 
+    private static let voiceWhitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
+    private static let voiceLeadingFillerRegex = try! NSRegularExpression(
+        pattern: #"(?i)^(?:(?:hey|ey|oye|eh|cloudglide|please|por favor|porfa)[,\s]+)+"#
+    )
+    private static let voiceTrailingFillerRegex = try! NSRegularExpression(
+        pattern: #"(?i)[,\s]+(?:please|por favor|porfa)$"#
+    )
+    private static let voiceTrimCharacterSet = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
+
+    private static func replaceMatches(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
+    }
+
     private static func normalizeVoiceCommand(_ text: String) -> String {
-        let trimSet = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
         var normalized = text
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-            .trimmingCharacters(in: trimSet)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        normalized = normalized.replacingOccurrences(
-            of: #"(?i)^(?:(?:hey|ey|oye|eh|cloudglide|please|por favor|porfa)[,\s]+)+"#,
-            with: "",
-            options: .regularExpression
-        )
-        normalized = normalized.replacingOccurrences(
-            of: #"(?i)[,\s]+(?:please|por favor|porfa)$"#,
-            with: "",
-            options: .regularExpression
-        )
-        return normalized
-            .trimmingCharacters(in: trimSet)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: voiceTrimCharacterSet)
+        normalized = replaceMatches(voiceWhitespaceRegex, in: normalized, with: " ")
+        normalized = replaceMatches(voiceLeadingFillerRegex, in: normalized, with: "")
+        normalized = replaceMatches(voiceTrailingFillerRegex, in: normalized, with: "")
+        normalized = normalized.trimmingCharacters(in: voiceTrimCharacterSet)
+        return replaceMatches(voiceWhitespaceRegex, in: normalized, with: " ")
     }
 
     private func decode(_ samples: [Float], end: Double) {
@@ -2062,6 +2091,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func stopOrPause() {
+        onStopOrPause?()
         endLive()
         cancelWork()
         clearConsentState()
@@ -2499,7 +2529,7 @@ public final class CloudglideViewModel: ObservableObject {
         }
     }
 
-    private func appendActivity(role: String, text: String, detail: String? = nil) {
+    package func appendActivity(role: String, text: String, detail: String? = nil) {
         activity.append(ActivityEntry(role: role, text: text, detail: detail))
         if activity.count > Self.maxActivityEntries {
             activity.removeFirst(activity.count - Self.maxActivityEntries)

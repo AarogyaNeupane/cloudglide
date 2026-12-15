@@ -364,9 +364,11 @@ public struct StreamingDecisionParser: Sendable {
     private var stringStart: Int?
     private var escaped = false
     private var hasEscapes = false
+    private var sawRootColon = false
     private var actionIndex = 0
     private var annotationIndex = 0
     private var emittedStatusLabel = false
+    private static let jsonDecoder = JSONDecoder()
 
     public init() {}
 
@@ -408,6 +410,7 @@ public struct StreamingDecisionParser: Sendable {
                 stringStart = cursor - 1
                 hasEscapes = false
             case UInt8(ascii: ":") where depth == 1 && state == .colon:
+                sawRootColon = true
                 state = .value
             case UInt8(ascii: ",") where depth == 1:
                 state = .key
@@ -418,15 +421,23 @@ public struct StreamingDecisionParser: Sendable {
                 depth += 1
             case UInt8(ascii: "]"):
                 if depth == 2 { state = .ignored }
-                depth -= 1
+                if depth > 0 { depth -= 1 }
             case UInt8(ascii: "{"):
                 if depth == 2, state == .elements { objectStart = cursor - 1 }
                 depth += 1
             case UInt8(ascii: "}"):
+                guard depth > 0 else { continue }
                 depth -= 1
                 if depth == 0 {
-                    state = .finished
-                    return chunks
+                    if sawRootColon {
+                        state = .finished
+                        return chunks
+                    }
+                    // Braces inside prose before the JSON object (e.g. "Opening {Settings}...").
+                    state = .preamble
+                    field = nil
+                    objectStart = nil
+                    continue
                 }
                 if depth == 2, let start = objectStart {
                     objectStart = nil
@@ -458,7 +469,7 @@ public struct StreamingDecisionParser: Sendable {
 
     private func decodedString(from start: Int) -> String? {
         if hasEscapes {
-            return try? JSONDecoder().decode(String.self, from: Data(bytes[start..<cursor]))
+            return try? Self.jsonDecoder.decode(String.self, from: Data(bytes[start..<cursor]))
         }
         return String(decoding: bytes[(start + 1)..<(cursor - 1)], as: UTF8.self)
     }

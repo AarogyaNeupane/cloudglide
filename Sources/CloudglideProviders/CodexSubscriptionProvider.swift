@@ -239,7 +239,10 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
             return false
         }
         guard finished.wait(timeout: .now() + .milliseconds(2500)) == .success else {
-            if probe.isRunning { _ = Darwin.kill(probe.processIdentifier, SIGKILL) }
+            if probe.isRunning {
+                _ = Darwin.kill(probe.processIdentifier, SIGKILL)
+                _ = finished.wait(timeout: .now() + .milliseconds(250))
+            }
             return false
         }
         return probe.terminationReason == .exit && probe.terminationStatus == 0

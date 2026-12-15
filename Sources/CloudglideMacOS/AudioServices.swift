@@ -71,37 +71,15 @@ public final class AudioRingBuffer: Sendable {
 }
 
 /// One instance per installed tap. AVAudioEngine serializes calls for that tap,
-/// and the converter only borrows its input during the synchronous conversion.
+/// so pre-allocated scratch buffers eliminate per-callback PCM allocations safely.
 private final class TapScratchBuffers: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let ratio: Double
     private var mono: AVAudioPCMBuffer?
     private var converted: AVAudioPCMBuffer
-    private var nextInput: AVAudioPCMBuffer?
-    // Swift bridges a closure to a fresh Objective-C block on each convert call.
-    // Cache the same public method's IMP and its native block before installing the tap.
-    private typealias InputBlock = @convention(block) (
-        AVAudioPacketCount, UnsafeMutablePointer<AVAudioConverterInputStatus>
-    ) -> AVAudioBuffer?
-    private typealias Convert = @convention(c) (
-        AVAudioConverter, Selector, AVAudioBuffer, AutoreleasingUnsafeMutablePointer<NSError?>?, InputBlock
-    ) -> AVAudioConverterOutputStatus
-    private let selector = #selector(AVAudioConverter.convert(to:error:withInputFrom:))
-    private let convertBuffer: Convert
-    private lazy var inputBlock: InputBlock = { [unowned self] _, status in
-        guard let input = nextInput else {
-            status.pointee = .noDataNow
-            return nil
-        }
-        nextInput = nil
-        status.pointee = .haveData
-        return input
-    }
 
     init?(converter: AVAudioConverter, monoFallbackFormat: AVAudioFormat?) {
         self.converter = converter
-        guard let implementation = converter.method(for: selector) else { return nil }
-        convertBuffer = unsafeBitCast(implementation, to: Convert.self)
         ratio = converter.outputFormat.sampleRate / converter.inputFormat.sampleRate
         let initialFrames: AVAudioFrameCount = 4_096
         if let monoFallbackFormat {
@@ -111,7 +89,6 @@ private final class TapScratchBuffers: @unchecked Sendable {
         let capacity = AVAudioFrameCount(max(2_048, ceil(Double(initialFrames) * ratio) + 64))
         guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return nil }
         converted = output
-        _ = inputBlock // Create the reusable converter callback before the first tap.
     }
 
     func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
@@ -122,23 +99,37 @@ private final class TapScratchBuffers: @unchecked Sendable {
             guard let larger = AVAudioPCMBuffer(pcmFormat: converted.format, frameCapacity: required) else { return nil }
             converted = larger
         }
-        if let mono, frames > mono.frameCapacity {
-            guard let larger = AVAudioPCMBuffer(pcmFormat: mono.format, frameCapacity: frames) else { return nil }
-            self.mono = larger
-        }
+        let sourceBuffer: AVAudioPCMBuffer
         if let mono {
-            guard let src = buffer.floatChannelData?[0], let dst = mono.floatChannelData?[0] else { return nil }
-            mono.frameLength = frames
-            dst.update(from: src, count: Int(frames))
-            nextInput = mono
+            if frames > mono.frameCapacity {
+                guard let larger = AVAudioPCMBuffer(pcmFormat: mono.format, frameCapacity: frames) else { return nil }
+                self.mono = larger
+                guard let src = buffer.floatChannelData?[0], let dst = larger.floatChannelData?[0] else { return nil }
+                larger.frameLength = frames
+                dst.update(from: src, count: Int(frames))
+                sourceBuffer = larger
+            } else {
+                guard let src = buffer.floatChannelData?[0], let dst = mono.floatChannelData?[0] else { return nil }
+                mono.frameLength = frames
+                dst.update(from: src, count: Int(frames))
+                sourceBuffer = mono
+            }
         } else {
-            nextInput = buffer
+            sourceBuffer = buffer
         }
 
         converted.frameLength = converted.frameCapacity
         var error: NSError?
-        let status = convertBuffer(converter, selector, converted, &error, inputBlock)
-        nextInput = nil
+        var supplied = false
+        let status = converter.convert(to: converted, error: &error) { _, outStatus in
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return sourceBuffer
+        }
         guard status != .error, error == nil else {
             converter.reset()
             return nil
@@ -163,7 +154,6 @@ private final class VADPipelineWorker: @unchecked Sendable {
     var vad = SpeechVADEngine()
     private var pendingSamples: [Float] = []
     private var pendingReadCursor = 0
-    private var drainScratch: [Float] = []
     private var lastAudioLevelAtMs: Double = 0
     private var activeToken = 0
     private let ready = OSAllocatedUnfairLock(initialState: Output())
@@ -171,14 +161,12 @@ private final class VADPipelineWorker: @unchecked Sendable {
     init(maxQueuedSamples: Int) {
         // Reserve room for a full ring even just before half-capacity compaction.
         pendingSamples.reserveCapacity(2 * (maxQueuedSamples + SpeechVADEngine.frameSamples))
-        drainScratch.reserveCapacity(SpeechVADEngine.frameSamples)
     }
 
     func reset(token: Int, assistantBusy: Bool) {
         activeToken = token
         pendingSamples.removeAll(keepingCapacity: true)
         pendingReadCursor = 0
-        drainScratch.removeAll(keepingCapacity: true)
         lastAudioLevelAtMs = 0
         vad.resetAll()
         vad.assistantBusy = assistantBusy
@@ -254,11 +242,10 @@ private final class VADPipelineWorker: @unchecked Sendable {
     }
 
     private func takePendingSuffix() -> [Float] {
-        drainScratch.removeAll(keepingCapacity: true)
-        drainScratch.append(contentsOf: pendingSamples[pendingReadCursor...])
+        let suffix = Array(pendingSamples[pendingReadCursor...])
         pendingSamples.removeAll(keepingCapacity: true)
         pendingReadCursor = 0
-        return drainScratch
+        return suffix
     }
 }
 
