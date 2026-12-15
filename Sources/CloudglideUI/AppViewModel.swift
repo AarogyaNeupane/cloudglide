@@ -1052,11 +1052,44 @@ public final class CloudglideViewModel: ObservableObject {
         startVoiceSession(forPushToTalk: false)
     }
 
+    private func makeAudioCallbacks() -> AudioCaptureService.Callbacks {
+        AudioCaptureService.Callbacks(
+            onAudioLevel: { [weak self] level in
+                guard let self else { return }
+                if !self.hasAudio { self.hasAudio = true }
+                self.audioMeter.update(level)
+            },
+            onSpeechStart: { [weak self] in self?.userBeganSpeaking() },
+            onPreview: { [weak self] samples in self?.preview(samples) },
+            onEndpointCandidate: { [weak self] samples in self?.startEndpointCandidate(samples) },
+            onEndpointCandidateRevoked: { [weak self] in self?.discardEndpointCandidate() },
+            onUtteranceAudioReady: { [weak self] samples, end in self?.receiveUtterance(samples, end: end) }
+        )
+    }
+
+    private func refreshSTTVocabularyHints() {
+        let runningApps = NSWorkspace.shared.runningApplications
+            .filter { running in
+                running.activationPolicy == .regular
+                    && !running.isTerminated
+                    && !AccessibilityService.isForbiddenBundleID(running.bundleIdentifier ?? "")
+            }
+            .compactMap(\.localizedName)
+            .filter { !$0.isEmpty }
+        var terms = ["Cloudglide"]
+        terms.append(contentsOf: runningApps)
+        Task(priority: .utility) { [sttProvider] in
+            await sttProvider.setVocabularyHint(terms)
+        }
+    }
+
     public func beginPushToTalk() {
         guard !isPushToTalkActive else { return }
+        refreshSTTVocabularyHints()
         if isListening {
             isPushToTalkActive = true
             enteredViaPushToTalk = false
+            try? audioCapture.beginPushToTalk(callbacks: makeAudioCallbacks())
             if isExpanded { collapseComposer() }
             SoundFeedback.shared.playPushToTalkStart()
             return
@@ -1122,9 +1155,9 @@ public final class CloudglideViewModel: ObservableObject {
             return
         }
         SoundFeedback.shared.playPushToTalkEnd()
-        // finishUtterance delivers the final clip synchronously. Closing the
-        // input must leave that decode, its generation and speculation intact.
-        let flushed = audioCapture.finishUtterance()
+        // endPushToTalk delivers the final clip synchronously with 0 ms silence wait.
+        // Closing the input must leave that decode, its generation and speculation intact.
+        let flushed = audioCapture.endPushToTalk()
         let buffered = heldSpeech
         heldSpeech = nil
         if let buffered { decode(buffered.samples, end: buffered.end) }
@@ -1194,18 +1227,13 @@ public final class CloudglideViewModel: ObservableObject {
                 return
             }
             do {
-                try audioCapture.start(callbacks: .init(
-                    onAudioLevel: { [weak self] level in
-                        guard let self else { return }
-                        if !self.hasAudio { self.hasAudio = true }
-                        self.audioMeter.update(level)
-                    },
-                    onSpeechStart: { [weak self] in self?.userBeganSpeaking() },
-                    onPreview: { [weak self] samples in self?.preview(samples) },
-                    onEndpointCandidate: { [weak self] samples in self?.startEndpointCandidate(samples) },
-                    onEndpointCandidateRevoked: { [weak self] in self?.discardEndpointCandidate() },
-                    onUtteranceAudioReady: { [weak self] samples, end in self?.receiveUtterance(samples, end: end) }
-                ))
+                refreshSTTVocabularyHints()
+                let callbacks = makeAudioCallbacks()
+                if forPushToTalk || isPushToTalkActive {
+                    try audioCapture.beginPushToTalk(callbacks: callbacks)
+                } else {
+                    try audioCapture.start(callbacks: callbacks)
+                }
                 isListening = true
                 if forPushToTalk || enteredViaPushToTalk {
                     SoundFeedback.shared.playPushToTalkStart()

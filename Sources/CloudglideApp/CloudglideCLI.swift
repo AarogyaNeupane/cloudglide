@@ -161,9 +161,13 @@ struct CloudglideCLI {
         let cohere = CohereSTTProvider()
         print("\nLocal Speech-to-Text:")
         print("  \(cohere.capabilities.displayName): \(await cohere.isAvailable() ? "READY" : "NOT INSTALLED") (streams=\(cohere.capabilities.supportsStreamingPartials), autoLang=\(cohere.capabilities.supportsAutoLanguage))")
+        print("  Runtime: \(await cohere.runtimeDiagnostics())")
 
         let (best, healths) = await ProviderRegistry.selectBestProvider()
         print("\nModel Providers (best auto-selected: \(best.capabilities.providerID) / \(best.capabilities.defaultModel)):")
+        if let codexBin = CodexSubscriptionProvider.resolveCodexExecutable() {
+            print("  Codex CLI binary : \(codexBin)")
+        }
         for h in healths {
             let cap = h.capabilities
             print("  [\(h.available ? "OK" : "NO")] \(cap.providerID) (\(cap.defaultModel)) | auth=\(cap.authMode.rawValue) | vision=\(cap.supportsImages) | streamAudio=\(cap.streamingAudioInput) | pipeline=\(cap.recommendedPipeline.rawValue)")
@@ -704,8 +708,12 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             self.vm.composerRegistered = composer
         }
         // Register global hotkeys:
-        // - Control + Space: reveal pill & immediately start/stop talking
+        // - Control + Space: hybrid Push-to-Talk (hold >= 240ms, release to send immediately) or quick tap to toggle
         // - Cmd + Shift + J: open focused Sirius-style composer
+        hotkeyManager.voiceHotkeyMode = VoiceHotkeyMode(rawValue: vm.voiceHotkeyModeRaw) ?? .hybrid
+        vm.onVoiceHotkeyModeChanged = { [weak self] raw in
+            self?.hotkeyManager.voiceHotkeyMode = VoiceHotkeyMode(rawValue: raw) ?? .hybrid
+        }
         hotkeyManager.registerHotkeys(
             onVoiceTrigger: { [weak self] in
                 guard let self else { return }
@@ -716,6 +724,14 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 guard let self else { return }
                 self.showIsland()
                 self.vm.toggleExpanded()
+            },
+            onVoiceHoldStart: { [weak self] in
+                guard let self else { return }
+                self.showIsland()
+                self.vm.beginPushToTalk()
+            },
+            onVoiceHoldEnd: { [weak self] in
+                self?.vm.endPushToTalk()
             }
         )
 

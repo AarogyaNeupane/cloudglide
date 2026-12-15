@@ -347,7 +347,22 @@ struct CloudglideTestRunner {
             ("OnboardingEvaluator Flow A auto-detect, Flow B manual fallback & credential redaction", testOnboardingFlowsAndCredentialRedaction),
             ("SafetyPolicy reduces friction on explicit routine sends while blocking accidental drafts & high-impact actions", testRoutineSendConfirmationPolicy),
             ("LocalVoiceModelOption catalog (Cohere 2 default + Parakeet/Whisper/Moonshine) & OpenAI API registry", testVoiceCatalogAndOpenAIRegistry),
-            ("Zero-latency native findInPage & OS keyboard shortcuts parsing", testNativeFindInPageAndKeyboardShortcuts)
+            ("Zero-latency native findInPage & OS keyboard shortcuts parsing", testNativeFindInPageAndKeyboardShortcuts),
+            ("Voice DSP ring buffers, SIMD pitch, Push-to-Talk & hybrid hotkeys", {
+                let results = try await VoiceOptimizationTests.runAll()
+                for item in results where !item.passed {
+                    throw TestFailure(message: "\(item.name): \(item.detail)")
+                }
+            }),
+            ("Metal STT runtime, conditioning, abort callback & Codex Astra discovery", { try await STTAndCodexOptimizationTests.runAll() }),
+            ("Metal ScreenCapture, zero-copy dHash, batched AX IPC & O(1) app index", { try await CaptureAndAXOptimizationTests.runAll() }),
+            ("Metal ListeningForm shader/archive, AudioMeter & Push-to-Talk UI", {
+                let results = try await UIAndMetalOptimizationTests.runAll()
+                for item in results where !item.passed {
+                    throw TestFailure(message: "\(item.name): \(item.detail)")
+                }
+            }),
+            ("Core TurnEngine overlap, O(delta) StreamingDecisionParser & SQLite WAL", { try await CoreLatencyOptimizationTests.runAll() })
         ]
 
         print("=== Cloudglide Automated Test Suite (\(suite.count) tests) ===")
