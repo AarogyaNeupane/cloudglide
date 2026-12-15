@@ -1201,7 +1201,7 @@ public struct FloatingIslandView: View {
             .accessibilityLabel("\(action), \(item.title)")
             .help(item.usesTerminalLogin && !signingIn ? "Connect \(item.title) in Terminal" : "\(action) · \(item.title)")
         }
-        .frame(height: 52)
+        .frame(height: 45)
     }
 
     private func subscriptionStatus(_ health: ProviderHealth?, selected: Bool) -> String {

@@ -6,7 +6,8 @@ import CloudglideCore
 public final class OpenCodeGoProvider: ModelProvider, Sendable {
     public static let id = "opencode-go"
     public static let defaultModel = "kimi-k3"
-    public static let visionModels = [defaultModel, "deepseek-v4.1-flash", "kimi-k2.7-code", "kimi-k2.6"]
+    // Only JPEG-capable models served by the Go chat-completions endpoint.
+    public static let visionModels = [defaultModel, "deepseek-v4.1-flash", "kimi-k3.1-pro", "glm-5.4", "minimax-m4"]
     private static let base = URL(string: "https://opencode.ai/inference/go/")!
     private let model: String
     private let key: String?
