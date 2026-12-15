@@ -804,6 +804,8 @@ public struct FloatingIslandView: View {
                 VStack(spacing: 0) {
                     goRow(onboarding: true)
                     Divider()
+                    directRow(.openRouter, onboarding: true)
+                    Divider()
                     ForEach(vm.subscriptionProviders) { item in
                         let connecting = vm.signingIn == item.id
                         HStack {
@@ -821,6 +823,10 @@ public struct FloatingIslandView: View {
                         Divider()
                     }
                     openAIAPIRow(onboarding: true)
+                    Divider()
+                    directRow(.anthropic, onboarding: true)
+                    Divider()
+                    directRow(.gemini, onboarding: true)
                     Divider()
                     customACPRow(onboarding: true)
                 }
@@ -1150,11 +1156,17 @@ public struct FloatingIslandView: View {
             VStack(spacing: 0) {
                 goRow(onboarding: false)
                 Divider().opacity(0.55)
+                directRow(.openRouter, onboarding: false)
+                Divider().opacity(0.55)
                 ForEach(vm.subscriptionProviders) { item in
                     subscriptionRow(item)
                     Divider().opacity(0.55)
                 }
                 openAIAPIRow(onboarding: false)
+                Divider().opacity(0.55)
+                directRow(.anthropic, onboarding: false)
+                Divider().opacity(0.55)
+                directRow(.gemini, onboarding: false)
                 Divider().opacity(0.55)
                 customACPRow(onboarding: false)
             }
@@ -1267,6 +1279,60 @@ public struct FloatingIslandView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(IslandControlStyle())
+    }
+
+    private func directRow(_ provider: DirectAPI, onboarding: Bool) -> some View {
+        let id = provider.rawValue
+        let environment = vm.usesEnvironmentKey(provider)
+        let connected = environment || vm.storedDirectKeys.contains(id)
+        let selected = connected && vm.selectedProviderID == id
+        let checking = vm.signingIn == id
+        let input = Binding(
+            get: { vm.directKeyDrafts[id] ?? "" },
+            set: { vm.directKeyDrafts[id] = $0 }
+        )
+        let valid = !input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let connect = { vm.connectDirectAPI(provider, onboarding: onboarding) }
+        let status = selected ? "Active" : environment ? "Environment" : connected ? "Keychain" : "API key"
+
+        return HStack(spacing: 12) {
+            providerName(provider.title, selected: selected, status: status)
+            if connected {
+                modelMenu(provider: provider.title, models: provider.models,
+                          suggested: provider.models.first ?? "Choose model", selected: selected) { model in
+                    vm.selectProvider(id: id, model: model)
+                    if onboarding { vm.advanceOnboardingStep() }
+                }
+                if environment {
+                    subscriptionButton("Use") {
+                        guard let model = provider.models.first else { return }
+                        vm.selectProvider(id: id, model: model)
+                        if onboarding { vm.advanceOnboardingStep() }
+                    }
+                    .accessibilityLabel("Use " + provider.title)
+                } else {
+                    subscriptionButton("Remove") { vm.removeDirectKey(provider) }
+                        .accessibilityLabel("Remove " + provider.title + " key from Keychain")
+                }
+            } else {
+                SecureField("Paste API key", text: input)
+                    .modifier(AgentFieldStyle())
+                    .accessibilityLabel(provider.title + " API key")
+                    .help("Connect verifies access before saving this key in Keychain.")
+                    .onSubmit(connect)
+                    .disabled(checking)
+                if checking {
+                    subscriptionButton("Cancel", action: vm.cancelLogin)
+                        .accessibilityLabel("Cancel " + provider.title + " connection")
+                } else {
+                    subscriptionButton("Connect", action: connect)
+                        .accessibilityLabel("Connect " + provider.title)
+                        .disabled(vm.signingIn != nil || !valid)
+                        .opacity(vm.signingIn == nil && valid ? 1 : 0.45)
+                }
+            }
+        }
+        .frame(height: 52)
     }
 
     private func goRow(onboarding: Bool) -> some View {

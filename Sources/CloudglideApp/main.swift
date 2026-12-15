@@ -738,7 +738,8 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             return vm.state == .idle && !vm.isListening && !vm.microphoneStarting &&
                 !vm.live && !vm.sharing && !vm.showingWelcome && !vm.isExpanded &&
                 vm.composerText.isEmpty && vm.signingIn == nil && vm.downloadingVoiceModelID == nil &&
-                vm.openAIAPIKeyInput.isEmpty && vm.goKeyInput.isEmpty && NSApp.modalWindow == nil
+                vm.openAIAPIKeyInput.isEmpty && vm.goKeyInput.isEmpty &&
+                vm.directKeyDrafts.values.allSatisfy { $0.isEmpty } && NSApp.modalWindow == nil
         }
         vm.onCheckForUpdates = { [weak self] in self?.releaseUpdater.checkNow() }
         vm.onAutomaticUpdatesChanged = { [weak self] enabled in

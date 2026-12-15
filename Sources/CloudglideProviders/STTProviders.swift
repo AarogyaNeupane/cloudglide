@@ -264,6 +264,42 @@ public actor CohereSTTProvider: STTProvider {
 
 /// Discovers and instantiates available ModelProviders without assuming subscriptions include paid APIs.
 public enum ProviderRegistry {
+    public static func makeDirectAPIProvider(
+        _ api: DirectAPI,
+        model: String? = nil,
+        loadKeychain: (String) -> String? = { APIKeyKeychainStore.load(account: $0) },
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        timeoutSeconds: Double = 40,
+        transport: DirectAPITransport? = nil
+    ) -> any ModelProvider {
+        let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModel = (trimmed?.isEmpty == false) ? trimmed! : api.defaultModel
+        let key = api.resolveSavedKey(loadKeychain: loadKeychain, environment: environment)
+        switch api {
+        case .openRouter:
+            return OpenRouterProvider(
+                model: resolvedModel,
+                apiKey: key,
+                timeoutSeconds: timeoutSeconds,
+                transport: transport
+            )
+        case .anthropic:
+            return AnthropicProvider(
+                model: resolvedModel,
+                apiKey: key,
+                timeoutSeconds: timeoutSeconds,
+                transport: transport
+            )
+        case .gemini:
+            return GeminiProvider(
+                apiKey: key,
+                model: resolvedModel,
+                timeoutSeconds: timeoutSeconds,
+                transport: transport
+            )
+        }
+    }
+
     public static func makeProvider(
         id: String,
         model: String? = nil,
@@ -272,6 +308,9 @@ public enum ProviderRegistry {
     ) -> any ModelProvider {
         let nonEmptyModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedModel = (nonEmptyModel?.isEmpty == false) ? nonEmptyModel : nil
+        if let direct = DirectAPI(rawValue: id) {
+            return makeDirectAPIProvider(direct, model: resolvedModel)
+        }
         switch id {
         case "codex-subscription":
             return CodexSubscriptionProvider(model: resolvedModel ?? "gpt-6.2-sol", reasoningEffort: "low")
@@ -296,8 +335,6 @@ public enum ProviderRegistry {
                 model: resolvedModel ?? "gpt-4.1",
                 isLocal: false
             )
-        case "gemini-api":
-            return GeminiProvider(model: resolvedModel ?? "gemini-2.5-flash")
         case "acp-custom":
             let parts = customACPCommand.split(separator: " ").map(String.init)
             return ACPProvider(
@@ -320,7 +357,9 @@ public enum ProviderRegistry {
             ACPProvider.antigravity(model: "gemini-4-neon-low"),
             ACPProvider.cursor(model: "default"),
             ACPProvider.devin(model: "default"),
-            OpenCodeGoProvider()
+            OpenCodeGoProvider(),
+            makeDirectAPIProvider(.openRouter),
+            makeDirectAPIProvider(.anthropic)
         ]
 
         let env = ProcessInfo.processInfo.environment
@@ -344,7 +383,7 @@ public enum ProviderRegistry {
             ))
         }
 
-        list.append(GeminiProvider(apiKey: env["GEMINI_API_KEY"]))
+        list.append(makeDirectAPIProvider(.gemini, environment: env))
 
         // Discover optional user-configured ACP agent (same ACP standard used by T3 Code)
         if let acpCmd = env["CLOUDGLIDE_ACP_COMMAND"], !acpCmd.isEmpty {
@@ -375,6 +414,14 @@ public enum ProviderRegistry {
             providers.insert(CodexSubscriptionProvider(model: preferredModel, reasoningEffort: "low"), at: 0)
         }
 
+        return await selectBestProvider(preferredID: preferredID, from: providers)
+    }
+
+    /// Selects the best available provider from an explicit list without silently choosing metered API-key providers.
+    public static func selectBestProvider(
+        preferredID: String? = nil,
+        from providers: [any ModelProvider]
+    ) async -> (provider: any ModelProvider, healths: [ProviderHealth]) {
         let healths: [ProviderHealth] = await withTaskGroup(of: (Int, ProviderHealth).self) { group in
             for (idx, p) in providers.enumerated() {
                 group.addTask { (idx, await p.healthCheck()) }
@@ -386,16 +433,21 @@ public enum ProviderRegistry {
             return ordered.compactMap { $0 }
         }
 
-        if let preferredID,
+        if let preferredID, !preferredID.isEmpty,
            let idx = providers.firstIndex(where: { $0.capabilities.providerID == preferredID }),
            healths[idx].available {
             return (providers[idx], healths)
         }
 
-        if let idx = healths.firstIndex(where: { $0.available }) {
+        if let idx = healths.firstIndex(where: { $0.available && $0.capabilities.authMode != .apiKey }) {
             return (providers[idx], healths)
         }
 
-        return (providers[0], healths)
+        if let fallback = healths.firstIndex(where: { $0.capabilities.authMode != .apiKey }) {
+            return (providers[fallback], healths)
+        }
+
+        // An empty or API-only candidate list cannot authorize metered requests.
+        return (CodexSubscriptionProvider(), healths)
     }
 }

@@ -135,6 +135,10 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var customACPCommand: String = UserDefaults.standard.string(forKey: "customACPCommand") ?? ""
     @Published public var customACPName: String = "ACP Agent"
     @Published public var openAIAPIKeyInput: String = ""
+    @Published public var directKeyDrafts: [String: String] = [:]
+    @Published public private(set) var storedDirectKeys = Set(DirectAPI.allCases.compactMap { provider in
+        APIKeyKeychainStore.load(account: provider.rawValue) == nil ? nil : provider.rawValue
+    })
     @Published public var goKeyInput = ""
     @Published public private(set) var hasGoKey = APIKeyKeychainStore.load(account: OpenCodeGoProvider.id) != nil
     @Published public var hasOpenAIAPIKey: Bool = APIKeyKeychainStore.resolveOpenAIKey() != nil
@@ -371,6 +375,58 @@ public final class CloudglideViewModel: ObservableObject {
             Task { await refreshDiagnostics() }
         }
         loginMessage = "Removed OpenAI API key from Keychain."
+    }
+
+    public func connectDirectAPI(_ provider: DirectAPI, onboarding: Bool) {
+        let id = provider.rawValue
+        let key = directKeyDrafts[id, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard signingIn == nil, !key.isEmpty, let model = provider.models.first else { return }
+        signingIn = id
+        loginMessage = "Checking " + provider.title + " access…"
+        let epoch = providerEpoch
+        loginTask = Task { [weak self] in
+            do {
+                try await provider.verify(key: key)
+                guard let self, !Task.isCancelled, signingIn == id else { return }
+                signingIn = nil
+                guard providerEpoch == epoch else { loginMessage = nil; return }
+                guard APIKeyKeychainStore.save(key, account: id) else {
+                    loginMessage = "Could not save the key in Keychain."
+                    return
+                }
+                storedDirectKeys.insert(id)
+                directKeyDrafts.removeValue(forKey: id)
+                selectProvider(id: id, model: model)
+                if onboarding && showingWelcome { advanceAfterAgentSelection() }
+                await refreshDiagnostics()
+            } catch {
+                guard let self, !Task.isCancelled, signingIn == id else { return }
+                signingIn = nil
+                loginMessage = (error as? LocalizedError)?.errorDescription ?? "Could not verify access. Check the key and connection."
+            }
+        }
+    }
+
+    public func removeDirectKey(_ provider: DirectAPI) {
+        let id = provider.rawValue
+        if signingIn == id { cancelLogin() }
+        APIKeyKeychainStore.delete(account: id)
+        guard APIKeyKeychainStore.load(account: id) == nil else {
+            loginMessage = "Could not remove the key from Keychain."
+            return
+        }
+        storedDirectKeys.remove(id)
+        directKeyDrafts.removeValue(forKey: id)
+        if selectedProviderID == id {
+            stopOrPause()
+            selectProvider(id: id, model: selectedModel)
+        }
+        loginMessage = "Removed " + provider.title + " key from Keychain."
+    }
+
+    public func usesEnvironmentKey(_ provider: DirectAPI) -> Bool {
+        provider == .gemini && !storedDirectKeys.contains(provider.rawValue) &&
+            ProcessInfo.processInfo.environment["GEMINI_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     public func connectGo(onboarding: Bool) {
@@ -640,6 +696,7 @@ public final class CloudglideViewModel: ObservableObject {
         if let item = Self.allSubscriptionProviders.first(where: { $0.id == selectedProviderID }) {
             return item.title
         }
+        if let api = DirectAPI(rawValue: selectedProviderID) { return api.title }
         if selectedProviderID == "openai-api" { return "OpenAI API" }
         if selectedProviderID == OpenCodeGoProvider.id { return "OpenCode Go" }
         return selectedProviderID == "acp-custom" ? (customACPName.isEmpty ? "Custom ACP" : customACPName) : "Agent"
@@ -1842,6 +1899,8 @@ public final class CloudglideViewModel: ObservableObject {
         if !showingWelcome,
            epoch == providerEpoch,
            selectedProviderID != OpenCodeGoProvider.id,
+           DirectAPI(rawValue: selectedProviderID) == nil,
+           best.capabilities.authMode == .subscriptionCLI,
            !currentAvailable,
            !changingProvider,
            signingIn == nil,
@@ -1887,9 +1946,13 @@ public final class CloudglideViewModel: ObservableObject {
                 sharing = true
                 startLiveVision()
             }
-            loginMessage = id == OpenCodeGoProvider.id && !hasGoKey
-                ? "Go key removed. Choose another agent or reconnect."
-                : "Now using " + model
+            if let api = DirectAPI(rawValue: id), !storedDirectKeys.contains(id), !usesEnvironmentKey(api) {
+                loginMessage = api.title + " disconnected. Choose another agent or reconnect."
+            } else if id == OpenCodeGoProvider.id && !hasGoKey {
+                loginMessage = "Go key removed. Choose another agent or reconnect."
+            } else {
+                loginMessage = "Now using " + model
+            }
         }
     }
 
