@@ -257,7 +257,8 @@ func makeFrame(
     axSummary: String = "",
     imageWidth: Int = 1440,
     imageHeight: Int = 900,
-    display: DisplayDescriptor? = nil
+    display: DisplayDescriptor? = nil,
+    jpegData: Data = Data([0xFF, 0xD8, 0xFF, 0xD9])
 ) -> ScreenFrame {
     ScreenFrame(
         sequence: seq,
@@ -265,7 +266,7 @@ func makeFrame(
         display: display ?? makeDisplay(),
         imageWidth: imageWidth,
         imageHeight: imageHeight,
-        jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+        jpegData: jpegData,
         perceptualHash: hash,
         frontmostApp: app,
         frontmostBundleID: bundleID,
@@ -279,7 +280,15 @@ func makeFrame(
 @main
 struct CloudglideTestRunner {
     static func main() async {
+        await APIKeyKeychainStore.$disableKeychainReads.withValue(true) { await runSuite() }
+    }
+
+    static func runSuite() async {
         let suite: [(String, () async throws -> Void)] = [
+            ("Broken provider input and pre-launch cancellation", ProviderLifecycleTests.process),
+            ("Cancel pending Codex and ACP initialization", ProviderLifecycleTests.cancel),
+            ("OpenCode health and retired Go models", ProviderLifecycleTests.catalog),
+            ("Text-only requests, block replies and API errors", ProviderLifecycleTests.http),
             ("GitHub release validation", { try ReleaseUpdateTests.runAll() }),
             ("OpenRouter, Claude and Gemini API connections", { try await DirectAPITests.runAll() }),
             ("OpenCode Go subscription and visual requests", { try await OpenCodeGoTests.runAll() }),
