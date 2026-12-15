@@ -333,7 +333,7 @@ struct CloudglideTestRunner {
             ("ACP auth, mode/model config, thought filtering & usage parsing", testACPSubscriptionsAuthConfigAndThoughtFiltering),
             ("StreamingDecisionParser & TurnEngine live streaming dispatch overlap", testStreamingActionDispatchStartsBeforeTurnCompletes),
             ("SpeechVADEngine rejects background noise/clicks while preserving natural pauses", testSpeechVADNoiseRejectionAndNaturalPauses),
-            ("Speculative intent prediction, preparation and rollback", { try await SpeculativeIntentTests.runAll() }),
+            ("Speculative intent prediction, preparation and ordering", { try await SpeculativeIntentTests.runAll() }),
             ("DecisionPrompt parses Spanish & English annotation requests", testAnnotationDecisionParsing),
             ("StrokeTrajectory Catmull-Rom splines & drawPath JSON/streaming parser", testStrokeTrajectoryAndDrawPathParsing),
             ("TurnEngine multi-stroke canvas drawPath continuity & app-switch guard", testMultiStrokeCanvasDrawingContinuity),
