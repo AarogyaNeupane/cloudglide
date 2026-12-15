@@ -1136,9 +1136,19 @@ public struct FloatingIslandView: View {
         .scrollBounceBehavior(.basedOnSize)
     }
 
+    private func providerSectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 3)
+            .accessibilityAddTraits(.isHeader)
+    }
+
     // Keep the same ordering in first-run setup and Settings.
     @ViewBuilder
     private func providerRows(onboarding: Bool) -> some View {
+        providerSectionTitle("Subscriptions")
         ForEach(vm.subscriptionProviders) { item in
             if onboarding {
                 let connecting = vm.signingIn == item.id
@@ -1159,12 +1169,9 @@ public struct FloatingIslandView: View {
             }
             Divider().opacity(0.55)
         }
-        Text("API keys")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 12)
-            .accessibilityAddTraits(.isHeader)
+        customACPRow(onboarding: onboarding)
+        providerSectionTitle("API keys")
+            .padding(.top, 10)
         directRow(.openRouter, onboarding: onboarding)
         Divider().opacity(0.55)
         goRow(onboarding: onboarding)
@@ -1174,8 +1181,6 @@ public struct FloatingIslandView: View {
         directRow(.anthropic, onboarding: onboarding)
         Divider().opacity(0.55)
         directRow(.gemini, onboarding: onboarding)
-        Divider().opacity(0.55)
-        customACPRow(onboarding: onboarding)
     }
 
     private func subscriptionRow(_ item: CloudglideViewModel.SubscriptionProviderItem) -> some View {
@@ -1407,7 +1412,7 @@ public struct FloatingIslandView: View {
         let submit = onboarding ? vm.confirmManualCustomACP : useCustomACP
         let valid = vm.customACPCommand.hasPrefix("/")
         return HStack(spacing: 12) {
-            providerName("Custom ACP", selected: selected, status: selected ? "Active" : nil)
+            providerName("Custom ACP", selected: selected, status: selected ? "Active" : "Local agent")
             TextField("Path to a signed-in ACP agent", text: $vm.customACPCommand)
                 .modifier(AgentFieldStyle())
                 .accessibilityLabel("Custom ACP command")

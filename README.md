@@ -30,28 +30,34 @@ Cloudglide appears in the Dock while running. Click its icon to bring back the i
 
 Starting with 0.6.0, Cloudglide checks GitHub Releases at launch and every six hours. Choose **Check for Updates…** in the Cloudglide menu or **Settings → General** for an immediate check. Turn on **Install updates automatically** in General to opt in. It waits for two idle minutes, a closed editor and no active session. Updates must match the release checksum, signing team, bundle identifier and version. A read-only installation may require a manual update.
 
-## Bring Your Own Subscriptions
+## Connect an agent
 
-Cloudglide checks standard macOS paths (`Homebrew`, `~/.local/bin`, `~/.opencode/bin`, `~/.bun/bin`, `nvm`, `volta`, and `mise`) for signed-in CLIs and uses them directly. Credentials stay with your CLI tools or macOS Keychain.
+Open **Settings → Agent** or choose **Configure manually** during setup.
 
-- **Claude Code** (`claude`)
-- **ChatGPT / Codex** (`codex`)
-- **OpenCode** (`opencode` over ACP)
-- **Antigravity** (`agy`)
-- **Cursor** (`cursor-agent`)
-- **Devin** (`devin`)
-- **OpenRouter**, **Anthropic** and **Gemini** (API keys with image-capable models)
-- **OpenCode Go** (subscription API key, no CLI needed)
-- **OpenAI API** (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gpt-4o-mini` via Keychain)
-- **Custom ACP** (any local ACP-compatible agent binary)
+### Subscriptions
 
-### OpenRouter, Anthropic and Gemini
+Cloudglide uses your signed-in CLI. Credentials stay with that tool.
+
+- **Claude** via Claude Code
+- **ChatGPT** via Codex
+- **OpenCode**, **Antigravity**, **Cursor** and **Devin** via ACP
+- **Custom ACP** for another signed-in local agent
+
+### API keys
+
+- **OpenRouter**
+- **OpenCode Go** with a subscription key
+- **OpenAI API**
+- **Claude API** from Anthropic
+- **Gemini API** from Google
+
+#### OpenRouter, Anthropic and Gemini
 
 Open **Settings → Agent**, find your provider, paste its API key and choose **Connect**. After the access check, Cloudglide saves the key in macOS Keychain. Choose a model from that row to switch agents. **Remove** deletes that provider's saved key. Each connection uses its own Keychain entry.
 
 These APIs can charge for use separately from a chat subscription. A successful key check does not guarantee access to every model. For a visual task, the selected provider receives a screenshot and context. OpenRouter may route the request to another model host.
 
-### OpenCode Go
+#### OpenCode Go
 
 Open **Settings → Agent → OpenCode Go** or **Configure manually** in setup. Paste the API key from the workspace with your [Go subscription](https://opencode.ai/docs/console/go/) and choose **Connect**. Cloudglide verifies access using the Go usage endpoint before saving the key in macOS Keychain. The check sends no screenshot. Choose a vision model from the menu or leave Kimi K3 selected. **Remove** deletes the saved key. Access and quotas depend on the workspace. Check its **Use balance** setting if you want to avoid charges beyond the included allowance.
 
