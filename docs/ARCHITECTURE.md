@@ -1,0 +1,76 @@
+# Cloudglide on macOS
+
+## Execution paths
+
+Swift 6 keeps the device-facing layers close to AppKit, SwiftUI, AVFoundation, ScreenCaptureKit and Accessibility. The recognizer is native C/C++ via CTranscribe and uses the available backend. A Rust port would still need these Apple APIs and a UI bridge. There is no measured reason to replace the Swift control loop.
+
+- **CloudglideApp** owns the signed process, shortcuts, menu bar, window exclusions and CLI. The floating panel only takes keyboard focus for the composer. The previous app regains focus on collapse.
+- **CloudglideMacOS** captures audio and video locally and implements physical input monitoring, AX inspection, application resolution, keyboard and mouse events. Ordinary commands first use direct resolution or a bounded search of the focused accessibility tree. A local click is sent only after a hit test. If a dispatched action cannot be verified, the app reports uncertainty and avoids an automatic second attempt.
+- **CloudglideCore** owns task history, risk policy, coordinates, frame checks, action outcomes and cancellation. The general path gives the model a current image, AX context, task notes and previous outcomes. It can observe again, annotate or act. Model output is a proposed action, never shell code to execute. A search result is not proof of playback. A prepared local action can resume with the visual model without opening a duplicate search.
+- **CloudglideProviders** implements native Cohere recognition and adapters for Codex, Claude Code, ACP, OpenAI-compatible endpoints and Gemini. The sign-in UI uses existing CLIs. ACP capabilities depend on the connected agent. API credentials are separate. On this Mac, Codex subscription checks succeeded for text and images. Claude CLI login alone did not establish usable inference. ACP passed a protocol test double. The API adapters were not verified against live accounts.
+- **CloudglideUI** coordinates the live session, consent, focus restoration and overlays. Interface controls and accessibility labels use English. Spoken and typed instructions can use other languages. Questions are answered visually in the user's language. Requested dictation stays literal. No TTS runs in the product.
+
+## Finding an application
+
+The voice, typed and model-driven launch paths share an in-memory index of installed application bundles. It reads the application filename, CFBundleName, CFBundleDisplayName and the installed localized names. It tries the full name before removing spoken articles. Ambiguous matches cannot launch via the index. The model never receives the inventory. Launch uses NSWorkspace with an identity check and observes activation. See [Apple bundle keys](https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html) and [NSWorkspace](https://developer.apple.com/documentation/appkit/nsworkspace/openapplication(at:configuration:completionhandler:)).
+
+These general mechanisms coexist with language patterns for common requests and specialized YouTube and Spotify paths. The rest of a task may require the current screen and a model decision. Some apps use custom controls with little or no accessibility metadata. A successful launch does not establish that every control in an app is accessible.
+
+An unambiguous request with an app and a control can run through `DirectedDesktopExecutor`. It resolves the installed app, verifies the bundle and foreground PID, and scopes the click, point or scroll to that app. A missing control may be retried while the interface loads, before any input. The visual provider can continue with the original request and verified launch progress. An uncertain click ends the local attempt without a retry.
+
+The model loop treats a UI change as invalidating dependent actions in the same proposal. It records deferred work and observes again. An empty proposal only completes a turn when the provider declares completion and requires no further verification. Replay guards suppress identical one-shot actions within a turn. This can also suppress a legitimate repeated click at the same coordinates. Separate instructions start new turns.
+
+## Timing, user control and data
+
+Local control estimates arrival from the same pointer trajectory used by the display-link animation. A cursor already within two points of the target or Reduce Motion skips animation delay. Other moves account for display refresh and check progress up to a 215 ms cap. A slow AX snapshot (35 ms or more) triggers another target check before dispatch. Arrival timing alone never authorizes a click.
+
+The mic runs throughout a voice session, including during inference and actions. A bounded two-second queue feeds 10 ms mono PCM frames at 16 kHz. Speech onset needs 120 ms of voiced frames with continuity and intensity checks. The detector retains 300 ms of pre-roll and waits 420 ms for short utterances or 560 ms for longer ones. At 25 seconds a clip ends. Preview decoding uses the same local model as the final pass. A new utterance invalidates the previous task. A pending confirmation accepts only a matching turn and explicit approval. No mouse click depends on a speculative transcript.
+
+With voice and screen sharing active, ScreenCaptureKit requests one sample every 100 ms on the selected display. Output excludes Cloudglide and the system cursor. The queue depth is three. Only the latest raw sample is kept. Conversion to JPEG and AX inspection happen on demand. A sample under 250 ms old may seed the first decision when display geometry and focus match. Idle events do not refresh its timestamp. Fresh captures are used for revalidation. The app maps image pixels to global CoreGraphics points and then AppKit coordinates, including scaled and offset displays. A perceptual hash can miss small changes. The stricter expired-frame path also checks accessibility context and rejects frames older than 25 seconds. These checks reduce mistakes without guaranteeing that every target remains unchanged.
+
+During an active voice session with sharing on, the read-only observer checks for changes about once a second. It submits at most one image every six seconds with one request in flight. Compatible subscription adapters must advertise both image support and cancellation. An unchanged scene skips inference. After failure, retry delays increase from 12 to 60 seconds. A matching display and provider can supply a recent untrusted summary for up to 30 seconds. Background responses cannot execute actions, write memory, draw or speak. Speech and foreground work preempt observation. Secure fields and blocked apps invalidate cached frames. Filters cannot guarantee that all private content is excluded.
+
+The idle launcher accepts text in its center and voice at the microphone or mark. Seven strokes spread into horizontal channels driven by recent microphone energy. During execution the same layer lifts above a fixed stop target. It uses a small Metal surface with a vector fallback. Routine pointer feedback appears at the target. VoiceOver can read the status. Access warnings, confirmation requests and errors remain visible. The real pointer follows a display-synchronized curve with a quintic time profile. It eases to rest inside the existing pre-click interval. A ring and short caption identify the target. Pointing alone draws a stroke without moving the physical pointer. Reduced Motion suppresses the animated travel. User movement, clicks and keys cancel obsolete work. Cloudglide tags its own events, tracks held input and releases it on interruption.
+
+The OS permissions are distinct from permission to transmit images. The local “Live screen context” preference applies across connected subscriptions. A session can also share once. A model switch discards the prior visual summary and switches the destination. Stop sharing disables the saved preference. Escape stops the session. Microphone PCM stays local. On the visual path, screen content, accessible text, task notes and the request can reach the selected provider. Use a clean desktop. The Codex adapter uses a temporary private working directory and removes image files after use. Provider retention policies are separate.
+
+SQLite stores preferences, general notes and task progress locally. The app can reopen the last task, update a note by key and forget notes. Automatic filtering does not guarantee removal of every secret. Do not use sensitive material for tests. Local shortcut activity is not a complete persistent task transcript.
+
+## Measurements on December 14, 2026
+
+Apple M4, macOS 27.0.1, arm64 release build. Percentiles use the nearest rank. These measurements cover separate stages.
+
+| Path | Samples | p50 | p95 | Method |
+| --- | ---: | ---: | ---: | --- |
+| Local Cohere Transcribe 2 Nano Q8, automatic language | 25 | 39.3 ms | 43.2 ms | Same synthetic Spanish clip, five runs per process after discarding each first pass, Metal MTL0 |
+| Local screen read with AX and image encoding | 24 | 32 ms | 58 ms | 1440 × 810, continuous capture enabled, 105 ms between calls to latestFrame |
+| Age of the image at return | 24 | 66 ms | 117 ms | Same trace, monotonic timestamp to return |
+
+The first decode of the first process took 712.2 ms. The app warms the model in advance. A separate synthetic PCM replay fed English and Spanish commands to the production voice detector in sequence. Both produced a single clip and the correct launch intent, with a 420 ms end-of-speech interval each. This measured the detector and recognizer, not live human speech. The screen probe produced 24 successive frames. After stopping, a fresh request produced frame 25. No screen content was saved by that probe.
+
+In Calculator, pointing at 7 caused zero pointer position changes over 1.35 s. Clicking Mode yielded 17 observed position changes and opened the menu. The first verifier missed the menu. After comparing menu signatures, a second run in English produced 16 pointer changes, exposed the Basic menu item through Accessibility and completed without the verification error. Direct typing and undo were verified separately in a temporary TextEdit document. Spotify search opened, but playback was not independently confirmed. A single Codex text-only request took 4.885 s (16,640 input tokens including 11,392 cached, 30 output). An isolated screenshot of Cloudglide's listening indicator was then submitted through the actual Codex adapter with a Spanish question. It returned English status, a Spanish explanation of “Listening” and zero actions after 6.589 s (17,846 input tokens including 11,392 cached, 85 output). A separate background observation on a test screen completed in 6.161 s with 17,948 input and 96 output tokens and no actions. See the [Revyl split test](REVYL.md) for independent desktop verification. No per-call price was established. There are insufficient comparable samples for end-to-end voice, provider, action verification or cancellation percentiles. Automated cases are not a real-world task success rate.
+
+## Persistent sessions, full-AI routing and live overlays (December 14, 2026)
+
+Every voice and typed instruction in `CloudglideViewModel.send()` now routes directly to the active `ModelProvider` through `TurnEngine` with live screen capture, accessibility context and memory (removing local regex command bypasses). Only explicit safety and session controls (stop, cancel, stop sharing, confirmation approval) remain local.
+
+All three subscription transports keep warm persistent sessions via `ModelProvider.warmUp()` and `ModelProvider.shutdown()`:
+- **Codex (`CodexAppServerSession`)**: persistent `codex app-server` JSON-RPC 2.0 daemon over stdio, ephemeral read-only thread, `developerInstructions` set once for prompt KV-cache reuse, `serviceTier: "ultrafast"` on `gpt-6.2-sol` (`"priority"` on other Codex models), `turn/interrupt` on cancellation, and transparent fallback to `codex exec`.
+- **Claude Code (`ClaudePersistentSession`)**: persistent `claude -p --input-format stream-json --output-format stream-json --tools "" --system-prompt ...` session with cached system prompt and one-shot fallback.
+- **ACP (`ACPPersistentSession`)**: persistent Agent Client Protocol stdio JSON-RPC 2.0 session reusing `initialize` and `session/new` across turns, sending `session/cancel` on barge-in.
+
+Overlay rendering and tactile feedback were upgraded in `OverlayWindows.swift`, `SpatialInk.swift` and `SoundFeedback.swift`:
+- **Live glass cursor**: velocity-reactive angled agent cursor with trail, click compression, concentric ripple and clamped dark-glass activity pill; premature 205 ms flight and PID aborts were removed.
+- **Spatial ink annotations**: distinct `highlightBox`, `targetRing`, `arrow` and `callout` renderings honoring `colorHex`, edge clamping, island-aware placement and streaming speech cards.
+- **Procedural audio cues (`SoundFeedback`)**: 48 kHz mono WAV cues via `NSSound` (voice start/stop, click, annotation, cancel, complete) without touching the `AVAudioEngine` microphone pipeline.
+
+Observed measurements on Apple M4, macOS 27.0.1:
+- **Persistent `codex app-server` (`gpt-6.2-sol`, `ultrafast`)**: `initialize` 630 ms, `thread/start` 226 ms, Turn 1 vision image 2,752 ms (`first_delta` 2,658 ms), **Turn 2 warm KV-cache vision image 855 ms (`first_delta` 786 ms)** (vs 6.1 to 9.7 s cold `codex exec`).
+- **End-to-end CLI visual annotation run (`cloudglide run --share-screen`)**: cold process launch + `ScreenCaptureKit` + `codex app-server` returned 1 blue `highlightBox` annotation and Spanish reply with 0 actions in **3,828 ms** (20,283 input / 173 output tokens).
+- **Automated suite (`swift run cloudglide-tests`)**: **38/38 passed, 0 failed**, including warm multi-turn reuse and cancellation tests for Codex, Claude and ACP persistent sessions.
+
+## Design references and limits
+
+[OpenAI's public Skydive description](https://openai.com/index/meet-skydive/) describes continuous model-side video and audio. Cloudglide currently overlaps local capture, speech segmentation and desktop input. Its subscription adapters make discrete model calls. A paused speaker may still be interpreted as finishing an instruction. Some applications expose little AX data. A remote step can take several seconds. The next useful benchmarks are real microphone-to-action timing, multi-display intervention tests and a provider with declared native continuous input.
+
+[Apple's ScreenCaptureKit session](https://developer.apple.com/videos/play/wwdc2022/10155/) informed the bounded stream. Panel resizing uses interruptible [SwiftUI spring transitions](https://developer.apple.com/videos/play/wwdc2023/10158/) and honors Reduce Motion. The pointer timing draws on [Flash and Hogan's motion model](https://pubmed.ncbi.nlm.nih.gov/4020415/). Panel focus and transitions were compared with [Sirius](https://github.com/humanitas-labs/sirius/tree/2f43bd4e209bb298bf04d404842e31f7632bc3ec). The local evidence reports distinguish installed artifacts from inferred behavior.
