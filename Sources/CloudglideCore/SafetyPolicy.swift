@@ -44,13 +44,27 @@ public struct SafetyPolicy: Sendable {
         self.requireConfirmationForConsequential = requireConfirmationForConsequential
     }
 
-    public func assess(action: DesktopAction, targetApp: String, bundleID: String) -> SafetyAssessment {
+    public func assess(
+        action: DesktopAction,
+        targetApp: String,
+        bundleID: String,
+        userInstruction: String = "",
+        windowTitle: String = ""
+    ) -> SafetyAssessment {
         if !bundleID.isEmpty && forbiddenBundleIDs.contains(bundleID) {
             return SafetyAssessment(
                 tier: .forbidden,
                 reason: "Control of credential/security app (\(targetApp)) is blocked by safety policy."
             )
         }
+
+        let routineSendAuthorized = Self.isExplicitRoutineSendAuthorized(
+            userInstruction: userInstruction,
+            actionReason: action.reason,
+            targetApp: targetApp,
+            bundleID: bundleID,
+            windowTitle: windowTitle
+        )
 
         switch action.kind {
         case .move, .scroll, .wait, .annotate, .clearAnnotations, .systemNotify, .finish:
@@ -75,6 +89,9 @@ public struct SafetyPolicy: Sendable {
                 }
             }
             if consequentialBundleIDs.contains(bundleID) && (key == "return" || key == "enter") {
+                if routineSendAuthorized {
+                    return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
+                }
                 return SafetyAssessment(tier: .consequential, reason: "Pressing Return in \(targetApp) may send a message or commit a setting.")
             }
             return SafetyAssessment(tier: .reversible, reason: "Standard keyboard shortcut or key press.")
@@ -86,29 +103,115 @@ public struct SafetyPolicy: Sendable {
                 return SafetyAssessment(tier: .consequential, reason: "Text contains potentially destructive command '\(token.trimmingCharacters(in: .whitespaces))'.")
             }
             if consequentialBundleIDs.contains(bundleID) && text.contains("\n") {
+                if routineSendAuthorized {
+                    return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
+                }
                 return SafetyAssessment(tier: .consequential, reason: "Typing newline in \(targetApp) may send a message.")
             }
             return SafetyAssessment(tier: .reversible, reason: "Typing text into focused field.")
 
         case .click, .doubleClick, .rightClick, .drag, .drawPath:
             let lowerReason = action.reason.lowercased()
-            let riskyPatterns = [
+            let highImpactPatterns = [
                 "\\bdelete\\b", "\\bremove\\b", "\\berase\\b", "\\bempty trash\\b",
-                "\\bsend\\b", "\\bpurchase\\b", "\\bpay\\b", "\\bcheckout\\b",
+                "\\bpurchase\\b", "\\bpay\\b", "\\bcheckout\\b",
                 "\\bconfirm payment\\b", "\\buninstall\\b", "\\bformat disk\\b",
-                "\\beliminar\\b", "\\bborrar\\b", "\\benviar\\b", "\\bpagar\\b", "\\bcomprar\\b"
+                "\\beliminar\\b", "\\bborrar\\b", "\\bpagar\\b", "\\bcomprar\\b"
             ]
-            for pattern in riskyPatterns {
+            for pattern in highImpactPatterns {
                 if lowerReason.range(of: pattern, options: .regularExpression) != nil {
                     let cleanWord = pattern.replacingOccurrences(of: "\\b", with: "")
                     return SafetyAssessment(tier: .consequential, reason: "Action involves consequential intent ('\(cleanWord)').")
                 }
             }
+            let sendPatterns = ["\\bsend\\b", "\\benviar\\b"]
+            for pattern in sendPatterns {
+                if lowerReason.range(of: pattern, options: .regularExpression) != nil {
+                    if routineSendAuthorized {
+                        return SafetyAssessment(tier: .reversible, reason: "Explicit routine send requested by user.")
+                    }
+                    let cleanWord = pattern.replacingOccurrences(of: "\\b", with: "")
+                    return SafetyAssessment(tier: .consequential, reason: "Action involves consequential intent ('\(cleanWord)').")
+                }
+            }
             if consequentialBundleIDs.contains(bundleID) {
+                if routineSendAuthorized && (lowerReason.contains("send") || lowerReason.contains("submit") || lowerReason.contains("enviar")) {
+                    return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
+                }
                 return SafetyAssessment(tier: .consequential, reason: "Click inside sensitive/communication app (\(targetApp)).")
             }
             return SafetyAssessment(tier: .reversible, reason: "Pointer interaction in \(targetApp.isEmpty ? "current window" : targetApp).")
         }
+    }
+
+    /// Returns true ONLY when the user explicitly asked to send/submit a routine, low-risk message or prompt
+    /// in a clearly targeted active chat (never for drafts/dictation, ambiguous targets, email, system settings,
+    /// broadcasts, financial, or destructive actions).
+    public static func isExplicitRoutineSendAuthorized(
+        userInstruction: String,
+        actionReason: String,
+        targetApp: String,
+        bundleID: String,
+        windowTitle: String
+    ) -> Bool {
+        let raw = userInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return false }
+        // System Settings and Mail remain consequential even when sending/committing.
+        let alwaysConfirmBundles: Set<String> = ["com.apple.systempreferences", "com.apple.mail"]
+        if alwaysConfirmBundles.contains(bundleID) { return false }
+        // Require a clear active destination context.
+        guard !targetApp.isEmpty || !windowTitle.isEmpty else { return false }
+
+        let folded = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        let combined = folded + " " + actionReason.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+
+        // Block if user asked to draft, dictate only, or NOT send.
+        let draftOrHoldPatterns = [
+            #"\bdraft\b"#, #"\bborrador\b"#, #"\bprepare\b"#, #"\bprepara\b"#, #"\bredacta\b"#, #"\bdicta\b"#, #"\bdictate\b"#,
+            #"\b(?:only|just)\s+(?:type|write)\b"#, #"\bsolo\s+(?:escribe|dicta|pon)\b"#,
+            #"\b(?:don't|dont|do\s+not)\s+send\b"#, #"\bno\s+(?:lo\s+|la\s+)?(?:envies|mandes)\b"#,
+            #"\bwithout\s+sending\b"#, #"\bsin\s+enviar\b"#, #"\bbefore\s+sending\b"#, #"\bantes\s+de\s+enviar\b"#,
+            #"\bfor\s+review\b"#, #"\bpara\s+revisar\b"#, #"\blet\s+me\s+review\b"#
+        ]
+        for pattern in draftOrHoldPatterns {
+            if folded.range(of: pattern, options: .regularExpression) != nil {
+                return false
+            }
+        }
+
+        // Block if destination or send intent is ambiguous.
+        let ambiguousTargetPatterns = [
+            #"\b(?:someone|anybody|anyone|whichever|whatever\s+chat|which\s+chat|not\s+sure|maybe|perhaps|might)\b"#,
+            #"\b(?:alguien|algun\s+chat|cualquier\s+chat|a\s+cual\s+chat|no\s+se\s+(?:a\s+quien|si\s+enviar)|quizas|tal\s+vez)\b"#
+        ]
+        for pattern in ambiguousTargetPatterns {
+            if folded.range(of: pattern, options: .regularExpression) != nil {
+                return false
+            }
+        }
+
+        // Block high-impact, broadcast, financial, credential, or destructive sends.
+        let highImpactPatterns = [
+            #"\b(?:delete|remove|erase|trash|uninstall|format|eliminar|borrar)\b"#,
+            #"\b(?:pay|payment|payments|purchase|checkout|buy|transfer|wire|invoice|pagar|pago|pagos|comprar|compra|transferir|transferencia|factura|dinero|dolares|euros|usd)\b"#,
+            #"\b(?:password|token|secret|api\s*key|credential|contrasena|clave)\b"#,
+            #"(?:^|\s)@(?:everyone|channel|here)\b"#,
+            #"\b(?:broadcast|all\s+channels|publish\s+publicly|publicar|a\s+todos|masivo|tweet|post\s+publicly)\b"#
+        ]
+        for pattern in highImpactPatterns {
+            if combined.range(of: pattern, options: .regularExpression) != nil {
+                return false
+            }
+        }
+
+        // Require an explicit send/submit verb in the user's instruction.
+        let explicitSendPatterns = [
+            #"\b(?:send|submit|dispatch)\b"#,
+            #"\b(?:hit|press)\s+(?:enter|return)\b"#,
+            #"\b(?:manda|mandar|mandalo|mandala|envia|enviar|envialo|enviala)\b"#,
+            #"\b(?:dale|presiona|pulsa)\s+(?:a\s+)?(?:enviar|enter)\b"#
+        ]
+        return explicitSendPatterns.contains { folded.range(of: $0, options: .regularExpression) != nil }
     }
 }
 
@@ -175,6 +278,7 @@ public actor InputStateLedger {
 public enum ConfirmationReplyIntent: Sendable, Equatable {
     case approve
     case deny
+    case ambiguous
     case newInstruction
 }
 
@@ -189,6 +293,23 @@ public enum ConfirmationIntentClassifier {
     private static let benignNoIdioms: [String] = [
         "no hay problema", "no pasa nada", "no te preocupes",
         "no problem", "not a problem", "no worries", "no issue", "no sweat"
+    ]
+
+    private static let ambiguousPhrases: [String] = [
+        // English
+        "not sure", "i am not sure", "im not sure", "i'm not sure",
+        "i don't know", "i dont know", "don't know", "dont know", "idk",
+        "maybe", "perhaps", "i guess", "guess so", "might be", "depends",
+        "not really sure", "hard to say", "let me think", "what do you think",
+        // Spanish
+        "no se", "ni idea", "no estoy seguro", "no estoy segura",
+        "quizas", "quiza", "tal vez", "talvez", "puede ser", "a lo mejor",
+        "depende", "a ver", "supongo", "mas o menos", "de pronto", "quien sabe"
+    ]
+
+    private static let ambiguousTokens: Set<String> = [
+        "maybe", "perhaps", "depends", "idk", "hmm", "hm", "uh", "um", "umm", "eh", "ehh", "mmm", "huh", "what",
+        "quizas", "quiza", "depende", "supongo", "que", "como", "em"
     ]
 
     private static let denyPhrases: [String] = [
@@ -251,7 +372,7 @@ public enum ConfirmationIntentClassifier {
         "confirm", "confirmed", "approve", "approved", "allow", "allowed", "grant",
         "accept", "accepted", "agree", "proceed", "continue", "go", "ahead", "forward",
         "alright", "aight", "fine", "good", "great", "perfect", "cool", "bet", "copy",
-        "ok", "okay", "okey", "oki", "k", "mhm", "uh", "huh", "mmm", "hmm",
+        "ok", "okay", "okey", "oki", "k", "mhm",
         "fire", "send", "ship", "delete", "remove", "trash", "click", "press", "tap",
         "push", "hit", "run", "execute", "submit", "post", "buy", "pay", "save", "close",
         // Spanish + LatAm colloquial
@@ -318,7 +439,22 @@ public enum ConfirmationIntentClassifier {
             .filter { !$0.isEmpty }
         guard !tokens.isEmpty else { return hadBenignNoIdiom ? .approve : .newInstruction }
 
-        // 1. Safety first: explicit denial, negation, or hesitation ALWAYS wins over approval.
+        // 1. Ambiguity check first for phrases containing "no"/"not" that express uncertainty ("not sure", "no sé", "maybe", "quizás")
+        // so Cloudglide asks for clarification without executing or silently discarding.
+        if tokens.count <= 6 {
+            for phrase in ambiguousPhrases where containsPhrase(text, phrase) {
+                return .ambiguous
+            }
+            let hasAmbiguous = tokens.contains(where: { ambiguousTokens.contains($0) })
+            let hasExplicitDeny = tokens.contains(where: { denyTokens.contains($0) })
+            let hasExplicitApprove = tokens.contains(where: { approveTokens.contains($0) })
+                || approvePhrases.contains(where: { containsPhrase(text, $0) })
+            if hasAmbiguous && !hasExplicitDeny && !hasExplicitApprove {
+                return .ambiguous
+            }
+        }
+
+        // 2. Safety first: explicit denial, negation, or hesitation ALWAYS wins over approval.
         for phrase in denyPhrases where containsPhrase(text, phrase) {
             return .deny
         }
@@ -331,7 +467,7 @@ public enum ConfirmationIntentClassifier {
             return .newInstruction
         }
 
-        // 2. Explicit multi-word approval phrases (only if compact and free of unknown task words).
+        // 3. Explicit multi-word approval phrases (only if compact and free of unknown task words).
         if tokens.count <= 9 {
             for phrase in approvePhrases where containsPhrase(text, phrase) {
                 let phraseTokens = Set(phrase.split(separator: " ").map(String.init))
@@ -342,7 +478,7 @@ public enum ConfirmationIntentClassifier {
             }
         }
 
-        // 3. Combinatorial approval check: short/medium natural utterance (<= 9 words) with at least one
+        // 4. Combinatorial approval check: short/medium natural utterance (<= 9 words) with at least one
         // strong affirmative/action token and ZERO unknown task words.
         if tokens.count <= 9 {
             let hasApproveToken = tokens.contains(where: { approveTokens.contains($0) })
@@ -351,7 +487,51 @@ public enum ConfirmationIntentClassifier {
             }
         }
 
+        // Short filler-only utterances (e.g. "pues", "well", "eso") without any clear task or decision -> ambiguous.
+        if tokens.count <= 3 && tokens.allSatisfy({ neutralFillers.contains($0) || ambiguousTokens.contains($0) }) {
+            return .ambiguous
+        }
+
         return .newInstruction
+    }
+
+    /// Lightweight language detector for selecting Spanish vs English confirmation prompts.
+    public static func looksSpanish(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return Locale.preferredLanguages.first?.lowercased().hasPrefix("es") == true
+        }
+        if trimmed.contains("¿") || trimmed.contains("¡") || trimmed.contains("ñ") || trimmed.contains("Ñ")
+            || trimmed.range(of: "[áéíóúüÁÉÍÓÚÜ]", options: .regularExpression) != nil {
+            return true
+        }
+        let lower = " " + trimmed.lowercased() + " "
+        let spanishMarkers = [
+            " por favor ", " dale ", " hazlo ", " abre ", " cierra ", " escribe ", " dibuja ",
+            " envia ", " borra ", " elimina ", " busca ", " sube ", " quita ", " quiero ",
+            " puedes ", " dime ", " donde ", " esta ", " este ", " esto ", " para ", " con ",
+            " que ", " como ", " una ", " unos ", " pero ", " mejor ", " tambien ", " quizas ",
+            " tal vez ", " no se ", " si "
+        ]
+        var esHits = 0
+        for marker in spanishMarkers where lower.contains(marker) { esHits += 1 }
+        let englishMarkers = [
+            " please ", " open ", " close ", " click ", " type ", " draw ", " send ", " delete ",
+            " search ", " upload ", " remove ", " want ", " can you ", " tell me ", " where ",
+            " the ", " this ", " that ", " with ", " what ", " how ", " yes ", " maybe "
+        ]
+        var enHits = 0
+        for marker in englishMarkers where lower.contains(marker) { enHits += 1 }
+        if esHits != enHits { return esHits > enHits }
+        return Locale.preferredLanguages.first?.lowercased().hasPrefix("es") == true
+    }
+
+    /// Localized, natural confirmation voice prompt (never forces exact magic words).
+    public static func confirmationPromptHint(spanish: Bool, needsClarification: Bool = false) -> String {
+        if needsClarification {
+            return spanish ? "No quedó claro. ¿Continuar? Sí o no" : "Not clear. Continue? Yes or no"
+        }
+        return spanish ? "¿Continuar? Sí o no" : "Continue? Yes or no"
     }
 
     private static func unknownTaskTokens(in tokens: [String], pending: PendingConfirmation?) -> [String] {

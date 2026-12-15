@@ -111,6 +111,14 @@ public enum AccessibleDesktop {
                         safety: safety,
                         input: input
                     )
+
+                case .findInPage(let query):
+                    return try await performFindInPage(
+                        query: query,
+                        app: app,
+                        safety: safety,
+                        input: input
+                    )
                 }
             } catch is CancellationError {
                 await input.releaseAllHeldInputs()
@@ -634,12 +642,48 @@ public enum AccessibleDesktop {
         let displays = ScreenCaptureService.enumerateDisplays()
         guard !displays.isEmpty else { return nil }
 
+        if kind == .zoomIn || kind == .zoomOut {
+            let zoomDelta: Double = (kind == .zoomIn) ? 180 : -180
+            let zoomDescription = (kind == .zoomIn) ? "Zoom in (scroll)" : "Zoom out (scroll)"
+            let zoomAction = DesktopAction(
+                kind: .scroll,
+                deltaX: 0,
+                deltaY: zoomDelta,
+                modifiers: ["cmd"],
+                reason: zoomDescription
+            )
+            let zoomAssessment = safety.assess(action: zoomAction, targetApp: app.appName, bundleID: app.bundleID)
+            if zoomAssessment.tier == .forbidden || zoomAssessment.tier == .consequential {
+                return nil
+            }
+            let targetPoint = CGEvent(source: nil).map { Point2D(x: $0.location.x, y: $0.location.y) } ?? displays[0].cgBounds.center
+            guard let ctx = makeSyntheticContext(for: targetPoint, app: app, displays: displays) else {
+                return nil
+            }
+            guard let currentApp = captureFrontmostApp(), currentApp.pid == app.pid else {
+                return nil
+            }
+            let outcome = try await input.execute(action: zoomAction, frame: ctx.frame, mapper: ctx.mapper)
+            try Task.checkCancellation()
+            guard outcome.succeeded else { return nil }
+            return kind == .zoomIn ? "Zoomed in." : "Zoomed out."
+        }
+
         let (key, modifiers, description): (String, [String], String) = {
             switch kind {
             case .copy: return ("c", ["cmd"], "Copy selection")
             case .selectAll: return ("a", ["cmd"], "Select all")
             case .nextTab: return ("tab", ["ctrl"], "Next tab")
             case .previousTab: return ("tab", ["ctrl", "shift"], "Previous tab")
+            case .newTab: return ("t", ["cmd"], "New tab")
+            case .closeTab: return ("w", ["cmd"], "Close tab")
+            case .reload: return ("r", ["cmd"], "Reload page")
+            case .addressBar: return ("l", ["cmd"], "Focus address bar")
+            case .goBack: return ("[", ["cmd"], "Go back")
+            case .goForward: return ("]", ["cmd"], "Go forward")
+            case .save: return ("s", ["cmd"], "Save")
+            case .zoomIn: return ("=", ["cmd"], "Zoom in")
+            case .zoomOut: return ("-", ["cmd"], "Zoom out")
             case .tabKey: return ("tab", [], "Tab")
             case .shiftTabKey: return ("tab", ["shift"], "Shift+Tab")
             case .escape: return ("escape", [], "Escape")
@@ -657,10 +701,10 @@ public enum AccessibleDesktop {
 
         // Extra safety for mutating or credential-sensitive shortcuts.
         let isTerminal = DesktopRequest.isTerminalApp(appName: app.appName, bundleID: app.bundleID)
-        if (kind == .undo || kind == .redo || kind == .tabKey || kind == .shiftTabKey) && isTerminal {
+        if (kind == .undo || kind == .redo || kind == .tabKey || kind == .shiftTabKey || kind == .closeTab || kind == .save) && isTerminal {
             return nil
         }
-        if (kind == .undo || kind == .redo) && safety.consequentialBundleIDs.contains(app.bundleID) {
+        if (kind == .undo || kind == .redo || kind == .closeTab || kind == .save) && safety.consequentialBundleIDs.contains(app.bundleID) {
             return nil
         }
 
@@ -810,6 +854,61 @@ public enum AccessibleDesktop {
             }
             return "Opened Find."
 
+        case .newTab:
+            guard postSnapshot.windowTitle != preSnapshot.windowTitle ||
+                    postSnapshot.selectedTabSignature != preSnapshot.selectedTabSignature ||
+                    postSnapshot.focusedSignature != preSnapshot.focusedSignature ||
+                    postSnapshot.windowChildCount != preSnapshot.windowChildCount else {
+                return nil
+            }
+            return "Opened new tab."
+
+        case .closeTab:
+            guard postSnapshot.windowTitle != preSnapshot.windowTitle ||
+                    postSnapshot.selectedTabSignature != preSnapshot.selectedTabSignature ||
+                    postSnapshot.windowCount != preSnapshot.windowCount ||
+                    postSnapshot.focusedSignature != preSnapshot.focusedSignature else {
+                return nil
+            }
+            return "Closed tab."
+
+        case .reload:
+            return "Reloaded."
+
+        case .addressBar:
+            guard postSnapshot.focusedSignature != preSnapshot.focusedSignature ||
+                    postSnapshot.focusedRole == "AXTextField" ||
+                    postSnapshot.focusedRole == "AXComboBox" ||
+                    postSnapshot.focusedRole == "AXSearchField" else {
+                return nil
+            }
+            return "Focused address bar."
+
+        case .goBack:
+            guard postSnapshot.windowTitle != preSnapshot.windowTitle ||
+                    postSnapshot.focusedSignature != preSnapshot.focusedSignature ||
+                    postSnapshot.windowChildCount != preSnapshot.windowChildCount else {
+                return nil
+            }
+            return "Went back."
+
+        case .goForward:
+            guard postSnapshot.windowTitle != preSnapshot.windowTitle ||
+                    postSnapshot.focusedSignature != preSnapshot.focusedSignature ||
+                    postSnapshot.windowChildCount != preSnapshot.windowChildCount else {
+                return nil
+            }
+            return "Went forward."
+
+        case .save:
+            return "Saved."
+
+        case .zoomIn:
+            return "Zoomed in."
+
+        case .zoomOut:
+            return "Zoomed out."
+
         case .undo:
             guard postSnapshot.focusedValue != preSnapshot.focusedValue ||
                     postSnapshot.selectionRangeLocation != preSnapshot.selectionRangeLocation ||
@@ -828,6 +927,80 @@ public enum AccessibleDesktop {
             }
             return "Redid change."
         }
+    }
+
+    // MARK: - Native Find in Page (Cmd+F + verbatim typeText + AX verification)
+
+    @MainActor
+    private static func performFindInPage(
+        query: String,
+        app: FocusedAppInfo,
+        safety: SafetyPolicy,
+        input: MacOSInputController
+    ) async throws -> String? {
+        let displays = ScreenCaptureService.enumerateDisplays()
+        guard !displays.isEmpty else { return nil }
+        if DesktopRequest.isTerminalApp(appName: app.appName, bundleID: app.bundleID) {
+            return nil
+        }
+
+        let findAction = DesktopAction(kind: .pressKey, key: "f", modifiers: ["cmd"], reason: "Find on page")
+        let assessment = safety.assess(action: findAction, targetApp: app.appName, bundleID: app.bundleID)
+        if assessment.tier == .forbidden || assessment.tier == .consequential {
+            return nil
+        }
+
+        let preSnapshot = try await runOffMain {
+            AXInspector.captureShortcutSnapshot(app: app)
+        }
+        try Task.checkCancellation()
+        if preSnapshot.isPermissionDialog || preSnapshot.focusedIsCredential || preSnapshot.focusedIsTerminal {
+            return nil
+        }
+
+        guard let ctx = makeSyntheticContext(for: displays[0].cgBounds.center, app: app, displays: displays) else {
+            return nil
+        }
+        guard let currentApp = captureFrontmostApp(), currentApp.pid == app.pid else {
+            return nil
+        }
+
+        let findOutcome = try await input.execute(action: findAction, frame: ctx.frame, mapper: ctx.mapper)
+        try Task.checkCancellation()
+        guard findOutcome.succeeded else { return nil }
+
+        // Brief settle so the native Find bar opens and takes focus cleanly.
+        try await Task.sleep(for: .milliseconds(95))
+        try Task.checkCancellation()
+
+        guard let afterFindApp = captureFrontmostApp(), afterFindApp.pid == app.pid else {
+            throw AccessibleDesktopError.uncertainOutcome("Opened Find, but the active window changed.")
+        }
+
+        let typeAction = DesktopAction(kind: .typeText, text: query, reason: "Find \"\(query)\"")
+        let typeOutcome = try await input.execute(action: typeAction, frame: ctx.frame, mapper: ctx.mapper)
+        try Task.checkCancellation()
+        guard typeOutcome.succeeded else {
+            throw AccessibleDesktopError.uncertainOutcome("Opened Find, but could not type \"\(query)\".")
+        }
+
+        for delayMs in [UInt64(85), UInt64(150)] {
+            try await Task.sleep(for: .milliseconds(delayMs))
+            try Task.checkCancellation()
+            let postSnapshot = try await runOffMain {
+                AXInspector.captureShortcutSnapshot(app: app)
+            }
+            let valueMatches = postSnapshot.focusedValue.localizedCaseInsensitiveContains(query)
+                || DesktopRequest.fold(postSnapshot.focusedValue).contains(DesktopRequest.fold(query))
+            let focusChanged = postSnapshot.focusedSignature != preSnapshot.focusedSignature
+                || postSnapshot.windowChildCount != preSnapshot.windowChildCount
+                || postSnapshot.focusedRole == "AXSearchField"
+                || postSnapshot.focusedRole == "AXTextField"
+            if valueMatches || focusChanged {
+                return "Found \"\(query)\" on page."
+            }
+        }
+        throw AccessibleDesktopError.uncertainOutcome("Searched for \"\(query)\", but could not verify the find bar.")
     }
 
     // MARK: - Helpers

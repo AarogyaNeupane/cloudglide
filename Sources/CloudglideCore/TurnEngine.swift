@@ -635,6 +635,7 @@ public actor TurnEngine {
                     guard let self else { return }
                     await self.handleStreamedDecisionChunk(
                         chunk,
+                        userInstruction: instruction,
                         streamState: streamState,
                         epoch: epoch,
                         turnStartMs: turnStartMs,
@@ -962,7 +963,13 @@ public actor TurnEngine {
                 }
 
                 // SafetyPolicy check
-                let assessment = safety.assess(action: action, targetApp: frame.frontmostApp, bundleID: frame.frontmostBundleID)
+                let assessment = safety.assess(
+                    action: action,
+                    targetApp: frame.frontmostApp,
+                    bundleID: frame.frontmostBundleID,
+                    userInstruction: instruction,
+                    windowTitle: frame.windowTitle
+                )
                 if assessment.tier == .forbidden {
                     let outcome = ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Blocked: \(assessment.reason)", durationMs: 0)
                     allOutcomes.append(outcome)
@@ -2022,6 +2029,7 @@ public actor TurnEngine {
 
     private func handleStreamedDecisionChunk(
         _ chunk: StreamingDecisionChunk,
+        userInstruction: String,
         streamState: StreamedStepState,
         epoch: UInt64,
         turnStartMs: Double,
@@ -2073,7 +2081,13 @@ public actor TurnEngine {
             }
 
             // Safety first: NEVER speculatively execute consequential or forbidden actions while streaming.
-            let assessment = safety.assess(action: action, targetApp: frame.frontmostApp, bundleID: frame.frontmostBundleID)
+            let assessment = safety.assess(
+                action: action,
+                targetApp: frame.frontmostApp,
+                bundleID: frame.frontmostBundleID,
+                userInstruction: userInstruction,
+                windowTitle: frame.windowTitle
+            )
             guard assessment.tier == .safe || assessment.tier == .reversible else {
                 return
             }

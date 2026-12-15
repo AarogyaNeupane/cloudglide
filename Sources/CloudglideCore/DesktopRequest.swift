@@ -26,6 +26,15 @@ public enum DesktopRequest: Equatable, Sendable {
         case selectAll
         case nextTab
         case previousTab
+        case newTab
+        case closeTab
+        case reload
+        case addressBar
+        case goBack
+        case goForward
+        case save
+        case zoomIn
+        case zoomOut
         case tabKey
         case shiftTabKey
         case escape
@@ -39,6 +48,7 @@ public enum DesktopRequest: Equatable, Sendable {
     case typeText(String)
     case scroll(direction: ScrollDirection, amount: Int)
     case shortcut(ShortcutKind)
+    case findInPage(query: String)
 
     private static let outerTrimSet = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: ".!?¿¡,"))
@@ -116,7 +126,12 @@ public enum DesktopRequest: Equatable, Sendable {
         guard !unwrapped.isEmpty else { return nil }
         let folded = fold(unwrapped)
 
-        // 1. Everyday keyboard shortcuts (checked before generic click/press so "press tab" / "pulsa tabulador" resolves here).
+        // 1. In-page find with literal query (Cmd+F + typeText verbatim, zero LLM latency).
+        if let query = parseFindInPage(unwrapped) {
+            return .findInPage(query: query)
+        }
+
+        // 2. Everyday keyboard shortcuts (checked before generic click/press so "press tab" / "pulsa tabulador" resolves here).
         if let shortcut = parseShortcut(folded) {
             return .shortcut(shortcut)
         }
@@ -443,9 +458,84 @@ public enum DesktopRequest: Equatable, Sendable {
              "search in page", "search on page", "search this page":
             return .find
 
+        case "nueva pestana", "abre una nueva pestana", "abre nueva pestana", "abrir nueva pestana",
+             "abrir una nueva pestana", "crea una nueva pestana",
+             "new tab", "open a new tab", "open new tab":
+            return .newTab
+
+        case "cierra esta pestana", "cierra la pestana", "cerrar esta pestana", "cerrar la pestana",
+             "cierra pestana", "cerrar pestana",
+             "close tab", "close this tab", "close the tab":
+            return .closeTab
+
+        case "recarga", "recargar", "recarga la pagina", "recargar la pagina", "recarga esta pagina",
+             "actualiza la pagina", "actualizar la pagina", "refresca la pagina", "refrescar la pagina",
+             "reload", "reload page", "reload this page", "reload the page",
+             "refresh", "refresh page", "refresh this page", "refresh the page":
+            return .reload
+
+        case "barra de direcciones", "enfoca la barra de direcciones", "ve a la barra de direcciones",
+             "selecciona la url", "selecciona la direccion",
+             "address bar", "focus address bar", "focus the address bar", "select address bar", "select url":
+            return .addressBar
+
+        case "pagina anterior", "ve atras", "ir atras", "vuelve atras", "volver atras", "retrocede",
+             "go back", "previous page", "navigate back":
+            return .goBack
+
+        case "pagina siguiente", "ve adelante", "ir adelante", "avanza",
+             "go forward", "next page", "navigate forward":
+            return .goForward
+
+        case "guarda", "guardar", "guarda esto", "guarda el archivo", "guardar archivo", "guarda los cambios",
+             "save", "save file", "save this", "save changes", "save document":
+            return .save
+
+        case "acerca", "acerca un poco", "acercar", "haz zoom", "hacer zoom", "aumenta el zoom", "sube el zoom",
+             "zoom in", "zoom in a bit", "zoom in a little", "zoom in more", "increase zoom":
+            return .zoomIn
+
+        case "aleja", "aleja un poco", "alejar", "quita zoom", "baja el zoom", "reduce el zoom",
+             "zoom out", "zoom out a bit", "zoom out a little", "zoom out more", "decrease zoom":
+            return .zoomOut
+
         default:
             return nil
         }
+    }
+
+    /// Parses direct in-page search commands ("busca la palabra X en esta página", "find X on this page")
+    /// preserving the query verbatim so Cloudglide executes native Cmd+F + typeText with zero LLM latency.
+    private static func parseFindInPage(_ text: String) -> String? {
+        let patterns: [String] = [
+            // Spanish: "busca (la palabra|el texto|la frase|el término)? X en (esta|la) página / aquí / este documento"
+            #"(?i)^(?:busca|buscar|encuentra|encontrar|localiza|localizar)\s+(?:(?:la\s+palabra|el\s+texto|la\s+frase|el\s+t[eé]rmino)\s+)?(.+?)\s+(?:en\s+(?:esta\s+p[aá]gina|la\s+p[aá]gina|este\s+documento|el\s+documento|este\s+archivo|el\s+archivo|esta\s+pantalla|la\s+pantalla)|aqu[ií])$"#,
+            // Spanish: "busca en (esta|la) página (la palabra|el texto)? X"
+            #"(?i)^(?:busca|buscar|encuentra|encontrar)\s+en\s+(?:esta\s+p[aá]gina|la\s+p[aá]gina|este\s+documento|el\s+documento)\s+(?:(?:la\s+palabra|el\s+texto|la\s+frase|el\s+t[eé]rmino)\s+)?(.+)$"#,
+            // English: "find/search/look for (the word|the text|the phrase|the term)? X (on|in) (this|the) (page|document|file)"
+            #"(?i)^(?:find|search(?:\s+for)?|look\s+for)\s+(?:(?:the\s+word|the\s+text|the\s+phrase|the\s+term)\s+)?(.+?)\s+(?:on|in)\s+(?:this\s+page|the\s+page|this\s+document|the\s+document|this\s+file|the\s+file|page)$"#,
+            // English: "find/search (on|in) (this|the) page (for)? (the word)? X" or "search (this|the) page for X"
+            #"(?i)^(?:find|search)\s+(?:(?:on|in)\s+)?(?:this\s+page|the\s+page)\s+(?:for\s+)?(?:(?:the\s+word|the\s+text|the\s+phrase)\s+)?(.+)$"#
+        ]
+        let ns = text as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: text, range: fullRange),
+                  match.numberOfRanges >= 2 else { continue }
+            let captureRange = match.range(at: 1)
+            guard captureRange.location != NSNotFound else { continue }
+            var query = ns.substring(with: captureRange).trimmingCharacters(in: outerTrimSet)
+            query = stripMatchingOuterQuotes(query).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty, query.count <= 120 else { continue }
+            // Never capture generic pronouns as literal search queries.
+            let foldedQuery = fold(query)
+            if ["eso", "esto", "algo", "that", "this", "it", "something"].contains(foldedQuery) {
+                return nil
+            }
+            return query
+        }
+        return nil
     }
 
     private static func parseScroll(_ folded: String) -> Self? {

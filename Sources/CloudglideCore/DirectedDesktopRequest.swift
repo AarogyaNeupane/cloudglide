@@ -318,7 +318,7 @@ public struct DirectedDesktopRequest: Equatable, Sendable {
             if ambiguousVerbBeforeIn.contains(foldedTarget) {
                 return nil
             }
-        case .typeText, .shortcut:
+        case .typeText, .shortcut, .findInPage:
             return nil
         }
 
@@ -490,7 +490,7 @@ public struct DirectedDesktopRequest: Equatable, Sendable {
         case .scroll:
             return (trimmed, action)
 
-        case .typeText, .shortcut:
+        case .typeText, .shortcut, .findInPage:
             return nil
         }
     }
@@ -824,6 +824,8 @@ public enum DirectedDesktopExecutor {
             return "Typing in \(appName)"
         case .shortcut:
             return "Acting in \(appName)"
+        case .findInPage(let query):
+            return "Finding \"\(query)\" in \(appName)"
         }
     }
 
@@ -872,7 +874,7 @@ public enum DirectedDesktopExecutor {
             probeKind = .move
         case .scroll:
             probeKind = .scroll
-        case .typeText, .shortcut:
+        case .typeText, .shortcut, .findInPage:
             return false
         }
 

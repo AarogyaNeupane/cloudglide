@@ -205,9 +205,21 @@ public actor MacOSInputController: DesktopToolExecutor {
                 let pt = try resolvePoint(x: x, y: y, frame: frame, mapper: mapper)
                 postMouse(type: .mouseMoved, at: pt, button: .left)
             }
+            var scrollFlags: CGEventFlags = []
+            for mod in action.modifiers ?? [] {
+                switch mod.lowercased() {
+                case "cmd", "command", "super", "meta": scrollFlags.insert(.maskCommand)
+                case "shift": scrollFlags.insert(.maskShift)
+                case "opt", "option", "alt": scrollFlags.insert(.maskAlternate)
+                case "ctrl", "control": scrollFlags.insert(.maskControl)
+                default: break
+                }
+            }
             let totalDY = Int32(action.deltaY ?? -360)
             let totalDX = Int32(action.deltaX ?? 0)
-            let steps = max(1, min(8, Int(max(abs(totalDY), abs(totalDX)) / 60)))
+            let steps = scrollFlags.isEmpty
+                ? max(1, min(8, Int(max(abs(totalDY), abs(totalDX)) / 60)))
+                : max(6, min(12, Int(max(abs(totalDY), abs(totalDX)) / 20)))
             let stepDY = totalDY / Int32(steps)
             let stepDX = totalDX / Int32(steps)
             for i in 0..<steps {
@@ -215,6 +227,9 @@ public actor MacOSInputController: DesktopToolExecutor {
                 let dy = (i == steps - 1) ? (totalDY - stepDY * Int32(steps - 1)) : stepDY
                 let dx = (i == steps - 1) ? (totalDX - stepDX * Int32(steps - 1)) : stepDX
                 if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+                    if !scrollFlags.isEmpty {
+                        ev.flags = scrollFlags
+                    }
                     ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
                     ev.post(tap: .cghidEventTap)
                 }
