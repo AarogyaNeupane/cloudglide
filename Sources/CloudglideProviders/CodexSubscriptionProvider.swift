@@ -1,20 +1,32 @@
 import Foundation
+@preconcurrency import Dispatch
 import Darwin
 import os
 import CloudglideCore
 
-/// Model adapter using the user's existing ChatGPT subscription via Codex CLI (`codex exec --json`).
-/// Runs each turn inside an isolated ephemeral private directory without loading user MCP/config,
-/// preserves `CODEX_HOME` authentication, enforces read-only sandboxing, and rejects tool use or empty decisions.
+/// Uses the existing ChatGPT subscription through a persistent Codex app-server or isolated `codex exec`.
+/// Preserves `CODEX_HOME` authentication, enforces read-only sandboxing and rejects tool use or empty decisions.
 public final class CodexSubscriptionProvider: ModelProvider, Sendable {
     public let model: String
     public let reasoningEffort: String
     public let serviceTier: String
     public let timeoutSeconds: Double
     private let codexPath: String
+    public var resolvedCodexPath: String { codexPath }
+    public var effectiveServiceTier: String {
+        Self.resolveServiceTier(for: model, requested: serviceTier)
+    }
+
     private let appServer: CodexAppServerSession?
     private let appServerFailedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let flagSupportLock = OSAllocatedUnfairLock<ExecFlagSupport?>(initialState: nil)
+
+    private static let chatGPTCLI = "/Applications/ChatGPT.app/Contents/Resources/codex-cli"
+    private enum Lookup: Sendable {
+        case probing(DispatchGroup)
+        case resolved(String?)
+    }
+    private static let executableCache = OSAllocatedUnfairLock<Lookup?>(initialState: nil)
 
     private struct ExecFlagSupport: Sendable {
         let ignoreUserConfig: Bool
@@ -105,7 +117,7 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
             recommendedPipeline: .hybridProgressiveCascaded,
             defaultModel: model,
             availableModels: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-5.6-sol"],
-            notes: "Uses existing ChatGPT subscription via isolated ephemeral codex exec in read-only mode with low reasoning effort and optional on-demand frame attachment."
+            notes: "Uses an existing ChatGPT subscription through a read-only Codex session with optional frame attachments."
         )
     }
 
@@ -117,22 +129,120 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
         timeoutSeconds: Double = 30.0,
         usePersistentServer: Bool = true
     ) {
-        self.model = model
-        self.reasoningEffort = reasoningEffort
+        self.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reasoningEffort = Self.normalizeReasoningEffort(reasoningEffort, for: model)
         self.serviceTier = serviceTier
         self.timeoutSeconds = max(5.0, timeoutSeconds)
-        let resolvedPath = codexPath
-            ?? CancellableProcess.findExecutable("codex")
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin/codex").path
+        let resolvedPath = codexPath ?? Self.resolveCodexExecutable() ?? ""
         self.codexPath = resolvedPath
         self.appServer = usePersistentServer
             ? CodexAppServerSession(
                 codexPath: resolvedPath,
-                model: model,
-                reasoningEffort: reasoningEffort,
+                model: self.model,
+                reasoningEffort: self.reasoningEffort,
                 serviceTier: serviceTier
             )
             : nil
+    }
+
+    public static func resolveServiceTier(for model: String, requested: String) -> String {
+        CodexAppServerSession.resolveServiceTier(for: model, requested: requested)
+    }
+
+    public static func normalizeReasoningEffort(_ effort: String, for model: String) -> String {
+        CodexAppServerSession.normalizeReasoningEffort(effort, for: model)
+    }
+
+    // MARK: - CLI Discovery
+
+    /// Cache the default search, including a miss. Explicit candidate lists always probe independently.
+    public static func resolveCodexExecutable(candidates: [String]? = nil, useCache: Bool = true) -> String? {
+        func search() -> String? {
+            var seen = Set<String>()
+            return (candidates ?? defaultCodexCandidates()).first {
+                seen.insert($0).inserted && isUsableCodexExecutable($0)
+            }
+        }
+
+        guard candidates == nil, useCache else { return search() }
+        // Share one probe among simultaneous initializers without holding an unfair
+        // lock across Process.run() or a potentially slow version check.
+        let probe = DispatchGroup()
+        while true {
+            let previous = executableCache.withLock { cache -> Lookup? in
+                if let cache { return cache }
+                probe.enter()
+                cache = .probing(probe)
+                return nil
+            }
+            switch previous {
+            case .resolved(let path): return path
+            case .probing(let other): other.wait()
+            case nil:
+                let result = search()
+                executableCache.withLock { cache in
+                    if case .probing(let current) = cache, current === probe {
+                        cache = .resolved(result)
+                    }
+                }
+                probe.leave()
+                return result
+            }
+        }
+    }
+
+    public static func clearResolvedCodexExecutableCache() {
+        executableCache.withLock { $0 = nil }
+    }
+
+    private static func defaultCodexCandidates() -> [String] {
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let directories = path.split(separator: ":").map(String.init)
+            + ["\(NSHomeDirectory())/.local/bin"]
+            + CancellableProcess.standardSearchPaths()
+        return [
+            "\(chatGPTCLI)/bin/codex",
+            "\(chatGPTCLI)/CodexCLI.app/Contents/MacOS/codex"
+        ] + directories.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("codex").path }
+    }
+
+    public static func isUsableCodexExecutable(_ path: String) -> Bool {
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: path) else { return false }
+        let executable = URL(fileURLWithPath: path)
+        let resolved = executable.resolvingSymlinksInPath()
+        // An npm shim can still be executable after its platform binary has disappeared.
+        if resolved.path.hasSuffix("/node_modules/@openai/codex/bin/codex.js")
+            || resolved.path.hasSuffix("/node_modules/@openai/codex/bin/codex") {
+            #if arch(arm64)
+            let arch = "aarch64"
+            #else
+            let arch = "x86_64"
+            #endif
+            let packageRoot = resolved.deletingLastPathComponent().deletingLastPathComponent()
+            let vendor = packageRoot.appendingPathComponent("vendor/\(arch)-apple-darwin/codex/codex")
+            guard fm.isExecutableFile(atPath: vendor.path) else { return false }
+        }
+
+        let probe = Process()
+        probe.executableURL = executable
+        probe.arguments = ["--version"]
+        probe.environment = buildSubprocessEnvironment()
+        probe.standardInput = FileHandle.nullDevice
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        probe.terminationHandler = { _ in finished.signal() }
+        do {
+            try probe.run()
+        } catch {
+            return false
+        }
+        guard finished.wait(timeout: .now() + .milliseconds(2500)) == .success else {
+            if probe.isRunning { _ = Darwin.kill(probe.processIdentifier, SIGKILL) }
+            return false
+        }
+        return probe.terminationReason == .exit && probe.terminationStatus == 0
     }
 
     /// Pre-warms the persistent `codex app-server` thread so the first visual turn is near-instant.
@@ -210,37 +320,29 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
             throw ProviderError.binaryNotFound("codex")
         }
 
-        let flags = try await resolveExecFlagSupport()
-        if Task.isCancelled {
-            throw ProviderError.cancelled
+        // Only image attachments and the exec fallback need a private directory.
+        let fm = FileManager.default
+        var turnDirectory: URL?
+        defer {
+            // Recursive removal includes the JPEG, even after an error or cancellation.
+            if let turnDirectory { try? fm.removeItem(at: turnDirectory) }
         }
 
-        // Create an isolated private (0700) ephemeral directory for this turn and clean it up unconditionally.
-        let fm = FileManager.default
-        let turnDirURL = fm.temporaryDirectory
-            .appendingPathComponent("cloudglide-codex-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(
-            at: turnDirURL,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
-        )
-        defer { try? fm.removeItem(at: turnDirURL) }
-        try fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: turnDirURL.path)
-
-        let workspaceDirURL = turnDirURL.appendingPathComponent("workspace", isDirectory: true)
-        try fm.createDirectory(
-            at: workspaceDirURL,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
-        )
-        try fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: workspaceDirURL.path)
+        func prepareTurnDirectory() throws -> URL {
+            if let turnDirectory { return turnDirectory }
+            let url = fm.temporaryDirectory
+                .appendingPathComponent("cloudglide-codex-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            turnDirectory = url
+            return url
+        }
 
         // Materialize a temporary screenshot only when this turn supplies frame image bytes.
         var tempImageURL: URL?
         if !context.frame.jpegData.isEmpty {
-            let imageURL = turnDirURL.appendingPathComponent("frame-\(context.frame.sequence).jpg")
+            let imageURL = try prepareTurnDirectory().appendingPathComponent("frame-\(context.frame.sequence).jpg")
             try context.frame.jpegData.write(to: imageURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: imageURL.path)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: imageURL.path)
             tempImageURL = imageURL
         }
 
@@ -249,21 +351,20 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
         if let appServer, !appServerFailedLock.withLock({ $0 }) {
             do {
                 let userPrompt = DecisionPrompt.buildUserPrompt(context: context)
-                let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
+                // Deliver chunks in wire order and drain the parser before the caller
+                // checks which actions have already been dispatched.
+                let (deltas, input) = AsyncStream<String>.makeStream()
+                async let delivery: Void = Self.deliver(deltas, to: onChunk)
+                defer { input.finish() }
                 let streamRes = try await appServer.decide(
                     promptText: userPrompt,
                     imageURL: tempImageURL,
                     timeoutSeconds: timeoutSeconds,
-                    onDelta: { delta in
-                        let chunks = parserLock.withLock { $0.feed(delta) }
-                        guard !chunks.isEmpty else { return }
-                        Task {
-                            for chunk in chunks {
-                                await onChunk(chunk)
-                            }
-                        }
-                    }
+                    onDelta: { input.yield($0) }
                 )
+                input.finish()
+                await delivery
+                try Task.checkCancellation()
                 let trimmed = streamRes.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     let decision = try DecisionPrompt.parseDecision(from: trimmed, usage: streamRes.usage)
@@ -283,6 +384,13 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
                 }
             }
         }
+
+        let flags = try await resolveExecFlagSupport()
+        if Task.isCancelled {
+            throw ProviderError.cancelled
+        }
+        let workspaceDirURL = try prepareTurnDirectory().appendingPathComponent("workspace", isDirectory: true)
+        try fm.createDirectory(at: workspaceDirURL, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
 
         let prompt = """
         \(DecisionPrompt.buildSystemInstructions())
@@ -316,6 +424,9 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
         ])
         if !reasoningEffort.isEmpty {
             args.append(contentsOf: ["-c", "model_reasoning_effort=\(reasoningEffort)"])
+        }
+        if !effectiveServiceTier.isEmpty {
+            args.append(contentsOf: ["-c", "service_tier=\(effectiveServiceTier)"])
         }
         if let tempImageURL {
             args.append(contentsOf: ["-i", tempImageURL.path])
@@ -363,6 +474,19 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
         let decision = try DecisionPrompt.parseDecision(from: trimmedAgentText, usage: result.stream.usage)
         try Self.validateNonEmptyDecision(decision, rawAgentText: trimmedAgentText, context: context)
         return decision
+    }
+
+    private static func deliver(
+        _ deltas: AsyncStream<String>,
+        to onChunk: @Sendable (StreamingDecisionChunk) async -> Void
+    ) async {
+        var parser = StreamingDecisionParser()
+        for await delta in deltas {
+            for chunk in parser.feed(delta) {
+                guard !Task.isCancelled else { return }
+                await onChunk(chunk)
+            }
+        }
     }
 
     // MARK: - CLI Flag Compatibility Detection
@@ -540,33 +664,27 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
                             ioGroup.leave()
                         }
                         let handle = outPipe.fileHandleForReading
-                        var lineBuffer = Data()
+                        func inspect(_ data: Data) {
+                            guard let line = String(data: data, encoding: .utf8),
+                                  buffers.inspectJSONLLine(line) else { return }
+                            let shouldAbort = stateLock.withLock { state in
+                                guard !state.finished, !state.abortedForToolUse else { return false }
+                                state.abortedForToolUse = true
+                                return true
+                            }
+                            if shouldAbort {
+                                Self.terminateProcess(proc, pid: pid, stateLock: stateLock)
+                            }
+                        }
+
+                        var framer = JSONLLineFramer()
                         while let chunk = try? handle.read(upToCount: 65536), !chunk.isEmpty {
                             buffers.appendStdout(chunk)
                             if parseJSONLStream {
-                                lineBuffer.append(chunk)
-                                while let nl = lineBuffer.firstIndex(of: 0x0A) {
-                                    let lineData = lineBuffer.subdata(in: lineBuffer.startIndex..<nl)
-                                    lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
-                                    if let line = String(data: lineData, encoding: .utf8),
-                                       buffers.inspectJSONLLine(line) {
-                                        let target: (Process, pid_t)? = stateLock.withLock { state in
-                                            guard !state.finished else { return nil }
-                                            state.abortedForToolUse = true
-                                            guard let p = state.process else { return nil }
-                                            return (p, state.pid)
-                                        }
-                                        if let (p, pID) = target {
-                                            Self.terminateProcess(p, pid: pID, stateLock: stateLock)
-                                        }
-                                    }
-                                }
+                                for line in framer.append(chunk) { inspect(line) }
                             }
                         }
-                        if parseJSONLStream, !lineBuffer.isEmpty,
-                           let trailingLine = String(data: lineBuffer, encoding: .utf8) {
-                            _ = buffers.inspectJSONLLine(trailingLine)
-                        }
+                        if parseJSONLStream, let trailing = framer.finish() { inspect(trailing) }
                     }
 
                     // Read stderr concurrently to avoid pipe deadlocks.
@@ -646,18 +764,9 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
         }
     }
 
-    private static func buildSubprocessEnvironment() -> [String: String] {
+    static func buildSubprocessEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        let home = NSHomeDirectory()
-        let requiredPaths = [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "\(home)/.local/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin"
-        ]
+        let requiredPaths = ["\(chatGPTCLI)/bin"] + CancellableProcess.standardSearchPaths()
         let existingPath = env["PATH"] ?? ""
         let combinedPath = (requiredPaths + existingPath.split(separator: ":").map(String.init))
             .reduce(into: [String]()) { acc, item in
