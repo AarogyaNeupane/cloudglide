@@ -83,6 +83,7 @@ public actor CodexAppServerSession {
     private var threadID: String?
     private var activeTurnID: String?
     private var activeTurnGeneration: UInt64 = 0
+    private var processGeneration = 0
     private var nextRequestID: Int = 1
     private var turnsOnCurrentThread: Int = 0
     private let maxTurnsPerThread: Int = 14
@@ -129,6 +130,7 @@ public actor CodexAppServerSession {
     }
 
     public func shutdown() {
+        processGeneration &+= 1
         failAllPending(ProviderError.cancelled)
         handle.tearDown()
         stdoutBuffer = Data()
@@ -286,7 +288,14 @@ public actor CodexAppServerSession {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        try proc.run()
+        do {
+            try Task.checkCancellation()
+            try CancellableProcess.prepareInput(inPipe)
+            try proc.run()
+        } catch {
+            try? fm.removeItem(at: workDir)
+            throw error
+        }
         self.stdoutBuffer = Data()
 
         // Drain stderr passively so pipe never blocks
@@ -297,10 +306,11 @@ public actor CodexAppServerSession {
         // Async non-blocking DispatchSource reader for stdout JSONL lines
         let outFD = outPipe.fileHandleForReading.fileDescriptor
         let source = DispatchSource.makeReadSource(fileDescriptor: outFD, queue: DispatchQueue.global(qos: .userInitiated))
+        let generation = processGeneration
         source.setEventHandler { [weak self] in
             let chunk = outPipe.fileHandleForReading.availableData
             Task { [weak self] in
-                await self?.handleStdoutChunk(chunk)
+                await self?.handleStdoutChunk(chunk, generation: generation)
             }
         }
         source.setCancelHandler {
@@ -413,20 +423,36 @@ public actor CodexAppServerSession {
             "method": method,
             "params": params
         ]
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONObjectBox, Error>) in
-            self.pendingRPC[id] = continuation
-            do {
-                try self.writeJSONLine(req)
-            } catch {
-                self.pendingRPC.removeValue(forKey: id)
-                continuation.resume(throwing: error)
-                return
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONObjectBox, Error>) in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.pendingRPC[id] = continuation
+                do {
+                    try self.writeJSONLine(req)
+                } catch {
+                    self.pendingRPC.removeValue(forKey: id)
+                    continuation.resume(throwing: error)
+                    return
+                }
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    await self?.timeoutRPCIfNeeded(id: id, method: method)
+                }
             }
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.timeoutRPCIfNeeded(id: id, method: method)
-            }
+        } onCancel: {
+            Task { await self.cancelPendingRequest(id) }
         }
+    }
+
+    private func cancelPendingRequest(_ id: Int) {
+        guard pendingRPC[id] != nil else { return }
+        // An interrupted handshake or unacknowledged turn cannot be reused.
+        pendingRPC.removeValue(forKey: id)?.resume(throwing: CancellationError())
+        shutdown()
     }
 
     private func timeoutRPCIfNeeded(id: Int, method: String) {
@@ -444,7 +470,8 @@ public actor CodexAppServerSession {
         }
     }
 
-    private func handleStdoutChunk(_ chunk: Data) {
+    private func handleStdoutChunk(_ chunk: Data, generation: Int) {
+        guard generation == processGeneration else { return }
         if chunk.isEmpty {
             failAllPending(ProviderError.processFailed(-1, "codex app-server disconnected"))
             return
