@@ -730,6 +730,19 @@ public actor TurnEngine {
                 await emit(.annotationsUpdated(merged, display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
             }
 
+            // A step that only waits on a long-running operation spends the wait budget instead of the step budget.
+            let plannedActions = decision.actions.prefix { $0.kind != .finish }
+            if !plannedActions.isEmpty && plannedActions.allSatisfy({ $0.kind == .wait }) {
+                if waitBudgetExhausted || waitingMs >= config.maxWaitPerTurnMs {
+                    if isCancelled(epoch: epoch) {
+                        cancelledTurns += 1
+                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    }
+                    return await stillWaitingResult(turnID: turnID, taskID: taskRecord.id, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                }
+                stepWasWaiting = true
+            }
+
             // Speak progressive reply immediately while preparing/acting (overlapping voice & action)
             if !decision.spokenReply.isEmpty {
                 finalReply = decision.spokenReply
@@ -804,19 +817,6 @@ public actor TurnEngine {
                     }
                 }
                 continue
-            }
-
-            // A step that only waits on a long-running operation spends the wait budget instead of the step budget.
-            let plannedActions = decision.actions.prefix { $0.kind != .finish }
-            if !plannedActions.isEmpty && plannedActions.allSatisfy({ $0.kind == .wait }) {
-                if waitBudgetExhausted || waitingMs >= config.maxWaitPerTurnMs {
-                    if isCancelled(epoch: epoch) {
-                        cancelledTurns += 1
-                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
-                    }
-                    return await stillWaitingResult(turnID: turnID, taskID: taskRecord.id, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
-                }
-                stepWasWaiting = true
             }
 
             // 3. Execute planned actions with FrameFence + SafetyPolicy + User Quiet Period
@@ -898,7 +898,7 @@ public actor TurnEngine {
                         waitBudgetExhausted = true
                         break
                     }
-                    let requestedMs = action.durationMs ?? 250
+                    let requestedMs = min(max(action.durationMs ?? 250, Self.minimumWaitMs), Self.maximumWaitMs)
                     if Double(requestedMs) >= remainingMs {
                         action = DesktopAction(id: action.id, kind: .wait, durationMs: Int(remainingMs), reason: action.reason)
                         waitBudgetSpentInStep = true
@@ -1322,8 +1322,9 @@ public actor TurnEngine {
         return TurnResult(turnID: turnID, taskID: taskID, succeeded: false, cancelled: false, finalReply: Self.stillWaitingReply, outcomes: outcomes, stepsExecuted: stepsExecuted)
     }
 
-    /// Shortest wait worth dispatching; macOS input clamps shorter waits up to this value.
+    /// Wait range the desktop executor honours; requests outside it are clamped by `InputController`.
     private static let minimumWaitMs = 10
+    private static let maximumWaitMs = 5_000
     private static let maxConsecutiveEmptySteps = 2
     private static let maxConsecutiveDuplicateSteps = 2
     private static let maxTotalDuplicateSteps = 2

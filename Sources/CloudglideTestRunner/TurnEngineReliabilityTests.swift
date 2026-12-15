@@ -1000,6 +1000,7 @@ public enum TurnEngineReliabilityTests {
         private var ticks = 0
         private var seq: UInt64 = 1
         private(set) var executedActions: [DesktopAction] = []
+        private var waitScale: Double = 1
         var executedKinds: [DesktopActionKind] { executedActions.map(\.kind) }
 
         init(requiredTicks: Int, reportsProgress: Bool = false) {
@@ -1009,6 +1010,10 @@ public enum TurnEngineReliabilityTests {
 
         func finishExportNow() {
             ticks = requiredTicks
+        }
+
+        func setWaitScale(_ scale: Double) {
+            waitScale = scale
         }
 
         private func frame() -> ScreenFrame {
@@ -1039,7 +1044,7 @@ public enum TurnEngineReliabilityTests {
                 started = true
             }
             if action.kind == .wait {
-                try await Task.sleep(nanoseconds: UInt64(action.durationMs ?? 0) * 1_000_000)
+                try await Task.sleep(nanoseconds: UInt64(Double(action.durationMs ?? 0) * waitScale) * 1_000_000)
                 if started && !reportsProgress { ticks += 1 }
             }
             return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "Executed \(action.kind.rawValue)", durationMs: 1)
@@ -1327,7 +1332,7 @@ public enum TurnEngineReliabilityTests {
         do {
             let store = try MemoryStore(databasePath: ":memory:")
             let desktop = LongExportDesktop(requiredTicks: .max)
-            let longWait = { DesktopAction(kind: .wait, durationMs: 400, reason: "Wait") }
+            let longWait = { DesktopAction(kind: .wait, durationMs: 2_000, reason: "Wait") }
             let provider = RecordingContextProvider(decisions: [
                 ModelDecision(spokenReply: "", actions: [longWait(), longWait(), longWait(), longWait()], needsVerification: true, done: false)
             ])
@@ -1336,14 +1341,14 @@ public enum TurnEngineReliabilityTests {
                 screen: desktop,
                 desktop: desktop,
                 memory: store,
-                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 0, maxWaitPerTurnMs: 50, progressPollMs: 1)
+                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 0, maxWaitPerTurnMs: 300, progressPollMs: 1)
             )
 
             let result = await engine.submitInstruction("Wait for the export")
             try checkEqual(result.finalReply, TurnEngine.stillWaitingReply)
             let waits = await desktop.executedActions.filter { $0.kind == .wait }
             try checkEqual(waits.count, 1, "Waits past the budget must not run")
-            try check((waits.first?.durationMs ?? .max) <= 50, "The wait must be clamped to the remaining budget")
+            try check((waits.first?.durationMs ?? .max) <= 300, "The wait must be clamped to the remaining budget")
             try checkEqual(await provider.callCount, 2, "Exactly one decision after the budget is spent, to observe the final screen")
         }
 
@@ -1352,20 +1357,43 @@ public enum TurnEngineReliabilityTests {
             let store = try MemoryStore(databasePath: ":memory:")
             let desktop = LongExportDesktop(requiredTicks: .max)
             let provider = RecordingContextProvider(decisions: [
-                ModelDecision(spokenReply: "Done.", actions: [DesktopAction(kind: .wait, durationMs: 400, reason: "Wait")], needsVerification: false, done: true)
+                ModelDecision(spokenReply: "Done.", actions: [DesktopAction(kind: .wait, durationMs: 2_000, reason: "Wait")], needsVerification: false, done: true)
             ])
             let engine = TurnEngine(
                 provider: provider,
                 screen: desktop,
                 desktop: desktop,
                 memory: store,
-                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 0, maxWaitPerTurnMs: 50, progressPollMs: 1)
+                config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 0, maxWaitPerTurnMs: 300, progressPollMs: 1)
             )
 
             let result = await engine.submitInstruction("Wait for the export")
             try check(!result.succeeded, "A shortened wait must not be accepted as completion")
             try checkEqual(result.finalReply, TurnEngine.stillWaitingReply)
             try checkEqual(await desktop.executedActions.count, 1)
+            let spoken = try await store.recentHistory(taskID: result.taskID, limit: 10).filter { $0.role == "assistant" }
+            try checkEqual(spoken.count, 1, "The reply of a decision rejected by the exhausted budget must not be spoken or saved")
+        }
+
+        // Subcase H3: A wait request longer than the executor honours does not spend the whole budget at once.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = LongExportDesktop(requiredTicks: 3)
+            let provider = ExportWatchingProvider(style: .explicitWait, waitMs: 600_000)
+            let engine = TurnEngine(
+                provider: provider,
+                screen: desktop,
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 4, verificationSettleMs: 0, maxWaitPerTurnMs: 600_000, progressPollMs: 1)
+            )
+
+            await desktop.setWaitScale(0)
+            let result = await engine.submitInstruction("Export the video")
+            try check(result.succeeded, "Oversized wait requests must keep waiting in executor-sized steps, got: \(result.finalReply)")
+            let waits = await desktop.executedActions.filter { $0.kind == .wait }
+            try checkEqual(waits.count, 3)
+            try check(waits.allSatisfy { $0.durationMs == 600_000 }, "Requests within the remaining budget are passed through unchanged")
         }
 
         // Subcase I: Streamed waits run in the turn, so a wait never lets a dependent click run without a fresh observation.
