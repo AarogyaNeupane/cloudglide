@@ -179,6 +179,9 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
     public let appName: String?
     public let durationMs: Int?
     public let annotation: ScreenAnnotation?
+    /// Absolute or `~/` paths of files to drag onto `toX`/`toY`. When set, a `drag` uses Cloudglide
+    /// itself as the drag source instead of pressing on an on-screen icon.
+    public let filePaths: [String]?
     public let reason: String
 
     public init(
@@ -198,6 +201,7 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
         appName: String? = nil,
         durationMs: Int? = nil,
         annotation: ScreenAnnotation? = nil,
+        filePaths: [String]? = nil,
         reason: String = ""
     ) {
         self.id = id
@@ -216,7 +220,13 @@ public struct DesktopAction: Codable, Sendable, Equatable, Identifiable {
         self.appName = appName
         self.durationMs = durationMs
         self.annotation = annotation
+        self.filePaths = filePaths
         self.reason = reason
+    }
+
+    /// True for a `drag` that carries files from known paths.
+    public var isFileDrop: Bool {
+        kind == .drag && !(filePaths ?? []).isEmpty
     }
 
     /// Resolves all ordered freehand strokes in image pixel space (supporting `strokes`, `points`, or `x/y -> toX/toY`).
@@ -317,6 +327,9 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
     public let durationMs: Double
     public let skippedDueToStaleFrame: Bool
     public let cancelled: Bool
+    /// Set on a failure the executor knows left the desktop unchanged, so the model may observe and
+    /// replan instead of the turn stopping.
+    public let safeToReplan: Bool
 
     public init(
         actionID: String,
@@ -325,7 +338,8 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
         detail: String,
         durationMs: Double,
         skippedDueToStaleFrame: Bool = false,
-        cancelled: Bool = false
+        cancelled: Bool = false,
+        safeToReplan: Bool = false
     ) {
         self.actionID = actionID
         self.kind = kind
@@ -334,6 +348,23 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
         self.durationMs = durationMs
         self.skippedDueToStaleFrame = skippedDueToStaleFrame
         self.cancelled = cancelled
+        self.safeToReplan = safeToReplan
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case actionID, kind, succeeded, detail, durationMs, skippedDueToStaleFrame, cancelled, safeToReplan
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        actionID = try container.decode(String.self, forKey: .actionID)
+        kind = try container.decode(DesktopActionKind.self, forKey: .kind)
+        succeeded = try container.decode(Bool.self, forKey: .succeeded)
+        detail = try container.decode(String.self, forKey: .detail)
+        durationMs = try container.decode(Double.self, forKey: .durationMs)
+        skippedDueToStaleFrame = try container.decode(Bool.self, forKey: .skippedDueToStaleFrame)
+        cancelled = try container.decode(Bool.self, forKey: .cancelled)
+        safeToReplan = try container.decodeIfPresent(Bool.self, forKey: .safeToReplan) ?? false
     }
 }
 

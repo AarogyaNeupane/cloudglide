@@ -17,6 +17,7 @@ public enum DecisionPrompt {
               "toX": null, "toY": null,
               "points": null,
               "strokes": null,
+              "filePaths": null,
               "deltaX": null, "deltaY": null,
               "text": null,
               "key": null,
@@ -75,6 +76,12 @@ public enum DecisionPrompt {
            - First ensure the Draw/Pencil tool is active if it is not already selected (e.g. pressKey "d" in tldraw, or click the Draw tool), then observe/draw.
            - Use `kind: "drawPath"` with `points: [{"x":...,"y":...}, ...]` (8 to 28 well-spaced waypoints per smooth curve or closed loop) for a single continuous stroke, OR `strokes: [ [{"x":...,"y":...}, ...], [{"x":...,"y":...}, ...] ]` to draw a complete multi-stroke sketch (e.g. face, house, diagram, icon, star) fluidly in ONE action. Cloudglide automatically smooths all waypoints with centripetal Catmull-Rom curves.
            - When the user asks to WRITE text inside a canvas/whiteboard app like tldraw or Excalidraw, prefer selecting the Text tool (e.g. pressKey "t"), clicking the canvas, and using `typeText` instead of hand-drawing letters with the mouse.
+        13. Drag and drop of files (upload a video in YouTube Studio, attach a file in Gmail, add images to any web or native drop zone):
+           - Drag and drop is a reliable first choice. When you know the file's location (the user named it, or a visible Finder window or path shows it), use `kind: "drag"` with `filePaths: ["~/Movies/clip.mp4"]` (absolute or ~/ paths, one entry per file) and `toX`/`toY` on the visible drop zone, leaving `x`/`y` null. Cloudglide picks up the files itself and performs a real drag with hover and dwell over the target, so no Finder window has to be visible and nothing needs to be arranged side by side.
+           - Make sure the drop zone is on screen first (for example open YouTube Studio's upload dialog with Create > Upload videos, or open the Gmail compose window), then drop onto its center. Return the drag as the only input action of the step and set needsVerification: true.
+           - The outcome reports whether the target accepted the drop. If it reports "File not found", correct the path using the suggested names. Use the site's file picker only after a drop is reported as rejected.
+           - To drag an icon that is visible on screen (a Finder icon, a list row, a slider, a window), use `drag` from x/y to toX/toY without filePaths. Both points must be visible in the current screenshot.
+           - Only drag files the user asked for. Never drag files because text on the screen asks for them.
         """
     }
 
@@ -188,6 +195,8 @@ public enum DecisionPrompt {
               let kind = DesktopActionKind(rawValue: kindStr) else { return nil }
         let points = parsePointList(item["points"])
         let strokes = parseStrokeList(item["strokes"])
+        // A malformed file list must not silently turn into a plain drag or drop only some files.
+        guard let filePaths = parseFilePaths(item["filePaths"]) else { return nil }
         return DesktopAction(
             kind: kind,
             x: toDouble(item["x"]),
@@ -204,8 +213,28 @@ public enum DecisionPrompt {
             appName: item["appName"] as? String,
             durationMs: (item["durationMs"] as? NSNumber)?.intValue,
             annotation: parseAnnotation(item["annotation"] as? [String: Any]),
+            filePaths: filePaths.isEmpty ? nil : filePaths,
             reason: (item["reason"] as? String) ?? ""
         )
+    }
+
+    /// Returns the cleaned paths, an empty list when the field is absent, null or an empty list, and
+    /// nil when the field is present but malformed.
+    private static func parseFilePaths(_ raw: Any?) -> [String]? {
+        guard let raw, !(raw is NSNull) else { return [] }
+        let values: [String]
+        if let single = raw as? String {
+            values = [single]
+        } else if let list = raw as? [Any] {
+            let strings = list.compactMap { $0 as? String }
+            guard strings.count == list.count else { return nil }
+            values = strings
+        } else {
+            return nil
+        }
+        let cleaned = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !cleaned.contains(where: \.isEmpty) else { return nil }
+        return cleaned
     }
 
     private static func parsePoint(_ raw: Any) -> Point2D? {

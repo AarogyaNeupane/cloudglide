@@ -36,6 +36,12 @@ The OS permissions are distinct from permission to transmit images. The local â€
 
 SQLite stores preferences, general notes and task progress locally. The app can reopen the last task, update a note by key and forget notes. Automatic filtering does not guarantee removal of every secret. Do not use sensitive material for tests. Local shortcut activity is not a complete persistent task transcript.
 
+## Drag and drop
+
+A `drag` runs as one planned gesture (`DragGesturePlanner`): settle on the source, press and hold for 110 ms, cross the drag threshold with small moves, pause 140 ms for the drag session to start, travel on an eased path, then make several small moves over the target and dwell 240 ms before releasing. Browsers only accept a drop after the page's `dragover` handler has answered, and pages such as YouTube Studio and Gmail arm their drop zone only after `dragenter`. A release on arrival is rejected or opens the file in the tab.
+
+A `drag` with `filePaths` makes Cloudglide the drag source. A small panel appears beside the target, receives the synthetic press, and starts an `NSDraggingSession` with the files' URLs on the drag pasteboard, so no Finder window is needed. The session reports whether the destination accepted the drop. Cloudglide also checks whether the browser window was retitled after a dropped file, which means the page refused the drop and the browser opened the file. Only readable regular files are accepted, and missing names get suggestions from the same folder. A failure that left nothing dropped (a missing file, a covered source, a refused drop) lets the model replan with the exact detail instead of ending the turn. An interrupted drop is cancelled with Escape before the button is released. Hidden files, `~/Library`, system paths and key or credential files need confirmation, and the confirmation shows the path and the reason rather than the model's label. See `scripts/drag-drop/README.md` for the smoke test.
+
 ## Measurements on December 14, 2026
 
 Apple M4, macOS 27.0.1, arm64 release build. Percentiles use the nearest rank. These measurements cover separate stages.

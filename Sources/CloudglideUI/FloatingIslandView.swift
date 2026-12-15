@@ -297,7 +297,7 @@ public struct FloatingIslandView: View {
                     statusIndicators
                     icon("stop.fill", "Stop · Esc", action: vm.stopOrPause)
                 }
-                Text(request.action.reason.isEmpty ? request.riskReason : request.action.reason)
+                Text(request.action.reason.isEmpty || request.action.isFileDrop ? request.riskReason : request.action.reason)
                     .font(.system(size: 12.5))
                     .foregroundStyle(.white.opacity(0.84))
                     .lineLimit(2)
@@ -439,7 +439,7 @@ public struct FloatingIslandView: View {
                 welcomeAssistant
             } else if let request = vm.pendingConfirmation {
                 Text("Allow action in " + request.targetApp + "?").font(.headline)
-                Text(request.action.reason.isEmpty ? request.riskReason : request.action.reason).lineLimit(3).foregroundStyle(.white.opacity(0.78))
+                Text(request.action.reason.isEmpty || request.action.isFileDrop ? request.riskReason : request.action.reason).lineLimit(3).foregroundStyle(.white.opacity(0.78))
                 Spacer(minLength: 0)
                 HStack {
                     if vm.isListening {

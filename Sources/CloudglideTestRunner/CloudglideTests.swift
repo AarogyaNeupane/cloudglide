@@ -210,6 +210,7 @@ actor ControllableDesktopExecutor: DesktopToolExecutor {
     enum Behavior: Sendable {
         case succeed
         case returnFailure(String)
+        case returnReplannableFailure(String)
         case throwError(String)
     }
 
@@ -231,6 +232,8 @@ actor ControllableDesktopExecutor: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "Executed \(action.kind.rawValue)", durationMs: 2.0)
         case .returnFailure(let detail):
             return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: detail, durationMs: 2.0)
+        case .returnReplannableFailure(let detail):
+            return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: detail, durationMs: 2.0, safeToReplan: true)
         case .throwError(let message):
             throw ScriptedTestError.actionFailed(message)
         }
@@ -297,6 +300,7 @@ struct CloudglideTestRunner {
             ("Installed app names, localization and ambiguity", { try await InstalledApplicationIndexTests.runAll() }),
             ("YouTube intents & BrowserLauncher", { try await BrowserLauncherTests.runAll() }),
             ("Pointer trajectory across displays", { try await PointerTrajectoryTests.runAll() }),
+            ("Drag gesture timing, file drops and drag prompt", { try await DragAndDropTests.runAll() }),
             ("Generic window controls", { try await WindowRequestTests.runAll() }),
             ("Directed desktop requests", { try await DirectedDesktopTests.runAll() }),
             ("TurnEngine cross-app reliability & replanning", { try await TurnEngineReliabilityTests.runAll() }),

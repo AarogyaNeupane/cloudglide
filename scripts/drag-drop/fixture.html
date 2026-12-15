@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cloudglide drop fixture</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 15px -apple-system, system-ui, sans-serif; background: #f4f4f5; color: #18181b; }
+  main { display: grid; place-items: center; height: 100%; }
+  #zone { width: 70vw; height: 60vh; border: 3px dashed #a1a1aa; border-radius: 18px; display: grid; place-items: center; text-align: center; background: #fff; }
+  #zone.armed { border-color: #2563eb; background: #eff6ff; }
+  #zone.dropped { border-color: #16a34a; background: #f0fdf4; }
+  #status { font-size: 22px; font-weight: 600; }
+  #log { font: 12px ui-monospace, monospace; color: #52525b; white-space: pre; }
+</style>
+</head>
+<body>
+<main>
+  <div id="zone" aria-label="DROPZONE">
+    <div><div id="status">DROPZONE</div><div id="log"></div></div>
+  </div>
+</main>
+<script>
+// mode=basic: the zone accepts drops as soon as dragover reaches it.
+// mode=armed: like YouTube Studio and Gmail, the page only arms the zone after a dragenter on the
+// document and an asynchronous render (150 ms). Before that, dragover over the zone is not
+// cancelled, so a drop released too early is rejected by the browser.
+// mode=reject: the page never accepts drops, to check that a rejected drop is reported as failed.
+const mode = new URLSearchParams(location.search).get('mode') || 'basic';
+const run = new URLSearchParams(location.search).get('run') || 'manual';
+const zone = document.getElementById('zone');
+const status = document.getElementById('status');
+const log = document.getElementById('log');
+const counts = { dragenter: 0, dragover: 0, dragoverOnZone: 0, dragleave: 0, drop: 0 };
+let armed = mode === 'basic';
+let armTimer = null;
+
+function report(path, body) {
+  const data = JSON.stringify(Object.assign({ run, mode, t: Math.round(performance.now()) }, body));
+  try { navigator.sendBeacon(path, data); } catch (e) {}
+}
+function render() {
+  log.textContent = `mode=${mode} run=${run}\n` + Object.entries(counts).map(([k, v]) => `${k}=${v}`).join('  ');
+}
+function hasFiles(e) { return e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'); }
+
+document.addEventListener('dragenter', e => {
+  counts.dragenter++;
+  if (mode === 'armed' && !armed && !armTimer && hasFiles(e)) {
+    armTimer = setTimeout(() => { armed = true; zone.classList.add('armed'); status.textContent = 'Drop files here'; render(); }, 150);
+  }
+  render();
+});
+document.addEventListener('dragover', e => {
+  counts.dragover++;
+  const onZone = zone.contains(e.target);
+  if (onZone) counts.dragoverOnZone++;
+  if (onZone && armed && hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }
+  render();
+});
+document.addEventListener('dragleave', () => { counts.dragleave++; render(); });
+document.addEventListener('drop', async e => {
+  e.preventDefault();
+  counts.drop++;
+  const files = Array.from(e.dataTransfer.files || []);
+  const received = [];
+  for (const f of files) {
+    const buf = await f.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    const hex = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+    received.push({ name: f.name, size: f.size, type: f.type, sha256: hex });
+  }
+  zone.classList.add('dropped');
+  status.textContent = `Received ${received.length} file(s): ` + received.map(f => f.name).join(', ');
+  render();
+  report('/drop', { counts, files: received });
+});
+// A drop that the page did not accept makes the browser open the file instead. Report it first.
+window.addEventListener('pagehide', () => report('/leave', { counts }));
+render();
+report('/ready', {});
+</script>
+</body>
+</html>

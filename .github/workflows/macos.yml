@@ -31,6 +31,11 @@ jobs:
         run: ./scripts/build-app.sh release
       - name: Run the test suite
         run: .build/release/cloudglide-tests
+      - name: Build the drag-and-drop QA probe
+        run: |
+          bash -n scripts/drag-drop/build-probe.sh
+          python3 -m py_compile scripts/drag-drop/server.py scripts/drag-drop/smoke-test.py
+          bash scripts/drag-drop/build-probe.sh
       - name: Verify asynchronous shutdown after relaunch
         run: |
           swiftc -swift-version 6 -parse-as-library Sources/CloudglideMacOS/ApplicationTermination.swift scripts/RelaunchProbe.swift -o "$RUNNER_TEMP/relaunch-probe"
