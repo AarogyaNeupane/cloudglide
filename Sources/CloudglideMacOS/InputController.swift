@@ -36,6 +36,7 @@ public actor MacOSInputController: DesktopToolExecutor {
     /// Set when held inputs are released while a file drop is in progress, including before its
     /// press, so the drop stops instead of pressing after the user interrupted.
     private var fileDropAbortRequested = false
+    private var fileDropInProgress = false
 
     public init() {
         let src = CGEventSource(stateID: .privateState)
@@ -98,7 +99,7 @@ public actor MacOSInputController: DesktopToolExecutor {
     }
 
     public func releaseAllHeldInputs() async {
-        if activeFileDragSource != nil { fileDropAbortRequested = true }
+        if fileDropInProgress { fileDropAbortRequested = true }
         await releaseAllHeldInputs(at: nil)
     }
 
@@ -363,14 +364,14 @@ public actor MacOSInputController: DesktopToolExecutor {
         do {
             for (index, step) in steps.enumerated() {
                 try Task.checkCancellation()
-                if activeFileDragSource != nil && fileDropAbortRequested { throw CancellationError() }
+                if fileDropInProgress && fileDropAbortRequested { throw CancellationError() }
                 let point = CGPoint(x: step.point.x, y: step.point.y)
                 switch step.event {
                 case .move:
                     postPointer(type: .mouseMoved, at: point, previous: lastPoint)
                 case .down:
                     await ledger.markMouseDown("left")
-                    if Task.isCancelled {
+                    if Task.isCancelled || (fileDropInProgress && fileDropAbortRequested) {
                         await ledger.markMouseUp("left")
                         throw CancellationError()
                     }
@@ -422,6 +423,14 @@ public actor MacOSInputController: DesktopToolExecutor {
             ActionOutcome(actionID: action.id, kind: .drag, succeeded: false, detail: detail, durationMs: MonotonicClock.nowMs() - t0, safeToReplan: nothingDropped)
         }
 
+        // Mark the drop before the first suspension so an interruption at any later point stops it.
+        fileDropInProgress = true
+        fileDropAbortRequested = false
+        defer {
+            fileDropInProgress = false
+            fileDropAbortRequested = false
+        }
+
         let urls: [URL]
         switch FileDrop.resolve(action.filePaths ?? []) {
         case .success(let resolved): urls = resolved
@@ -444,11 +453,7 @@ public actor MacOSInputController: DesktopToolExecutor {
         let source = await MainActor.run { FileDragSource(fileURLs: urls, center: start) }
         await MainActor.run { source.show() }
         activeFileDragSource = source
-        fileDropAbortRequested = false
-        defer {
-            activeFileDragSource = nil
-            fileDropAbortRequested = false
-        }
+        defer { activeFileDragSource = nil }
 
         do {
             guard try await waitForWindowOnScreen(source, at: start) else { throw DragPickupError.sourceNotVisible }
