@@ -96,7 +96,7 @@ Speech recognition runs locally on Apple Silicon Metal through [CTranscribe 0.6.
 
 ## Building From Source
 
-Requires macOS 14+ on Apple Silicon and Swift 6 (macOS 26 SDK for native Liquid Glass). SwiftPM fetches `CTranscribe 0.6.0` automatically.
+Requires macOS 14+ on Apple Silicon and Swift 6.4 (Xcode 27 or its command line tools). SwiftPM fetches `CTranscribe 0.6.0` automatically.
 
 ```sh
 ./scripts/build-app.sh release
