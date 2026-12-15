@@ -10,8 +10,10 @@ final class SpatialInk {
     private unowned let host: NSView
     private var drawings: [CALayer] = []
     private var labels: [(text: String, target: CGRect, color: NSColor, callout: Bool, delay: Double)] = []
+    private var renderedLabelCount: Int = 0
     private var epoch: CFTimeInterval = 0
     private(set) var drawingDuration: Double = 0
+    var remainingDrawingDuration: Double { max(0, (epoch + drawingDuration) - CACurrentMediaTime()) }
     private var captions: [AnswerCard] = []
     private var answer: AnswerCard?
     private var answerTimeout: Task<Void, Never>?
@@ -35,6 +37,7 @@ final class SpatialInk {
         captions.removeAll()
         targets.removeAll()
         labels.removeAll()
+        renderedLabelCount = 0
         drawingDuration = 0
         epoch = CACurrentMediaTime()
     }
@@ -98,7 +101,15 @@ final class SpatialInk {
         let island = NSApp.windows.compactMap { $0 as? FloatingIslandPanel }
             .first(where: { $0.isVisible }).flatMap { host.window?.convertFromScreen($0.frame) }
         let cards = captions.map(\.frame) + [activity?.frame, answer?.frame].compactMap { $0 }
-        let exclusions = (cards + targets).map { $0.insetBy(dx: -9, dy: -9) }
+        // Bound exclusion geometry when many freehand strokes are active so placement stays <0.1 ms on MainActor.
+        let targetBoxes: [CGRect]
+        if targets.count > 16 {
+            let union = targets.reduce(CGRect.null) { $0.union($1) }
+            targetBoxes = union.isNull ? [] : [union]
+        } else {
+            targetBoxes = targets
+        }
+        let exclusions = (cards + targetBoxes).map { $0.insetBy(dx: -9, dy: -9) }
             + [target.insetBy(dx: -gap + 1, dy: -gap + 1)]
         func around(_ box: CGRect, margin: CGFloat) -> [CGPoint] {
             [
@@ -108,18 +119,9 @@ final class SpatialInk {
                 CGPoint(x: target.midX - size.width / 2, y: box.minY - size.height - margin)
             ]
         }
-        var origins = around(target, margin: gap)
-        if let island { origins += around(island, margin: 12) }
-        for box in cards + targets { origins += around(box, margin: 12) }
-        // When neighboring targets block all four sides, try their corners.
-        let xs = Set(origins.map(\.x) + [area.minX, area.maxX - size.width])
-        let ys = Set(origins.map(\.y) + [area.minY, area.maxY - size.height])
-        for x in xs.sorted() {
-            for y in ys.sorted() { origins.append(CGPoint(x: x, y: y)) }
-        }
         var best = area.origin
         var minimum = CGFloat.infinity
-        for origin in origins {
+        func evaluate(_ origin: CGPoint) -> CGPoint? {
             let candidate = CGRect(x: max(area.minX, min(origin.x, area.maxX - size.width)),
                                    y: max(area.minY, min(origin.y, area.maxY - size.height)),
                                    width: size.width, height: size.height)
@@ -131,6 +133,24 @@ final class SpatialInk {
             }
             if penalty == 0 { return candidate.origin }
             if penalty < minimum { best = candidate.origin; minimum = penalty }
+            return nil
+        }
+
+        // Fast path: evaluate direct cardinal candidates around target, island, and nearby boxes first.
+        var direct = around(target, margin: gap)
+        if let island { direct += around(island, margin: 12) }
+        for box in cards + targetBoxes { direct += around(box, margin: 12) }
+        for origin in direct {
+            if let perfect = evaluate(origin) { return perfect }
+        }
+
+        // Fallback corner grid (bounded to <= 12 x 12 axes so MainActor never stutters).
+        let xs = Array(Set(direct.map(\.x) + [area.minX, area.maxX - size.width])).sorted().prefix(12)
+        let ys = Array(Set(direct.map(\.y) + [area.minY, area.maxY - size.height])).sorted().prefix(12)
+        for x in xs {
+            for y in ys {
+                if let perfect = evaluate(CGPoint(x: x, y: y)) { return perfect }
+            }
         }
         return best
     }
@@ -160,7 +180,7 @@ final class SpatialInk {
                       width: width, height: height)
     }
 
-    func draw(_ item: ScreenAnnotation, rect: CGRect?, point: CGPoint?, end: CGPoint?, points: [CGPoint]) {
+    func draw(_ item: ScreenAnnotation, rect: CGRect?, point: CGPoint?, end: CGPoint?, points: [CGPoint], strokes: [[CGPoint]] = []) {
         guard safe.width > 0, safe.height > 0 else { return }
         let ink = Self.color(item.colorHex)
         let point = point.map(clamp)
@@ -195,22 +215,28 @@ final class SpatialInk {
             target = path.boundingBoxOfPath.union(rect ?? .null)
             trace(path, ink: ink, duration: min(0.55, 0.18 + length / 1050))
         case .freehand:
-            let vertices = points.filter { $0.x.isFinite && $0.y.isFinite }.map(clamp)
-            guard vertices.count > 1 else { return }
-            let path = CGMutablePath()
-            path.move(to: vertices[0])
-            var length: CGFloat = 0
-            for i in 1..<vertices.count {
-                let a = vertices[max(0, i - 2)], b = vertices[i - 1]
-                let c = vertices[i], d = vertices[min(vertices.count - 1, i + 1)]
-                length += hypot(c.x - b.x, c.y - b.y)
-                let first = clamp(CGPoint(x: b.x + (c.x - a.x) / 6, y: b.y + (c.y - a.y) / 6))
-                let last = clamp(CGPoint(x: c.x - (d.x - b.x) / 6, y: c.y - (d.y - b.y) / 6))
-                path.addCurve(to: c, control1: first, control2: last)
+            let rawStrokes: [[CGPoint]] = !strokes.isEmpty ? strokes : (points.isEmpty ? [] : [points])
+            var unionBox: CGRect = .null
+            for raw in rawStrokes {
+                let vertices = raw.filter { $0.x.isFinite && $0.y.isFinite }.map(clamp)
+                guard vertices.count > 1 else { continue }
+                let path = CGMutablePath()
+                path.move(to: vertices[0])
+                var length: CGFloat = 0
+                for i in 1..<vertices.count {
+                    let a = vertices[max(0, i - 2)], b = vertices[i - 1]
+                    let c = vertices[i], d = vertices[min(vertices.count - 1, i + 1)]
+                    length += hypot(c.x - b.x, c.y - b.y)
+                    let first = clamp(CGPoint(x: b.x + (c.x - a.x) / 6, y: b.y + (c.y - a.y) / 6))
+                    let last = clamp(CGPoint(x: c.x - (d.x - b.x) / 6, y: c.y - (d.y - b.y) / 6))
+                    path.addCurve(to: c, control1: first, control2: last)
+                }
+                guard length > 0 else { continue }
+                unionBox = unionBox.isNull ? path.boundingBoxOfPath : unionBox.union(path.boundingBoxOfPath)
+                trace(path, ink: ink, duration: min(0.95, 0.14 + length / 950))
             }
-            guard length > 0 else { return }
-            target = path.boundingBoxOfPath
-            trace(path, ink: ink, duration: min(1.35, 0.21 + length / 830))
+            guard !unionBox.isNull else { return }
+            target = unionBox
         case .arrow:
             guard var start = point, let end = end.map(clamp) else { return }
             // Very short or fully clipped arrows still need a legible head.
@@ -259,15 +285,19 @@ final class SpatialInk {
             self.answer = answer
             return
         }
-        var seen = Set<String>()
-        for label in labels where label.callout || targets.count > 1 {
-            guard seen.insert(label.text).inserted else { continue }
-            let card = AnswerCard(text: label.text, width: min(242, cardArea.width),
-                                  height: min(140, cardArea.height), compact: true, accent: label.color)
-            card.setFrameOrigin(position(card.frame.size, outside: label.target, gap: 14))
-            host.addSubview(card)
-            captions.append(card)
-            card.present(reduced: reduced, delay: label.delay)
+        var seen = Set<String>(captions.compactMap { _ in nil })
+        if renderedLabelCount < labels.count {
+            let pending = labels[renderedLabelCount...]
+            renderedLabelCount = labels.count
+            for label in pending where label.callout || targets.count > 1 {
+                guard seen.insert(label.text).inserted else { continue }
+                let card = AnswerCard(text: label.text, width: min(242, cardArea.width),
+                                      height: min(140, cardArea.height), compact: true, accent: label.color)
+                card.setFrameOrigin(position(card.frame.size, outside: label.target, gap: 14))
+                host.addSubview(card)
+                captions.append(card)
+                card.present(reduced: reduced, delay: label.delay)
+            }
         }
     }
 
@@ -334,8 +364,15 @@ final class SpatialInk {
         guard !reduced else { return }
 
         // Both animations advance by distance on the same uninterrupted path.
-        let start = epoch + drawingDuration
-        drawingDuration += duration + 0.11
+        // Anchor to max(now, epoch + drawingDuration) so streamed strokes appended asynchronously
+        // chain smoothly onto the active pencil tip without ever scheduling in the past.
+        let now = CACurrentMediaTime()
+        if drawings.count == 1 {
+            epoch = now
+            drawingDuration = 0
+        }
+        let start = max(now, epoch + drawingDuration)
+        drawingDuration = (start - epoch) + duration + 0.08
         let timing = CAMediaTimingFunction(name: .linear)
         let stroke = CABasicAnimation(keyPath: "strokeEnd")
         stroke.fromValue = 0

@@ -514,7 +514,10 @@ public final class CloudglideViewModel: ObservableObject {
                     onAudioLevel: { [weak self] level in
                         guard let self else { return }
                         if !self.hasAudio { self.hasAudio = true }
-                        self.audioLevel = level
+                        let effective: Float = level < 0.03 ? 0 : level
+                        if abs(self.audioLevel - effective) >= 0.012 || (effective == 0 && self.audioLevel != 0) {
+                            self.audioLevel = effective
+                        }
                     },
                     onSpeechStart: { [weak self] in self?.userBeganSpeaking() },
                     onPreview: { [weak self] samples in self?.preview(samples) },

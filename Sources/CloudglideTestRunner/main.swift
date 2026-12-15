@@ -322,7 +322,8 @@ struct CloudglideTestRunner {
             ("SpeechVADEngine rejects background noise/clicks while preserving natural pauses", testSpeechVADNoiseRejectionAndNaturalPauses),
             ("DecisionPrompt parses Spanish & English annotation requests", testAnnotationDecisionParsing),
             ("StrokeTrajectory Catmull-Rom splines & drawPath JSON/streaming parser", testStrokeTrajectoryAndDrawPathParsing),
-            ("TurnEngine multi-stroke canvas drawPath continuity & app-switch guard", testMultiStrokeCanvasDrawingContinuity)
+            ("TurnEngine multi-stroke canvas drawPath continuity & app-switch guard", testMultiStrokeCanvasDrawingContinuity),
+            ("Annotations complete in 1 turn, accumulate inline & support multi-stroke freehand", testAnnotationNoLoopAndMultiStroke)
         ]
 
         print("=== Cloudglide Automated Test Suite (\(suite.count) tests) ===")
@@ -2302,5 +2303,94 @@ struct CloudglideTestRunner {
             let executed = await desktop.executedActions
             try expectEqual(executed.count, 1, "Stroke 2 must be skipped safely when frontmost app switches mid-drawing")
         }
+    }
+
+    static func testAnnotationNoLoopAndMultiStroke() async throws {
+        // 1. Parse multi-stroke freehand annotation + compact [x, y] points
+        let raw = """
+        {
+          "actions": [],
+          "annotations": [
+            {
+              "kind": "freehand",
+              "strokes": [
+                [[100, 100], [160, 100], [160, 140]],
+                [{"x": 110, "y": 120}, {"x": 150, "y": 120}]
+              ],
+              "colorHex": "#C084FC",
+              "ttlSeconds": 8.0
+            },
+            {
+              "kind": "freehand",
+              "points": [[200, 100], [240, 120], [280, 100]],
+              "colorHex": "#F7D96E",
+              "ttlSeconds": 8.0
+            }
+          ],
+          "statusLabel": "Drawing list",
+          "spokenReply": "",
+          "needsVerification": true,
+          "done": false
+        }
+        """
+        let decision = try DecisionPrompt.parseDecision(from: raw)
+        try expectEqual(decision.annotations.count, 2)
+        try expectEqual(decision.annotations[0].strokes?.count, 2, "Freehand annotation must parse multi-stroke arrays")
+        try expectEqual(decision.annotations[1].points?.count, 3, "Freehand annotation must parse compact [x, y] pairs")
+
+        // 2. TurnEngine MUST finish in 1 model turn when annotations are returned with actions: []
+        // even if the model mistakenly sets done: false / needsVerification: true (no 3x redraw loop!).
+        let memory = try MemoryStore(databasePath: ":memory:")
+        let frame = makeFrame(seq: 1, hash: 0x2222_3333_4444_5555, app: "Safari", bundleID: "com.apple.Safari", windowTitle: "Desktop")
+        let screen = ScriptedScreenCapture(latestFrames: [.success(frame)], freshFrames: [.success(frame)])
+        let desktop = FakeDesktopExecutor()
+        let provider = ScriptedModelProvider(decisions: [decision, decision, decision])
+        let engine = TurnEngine(
+            provider: provider,
+            screen: screen,
+            desktop: desktop,
+            memory: memory,
+            config: TurnEngineConfig(maxStepsPerTurn: 4, verificationSettleMs: 10)
+        )
+        let result = await engine.submitInstruction("Draw a handwritten to-do list with annotations")
+        try expect(result.succeeded, "Annotation-only decision must succeed cleanly")
+        try expectEqual(await provider.callCount, 1, "Annotation-only turn must NEVER loop 3 times even if done=false")
+
+        // 3. Multiple inline `.annotate` actions accumulate rather than wiping previous annotations.
+        actor AnnotationRecorder: TurnEventListener {
+            private(set) var batches: [[ScreenAnnotation]] = []
+            func onEvent(_ event: TurnEvent) async {
+                if case .annotationsUpdated(let anns, _, _) = event {
+                    batches.append(anns)
+                }
+            }
+        }
+        let recorder = AnnotationRecorder()
+        let a1 = ScreenAnnotation(kind: .freehand, points: [Point2D(x: 10, y: 10), Point2D(x: 50, y: 10)])
+        let a2 = ScreenAnnotation(kind: .freehand, points: [Point2D(x: 10, y: 30), Point2D(x: 50, y: 30)])
+        let inlineDecision = ModelDecision(
+            spokenReply: "",
+            statusLabel: "Annotating",
+            actions: [
+                DesktopAction(kind: .annotate, annotation: a1, reason: "Stroke 1"),
+                DesktopAction(kind: .annotate, annotation: a2, reason: "Stroke 2")
+            ],
+            needsVerification: false,
+            done: true
+        )
+        let engine2 = TurnEngine(
+            provider: ScriptedModelProvider(decisions: [inlineDecision]),
+            screen: ScriptedScreenCapture(latestFrames: [.success(frame)], freshFrames: [.success(frame)]),
+            desktop: FakeDesktopExecutor(),
+            memory: try MemoryStore(databasePath: ":memory:"),
+            config: TurnEngineConfig(maxStepsPerTurn: 2, verificationSettleMs: 10)
+        )
+        _ = await engine2.addListener(recorder)
+        let r2 = await engine2.submitInstruction("Draw two strokes")
+        try expect(r2.succeeded, "Inline annotate actions should succeed")
+        let batches = await recorder.batches
+        try expectEqual(batches.count, 2)
+        try expectEqual(batches[0].map(\.id), [a1.id])
+        try expectEqual(batches[1].map(\.id), [a1.id, a2.id], "Second inline annotate must preserve the first annotation ID as prefix")
     }
 }

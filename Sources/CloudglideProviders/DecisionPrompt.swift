@@ -52,7 +52,7 @@ public enum DecisionPrompt {
         2. Never invent coordinates if you can use openApp (supports installed app names OR direct https:// URLs), focusApp, or keyboard shortcuts reliably.
         3. Screen evaluation or explanation questions (e.g. "does this work?", "what is this?", or equivalents in Spanish or other languages): put a brief answer in the language of the question in spokenReply based strictly on visible screen evidence, with no private reasoning. Also add a helpful highlightBox or arrow annotation pointing to the relevant screen region when visual context makes the answer clearer. Do not click or modify the desktop (actions: [], done: true, needsVerification: false).
         4. Hand-drawn pencil annotations (pointing, circling, underlining, highlighting, or freehand drawing requests such as "point to...", "circle...", "draw...", "underline...", "señala...", "marca...", "circula...", "encierra...", "anota...", "subraya...", "dibuja..."):
-           - Prefer targetRing (organic hand-drawn pencil loop) for pointing at or circling a button, row, icon, or word. Use highlightBox (organic pencil-sketched frame) only for multi-line regions or panels, arrow (curved pencil arrow from point to toPoint), underline (hand-drawn pencil underline along a line of text using rect or point -> toPoint), freehand (expressive pencil stroke through ordered points: [{"x":...,"y":...}, ...] for custom sketches, checkmarks, brackets, or doodles), or callout (point + concise note).
+           - Prefer targetRing (organic hand-drawn pencil loop) for pointing at or circling a button, row, icon, or word. Use highlightBox (organic pencil-sketched frame) only for multi-line regions or panels, arrow (curved pencil arrow from point to toPoint), underline (hand-drawn pencil underline along a line of text using rect or point -> toPoint), freehand (expressive pencil stroke through ordered points: [{"x":...,"y":...}, ...] or multi-stroke strokes: [[{"x":...,"y":...}, ...], ...] for custom sketches, handwritten lists, checkmarks, brackets, or doodles), or callout (point + concise note).
            - Keep visuals minimal and clutter-free: leave annotation label null/empty when the circled element's own text is already legible on screen or when spokenReply already explains it. Only add a short 1-3 word label when distinguishing multiple annotated items.
            - Choose colorHex intentionally by meaning (never random):
              * "#F7D96E" (warm gold): default for pointing, circling, or highlighting an element to draw attention.
@@ -249,12 +249,10 @@ public enum DecisionPrompt {
             guard let x = toDouble(p["x"]), let y = toDouble(p["y"]) else { return nil }
             return Point2D(x: x, y: y)
         }
-        let points: [Point2D]? = (item["points"] as? [[String: Any]]).flatMap { rawPoints in
-            let parsed = rawPoints.compactMap { p -> Point2D? in
-                guard let x = toDouble(p["x"]), let y = toDouble(p["y"]) else { return nil }
-                return Point2D(x: x, y: y)
-            }
-            return parsed.count >= 2 ? parsed : nil
+        let points: [Point2D]? = parsePointList(item["points"]).flatMap { $0.count >= 2 ? $0 : nil }
+        let strokes: [[Point2D]]? = parseStrokeList(item["strokes"]).flatMap { raw in
+            let valid = raw.filter { $0.count >= 2 }
+            return valid.isEmpty ? nil : valid
         }
         return ScreenAnnotation(
             kind: kind,
@@ -262,6 +260,7 @@ public enum DecisionPrompt {
             point: point,
             toPoint: toPoint,
             points: points,
+            strokes: strokes,
             label: item["label"] as? String,
             colorHex: (item["colorHex"] as? String) ?? "#F7D96E",
             ttlSeconds: toDouble(item["ttlSeconds"]) ?? 6.0

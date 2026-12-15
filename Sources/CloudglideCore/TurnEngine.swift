@@ -693,10 +693,13 @@ public actor TurnEngine {
                 _ = try? await memory.upsertNote(scope: scope, key: update.key, content: update.value)
             }
 
-            // Show visual annotations if any were not already streamed live during token arrival
-            let streamedAnnotationCount = await streamState.emittedAnnotationCount()
-            if !decision.annotations.isEmpty && streamedAnnotationCount < decision.annotations.count {
-                await emit(.annotationsUpdated(decision.annotations, display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
+            // Show visual annotations if any were not already streamed live during token arrival.
+            // Preserve the exact IDs of already-streamed annotations so OverlayWindows appends
+            // only trailing strokes incrementally instead of wiping and restarting earlier strokes.
+            let alreadyStreamedAnnotations = await streamState.emittedAnnotationsSnapshot()
+            if !decision.annotations.isEmpty && alreadyStreamedAnnotations.count < decision.annotations.count {
+                let merged = alreadyStreamedAnnotations + Array(decision.annotations.dropFirst(alreadyStreamedAnnotations.count))
+                await emit(.annotationsUpdated(merged, display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
             }
 
             // Speak progressive reply immediately while preparing/acting (overlapping voice & action)
@@ -721,7 +724,7 @@ public actor TurnEngine {
 
             let executableActions = decision.actions.filter { $0.kind != .finish }
             if executableActions.isEmpty {
-                if decision.done && !decision.needsVerification {
+                if (decision.done && !decision.needsVerification) || !decision.annotations.isEmpty {
                     try? await memory.updateTask(id: taskRecord.id, state: "completed", summary: finalReply)
                     succeededTurns += 1
                     await setState(.idle)
@@ -762,6 +765,7 @@ public actor TurnEngine {
             var executedMutatingAction = false
             var executedAnyStepAction = false
             var lastExecutedKindInStep: DesktopActionKind? = nil
+            var stepInlineAnnotations: [ScreenAnnotation] = alreadyStreamedAnnotations.isEmpty ? decision.annotations : alreadyStreamedAnnotations
 
             for (actionIndex, action) in decision.actions.enumerated() {
                 if isCancelled(epoch: epoch) {
@@ -848,7 +852,8 @@ public actor TurnEngine {
                 }
 
                 if action.kind == .annotate, let ann = action.annotation {
-                    await emit(.annotationsUpdated([ann], display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
+                    stepInlineAnnotations.append(ann)
+                    await emit(.annotationsUpdated(stepInlineAnnotations, display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
                     allOutcomes.append(ActionOutcome(actionID: action.id, kind: .annotate, succeeded: true, detail: "Displayed annotation", durationMs: 0))
                     executedAnyStepAction = true
                     if let prev = lastRepeatableExecution, prev.fingerprint == fingerprint {
@@ -860,6 +865,7 @@ public actor TurnEngine {
                 }
 
                 if action.kind == .clearAnnotations {
+                    stepInlineAnnotations.removeAll()
                     await emit(.annotationsUpdated([], display: frame.display, imageSize: (frame.imageWidth, frame.imageHeight)))
                     allOutcomes.append(ActionOutcome(actionID: action.id, kind: .clearAnnotations, succeeded: true, detail: "Cleared annotations", durationMs: 0))
                     executedAnyStepAction = true
@@ -1487,7 +1493,17 @@ public actor TurnEngine {
                     let pt = ann.point.map { "\(Int($0.x.rounded())),\(Int($0.y.rounded()))" } ?? ""
                     let toPt = ann.toPoint.map { "\(Int($0.x.rounded())),\(Int($0.y.rounded()))" } ?? ""
                     let rect = ann.rect.map { "\(Int($0.x.rounded())),\(Int($0.y.rounded())),\(Int($0.width.rounded())),\(Int($0.height.rounded()))" } ?? ""
-                    self.annotationSummary = "\(ann.kind.rawValue)|\(ann.label ?? "")|\(pt)|\(toPt)|\(rect)"
+                    let pts: String = {
+                        let lists: [[Point2D]] = ann.strokes ?? (ann.points.map { [$0] } ?? [])
+                        guard !lists.isEmpty else { return "" }
+                        return lists.map { stroke in
+                            let first = stroke.first.map { "\(Int($0.x.rounded())),\(Int($0.y.rounded()))" } ?? ""
+                            let mid = stroke.isEmpty ? "" : "\(Int(stroke[stroke.count / 2].x.rounded())),\(Int(stroke[stroke.count / 2].y.rounded()))"
+                            let last = stroke.last.map { "\(Int($0.x.rounded())),\(Int($0.y.rounded()))" } ?? ""
+                            return "\(stroke.count):\(first)-\(mid)-\(last)"
+                        }.joined(separator: ";")
+                    }()
+                    self.annotationSummary = "\(ann.kind.rawValue)|\(ann.label ?? "")|\(pt)|\(toPt)|\(rect)|\(pts)"
                 } else {
                     self.annotationSummary = nil
                 }
@@ -1963,6 +1979,10 @@ public actor TurnEngine {
 
         func emittedAnnotationCount() -> Int {
             streamedAnnotations.count
+        }
+
+        func emittedAnnotationsSnapshot() -> [ScreenAnnotation] {
+            streamedAnnotations
         }
 
         func hasDispatchedAction() -> Bool {

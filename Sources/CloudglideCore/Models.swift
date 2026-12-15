@@ -109,6 +109,8 @@ public struct ScreenAnnotation: Codable, Sendable, Equatable, Identifiable {
     public let toPoint: Point2D?
     /// Ordered polyline vertices in image pixel space for freehand hand-drawn sketches/strokes.
     public let points: [Point2D]?
+    /// Optional multiple freehand strokes carried in a single freehand annotation.
+    public let strokes: [[Point2D]]?
     public let label: String?
     public let colorHex: String
     public let ttlSeconds: Double
@@ -120,6 +122,7 @@ public struct ScreenAnnotation: Codable, Sendable, Equatable, Identifiable {
         point: Point2D? = nil,
         toPoint: Point2D? = nil,
         points: [Point2D]? = nil,
+        strokes: [[Point2D]]? = nil,
         label: String? = nil,
         colorHex: String = "#F7D96E",
         ttlSeconds: Double = 6.0
@@ -130,6 +133,7 @@ public struct ScreenAnnotation: Codable, Sendable, Equatable, Identifiable {
         self.point = point
         self.toPoint = toPoint
         self.points = points
+        self.strokes = strokes
         self.label = label
         self.colorHex = colorHex
         self.ttlSeconds = ttlSeconds

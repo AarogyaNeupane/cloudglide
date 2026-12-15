@@ -531,6 +531,7 @@ public final class AnnotationOverlayController {
     private let panel: OverlayPanel
     private let canvas: AnnotationCanvasView
     private var clearTask: Task<Void, Never>?
+    private var activeAnnotationIDs: [String] = []
 
     public init() {
         let frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -558,6 +559,7 @@ public final class AnnotationOverlayController {
     public func clear() {
         clearTask?.cancel()
         clearTask = nil
+        activeAnnotationIDs.removeAll()
         canvas.ink.clearAnswer()
         canvas.ink.clearDrawing()
         canvas.hidePointerGuide()
@@ -589,33 +591,66 @@ public final class AnnotationOverlayController {
         let mapper = CoordinateMapper(primaryDisplayHeight: CGDisplayBounds(CGMainDisplayID()).height)
         let frame = mapper.cgRectToAppKitRect(display.cgBounds)
         present(on: CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height))
-        canvas.ink.clearDrawing()
+
+        let capped = Array(annotations.prefix(80))
+        if capped.isEmpty {
+            activeAnnotationIDs.removeAll()
+            canvas.ink.clearDrawing()
+            return
+        }
         guard imageSize.0 > 0, imageSize.1 > 0 else { return }
+
+        // Detect incremental streaming append (same prefix of annotation IDs on the same canvas):
+        // append ONLY the newly arrived strokes instead of clearing and restarting earlier strokes!
+        let incomingIDs = capped.map(\.id)
+        let isIncrementalAppend = !activeAnnotationIDs.isEmpty
+            && incomingIDs.count >= activeAnnotationIDs.count
+            && zip(activeAnnotationIDs, incomingIDs).allSatisfy(==)
+
+        let itemsToDraw: ArraySlice<ScreenAnnotation>
+        if isIncrementalAppend {
+            if incomingIDs.count == activeAnnotationIDs.count {
+                return
+            }
+            itemsToDraw = capped[activeAnnotationIDs.count...]
+        } else {
+            canvas.ink.clearDrawing()
+            itemsToDraw = capped[...]
+        }
+        activeAnnotationIDs = incomingIDs
+
         func localPoint(_ pixel: Point2D) -> CGPoint {
             let p = mapper.imagePixelToDisplayLocalAppKitPoint(pixel: pixel, imageWidth: imageSize.0,
                                                               imageHeight: imageSize.1, display: display)
             return CGPoint(x: p.x, y: p.y)
         }
-        let items = annotations.prefix(12)
-        for item in items {
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for item in itemsToDraw {
             let rect = item.rect.map {
                 let r = mapper.imageRectToDisplayLocalAppKitRect(rect: $0, imageWidth: imageSize.0,
                                                                 imageHeight: imageSize.1, display: display)
                 return CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
             }
+            let localPoints = item.points?.map(localPoint) ?? []
+            let localStrokes = item.strokes?.map { $0.map(localPoint) } ?? []
             canvas.ink.draw(item, rect: rect, point: item.point.map(localPoint), end: item.toPoint.map(localPoint),
-                            points: item.points?.map(localPoint) ?? [])
+                            points: localPoints, strokes: localStrokes)
         }
         canvas.ink.finishDrawing()
+        CATransaction.commit()
         guard canvas.ink.hasDrawing else { return }
-        SoundFeedback.shared.playAnnotation()
-        if let rawTTL = items.map(\.ttlSeconds).filter(\.isFinite).max(), rawTTL > 0 {
-            // Balance annotation duration: never vanish prematurely after the pencil finishes drawing,
-            // scale gently with multiple annotations/labels, and stay synchronized if an answer card appears.
-            let labelChars = items.compactMap(\.label).reduce(0) { $0 + $1.count }
-            let baseReadTime = 6.5 + Double(max(0, items.count - 1)) * 1.4 + Double(labelChars) / 28.0
+        if !isIncrementalAppend {
+            SoundFeedback.shared.playAnnotation()
+        }
+        if let rawTTL = capped.map(\.ttlSeconds).filter(\.isFinite).max(), rawTTL > 0 {
+            // Balance annotation duration from NOW so long multi-stroke drawings never vanish
+            // while the pencil is still sketching, and stay legible after the final stroke finishes.
+            let labelChars = capped.compactMap(\.label).reduce(0) { $0 + $1.count }
+            let baseReadTime = 6.5 + Double(max(0, min(6, capped.count - 1))) * 1.2 + Double(labelChars) / 28.0
             let balancedTTL = min(14.0, max(baseReadTime, rawTTL))
-            let lifetime = max(balancedTTL, canvas.ink.drawingDuration + 4.5)
+            let lifetime = max(balancedTTL, canvas.ink.remainingDrawingDuration + 5.0)
             scheduleDrawingClear(after: lifetime)
         }
     }
@@ -624,6 +659,7 @@ public final class AnnotationOverlayController {
         clearTask?.cancel()
         clearTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds), tolerance: .milliseconds(50)) } catch { return }
+            self?.activeAnnotationIDs.removeAll()
             self?.canvas.ink.clearDrawing()
         }
     }
