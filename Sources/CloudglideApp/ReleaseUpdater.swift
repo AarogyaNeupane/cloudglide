@@ -1,5 +1,6 @@
 import AppKit
 import CloudglideCore
+import CloudglideMacOS
 import CryptoKit
 
 @MainActor
@@ -145,7 +146,7 @@ final class ReleaseUpdater: NSObject {
                         throw ReleaseUpdate.Failure.install
                     }
                     try? FileManager.default.removeItem(at: backup.deletingLastPathComponent())
-                    NSApp.terminate(nil)
+                    terminateAfterRelaunch()
                 }
             } catch {
                 if manual {
