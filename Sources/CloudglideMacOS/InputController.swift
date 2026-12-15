@@ -443,7 +443,7 @@ public actor MacOSInputController: DesktopToolExecutor {
             await MainActor.run { source.close() }
             switch error {
             case .notPressed:
-                return failure("Could not pick up \(label): the drag source did not receive the press, so another window may cover it. Nothing was dropped.
+                return failure("Could not pick up \(label): the drag source did not receive the press, so another window may cover it. Nothing was dropped.")
             case .sessionDidNotStart:
                 return failure("Could not start dragging \(label). Nothing was dropped.")
             }
