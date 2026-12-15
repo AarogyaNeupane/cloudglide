@@ -137,10 +137,8 @@ public final class CloudglideViewModel: ObservableObject {
     public var onCursorChatBubble: ((String) -> Void)?
     public var onExpandStateChanged: ((Bool) -> Void)?
     public var onIslandPositionPresetChanged: ((IslandPositionPreset) -> Void)?
-    public var onIslandDragBegan: (() -> Void)?
-    public var onIslandDragChanged: ((CGSize) -> Void)?
-    public var onIslandDragEnded: (() -> Void)?
     public var onCenterIslandRequested: (() -> Void)?
+    public var onHideIslandRequested: (() -> Void)?
 
     private var toastDismissTask: Task<Void, Never>?
 
@@ -256,6 +254,14 @@ public final class CloudglideViewModel: ObservableObject {
     public func centerIsland() {
         setIslandPosition(.bottomCenter)
         onCenterIslandRequested?()
+    }
+
+    public func hideToBackground() {
+        stopOrPause()
+        clearConsentState()
+        hovered = false
+        isExpanded = false
+        onHideIslandRequested?()
     }
 
     public var activeAgentDisplayName: String {

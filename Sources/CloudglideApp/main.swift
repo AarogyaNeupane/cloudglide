@@ -660,7 +660,7 @@ struct CloudglideCLI {
 // MARK: - AppDelegate & Helpers
 
 @MainActor
-final class CloudglideAppDelegate: NSObject, NSApplicationDelegate {
+final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let vm: CloudglideViewModel
     private var islandController: FloatingIslandWindowController?
     private var overlayController: AnnotationOverlayController?
@@ -728,17 +728,22 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var toggleIslandMenuItem: NSMenuItem?
+
     private func setupStatusBarMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = IslandMark.menuIcon
         let menu = NSMenu()
+        menu.delegate = self
         menu.addItem(NSMenuItem(title: "Talk" + (vm.voiceShortcut.map { "   " + $0 } ?? ""), action: #selector(toggleMic), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Type", action: #selector(openComposer), keyEquivalent: "j"))
         menu.items.last?.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem(title: "Center Island", action: #selector(centerIsland), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Show or Hide", action: #selector(toggleIsland), keyEquivalent: "g"))
+        let visibilityItem = NSMenuItem(title: "Hide Island", action: #selector(toggleIsland), keyEquivalent: "g")
+        menu.addItem(visibilityItem)
+        self.toggleIslandMenuItem = visibilityItem
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Cloudglide", action: #selector(quitApp), keyEquivalent: "q"))
         for mi in menu.items { mi.target = self }
@@ -746,13 +751,17 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate {
         self.statusItem = item
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        let visible = islandController?.panel.isVisible ?? false
+        toggleIslandMenuItem?.title = visible ? "Hide Island" : "Show Island"
+    }
+
     @objc private func toggleIsland() {
         guard let panel = islandController?.panel else { return }
         if panel.isVisible {
-            vm.stopOrPause()
-            panel.orderOut(nil)
+            vm.hideToBackground()
         } else {
-            panel.orderFrontRegardless()
+            islandController?.show()
         }
     }
 
@@ -771,6 +780,11 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate {
         vm.centerIsland()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        islandController?.show()
+        return true
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         hotkeyManager.unregister()
         Task {
@@ -781,6 +795,7 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleMic() {
+        islandController?.show()
         vm.toggleVoiceListening()
     }
 

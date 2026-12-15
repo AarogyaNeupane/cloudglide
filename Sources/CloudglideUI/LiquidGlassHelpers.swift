@@ -103,9 +103,12 @@ public struct IslandMark: View {
 
 struct IslandSurface: View {
     let radius: CGFloat
+    let awake: Bool
     @Environment(\.accessibilityReduceTransparency) var opaque
+    @Environment(\.colorSchemeContrast) private var contrast
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let highContrast = contrast == .increased
         ZStack {
             if #available(macOS 26, *), !opaque {
                 Color.clear.glassEffect(.regular, in: shape)
@@ -114,7 +117,16 @@ struct IslandSurface: View {
             }
             shape.fill(Color(white: 0.068).opacity(opaque ? 1 : 0.79))
                 .shadow(color: .black.opacity(0.16), radius: 3, y: 1)
-            shape.strokeBorder(.white.opacity(0.14), lineWidth: 0.65)
+            if highContrast {
+                shape.strokeBorder(.white.opacity(0.72), lineWidth: 1)
+            } else {
+                shape.strokeBorder(
+                    LinearGradient(colors: [.white.opacity(0.36), .white.opacity(0.12), .white.opacity(0.21)],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 0.75
+                )
+                .opacity(awake ? 1 : 0.68)
+            }
         }
         .allowsHitTesting(false)
     }
