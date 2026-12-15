@@ -800,7 +800,7 @@ public actor TurnEngine {
                     }
                     if !outcome.succeeded {
                         await desktop.releaseAllHeldInputs()
-                        if [.openApp, .focusApp, .move, .scroll].contains(action.kind), step + 1 < config.maxStepsPerTurn {
+                        if [.openApp, .focusApp, .move, .scroll].contains(action.kind) || outcome.safeToReplan, step + 1 < config.maxStepsPerTurn {
                             needsReplanAfterAction = true
                             break
                         }
@@ -1111,7 +1111,8 @@ public actor TurnEngine {
                     await desktop.releaseAllHeldInputs()
                     // For openApp/focusApp and safe non-mutating move/scroll failures, let the model see the exact error and recover
                     // instead of hard-aborting; clicks and mutating inputs still fail-stop immediately to prevent duplicate clicks.
-                    if [.openApp, .focusApp, .move, .scroll].contains(action.kind), step + 1 < config.maxStepsPerTurn {
+                    // An executor marks other failures safeToReplan only when it knows nothing changed (for example a refused file drop).
+                    if [.openApp, .focusApp, .move, .scroll].contains(action.kind) || outcome.safeToReplan, step + 1 < config.maxStepsPerTurn {
                         needsReplanAfterAction = true
                         break
                     }
@@ -1404,8 +1405,8 @@ public actor TurnEngine {
                 self.toY = (action.toY ?? lastPt?.y).map { Int($0.rounded()) }
                 self.deltaX = strokes.isEmpty ? nil : strokes.count
                 self.deltaY = strokes.isEmpty ? nil : strokes.reduce(0) { $0 + $1.count }
-                if let paths = action.filePaths, !paths.isEmpty {
-                    self.text = "files:" + paths.joined(separator: "\n")
+                if action.isFileDrop {
+                    self.text = "files:" + FileDrop.canonicalPaths(action.filePaths ?? []).joined(separator: "\n")
                 } else if strokes.count > 1 || (strokes.first?.count ?? 0) > 2 {
                     self.text = strokes.map { stroke in
                         let mid = stroke[stroke.count / 2]

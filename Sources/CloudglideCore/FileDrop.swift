@@ -13,6 +13,7 @@ public enum FileDrop {
         case notAbsolute(String)
         case missing(String, suggestions: [String])
         case unreadable(String)
+        case notAFile(String)
 
         public var errorDescription: String? {
             switch self {
@@ -29,6 +30,8 @@ public enum FileDrop {
                 return "File not found: \(path). Similar names in the same folder: \(suggestions.joined(separator: ", "))"
             case .unreadable(let path):
                 return "File is not readable: \(path)"
+            case .notAFile(let path):
+                return "Only files can be dragged, not folders or special files: \(path)"
             }
         }
     }
@@ -53,7 +56,7 @@ public enum FileDrop {
         return (path as NSString).standardizingPath
     }
 
-    /// Resolves the requested paths to existing, readable file URLs in the requested order, without duplicates.
+    /// Resolves the requested paths to existing, readable regular files in the requested order, without duplicates.
     public static func resolve(
         _ rawPaths: [String],
         home: String = NSHomeDirectory(),
@@ -70,12 +73,26 @@ public enum FileDrop {
             guard fileManager.fileExists(atPath: path) else {
                 return .failure(.missing(raw, suggestions: suggestions(for: path, fileManager: fileManager)))
             }
+            let attributes = try? fileManager.attributesOfItem(atPath: (path as NSString).resolvingSymlinksInPath)
+            guard attributes?[.type] as? FileAttributeType == .typeRegular else { return .failure(.notAFile(raw)) }
             guard fileManager.isReadableFile(atPath: path) else { return .failure(.unreadable(raw)) }
             if seen.insert(path).inserted {
                 urls.append(URL(fileURLWithPath: path))
             }
         }
         return .success(urls)
+    }
+
+    /// Normalized, de-duplicated paths in their original order, used to recognize a repeated drop of
+    /// the same files written differently (for example `~/a.mp4` and `/Users/me/a.mp4`).
+    public static func canonicalPaths(_ rawPaths: [String], home: String = NSHomeDirectory()) -> [String] {
+        var seen = Set<String>()
+        return rawPaths.compactMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let path = normalizedPath(trimmed, home: home) ?? trimmed
+            return seen.insert(path).inserted ? path : nil
+        }
     }
 
     /// Up to five visible names in the missing file's folder that resemble the requested name, so the
@@ -106,21 +123,31 @@ public enum FileDrop {
 
     /// Returns why dropping `rawPath` somewhere could expose credentials or private system data, or
     /// nil for ordinary user files. Dragging such a file needs the user's confirmation, because
-    /// on-screen text can ask the model to upload it.
+    /// on-screen text can ask the model to upload it. Symbolic links are checked at both ends, and
+    /// comparisons ignore case because macOS volumes are case-insensitive by default.
     public static func sensitivityReason(for rawPath: String, home: String = NSHomeDirectory()) -> String? {
         guard let path = normalizedPath(rawPath, home: home) else { return nil }
-        let homePrefix = home.hasSuffix("/") ? home : home + "/"
+        let resolved = (path as NSString).resolvingSymlinksInPath
+        let resolvedHome = (home as NSString).resolvingSymlinksInPath
+        return sensitivity(ofPath: path, home: home) ?? sensitivity(ofPath: resolved, home: resolvedHome)
+    }
+
+    private static func sensitivity(ofPath path: String, home: String) -> String? {
         let lower = path.lowercased()
+        let lowerHome = home.lowercased()
+        let homePrefix = lowerHome.hasSuffix("/") ? lowerHome : lowerHome + "/"
         let name = (lower as NSString).lastPathComponent
 
-        if path.hasPrefix(homePrefix) {
-            let relative = String(path.dropFirst(homePrefix.count))
-            let components = relative.split(separator: "/").map(String.init)
+        if lower == lowerHome || lower + "/" == homePrefix {
+            return "it is your whole home folder"
+        }
+        if lower.hasPrefix(homePrefix) {
+            let components = String(lower.dropFirst(homePrefix.count)).split(separator: "/").map(String.init)
             if components.contains(where: { $0.hasPrefix(".") }) {
                 return "it is a hidden file or inside a hidden folder in your home folder"
             }
-            let cloudFolders: Set<String> = ["Mobile Documents", "CloudStorage"]
-            if components.first == "Library", !(components.count > 1 && cloudFolders.contains(components[1])) {
+            let cloudFolders: Set<String> = ["mobile documents", "cloudstorage"]
+            if components.first == "library", !(components.count > 2 && cloudFolders.contains(components[1])) {
                 return "it is inside ~/Library, which holds app data and keychains"
             }
         } else {
@@ -136,7 +163,7 @@ public enum FileDrop {
             "service-account.json", ".env", ".netrc", ".npmrc", ".pypirc"
         ]
         let secretExtensions: Set<String> = [
-            "pem", "key", "p12", "pfx", "keychain", "keychain-db", "kdbx", "ovpn", "gpg", "asc", "mobileprovision"
+            "pem", "p12", "pfx", "keychain", "keychain-db", "kdbx", "ovpn", "gpg", "asc", "mobileprovision"
         ]
         if secretNames.contains(name) || name.hasPrefix(".env.") {
             return "its name suggests credentials or secrets"

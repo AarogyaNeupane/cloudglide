@@ -87,6 +87,7 @@ func value(after flag: String, in args: [String]) -> String? {
     return args[i + 1]
 }
 
+@MainActor
 func run() async throws -> [String: Any] {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let command = args.first, ["files", "finder"].contains(command),

@@ -99,7 +99,7 @@ public enum DragGesturePlanner {
         let distance = hypot(dx, dy)
         let direction = distance >= 1 ? Point2D(x: dx / distance, y: dy / distance) : Point2D(x: 1, y: 0)
         // On short drags (sliders, small nudges) keep the lift well inside the path so it never overshoots.
-        let liftLimit = distance >= 1 ? distance * 0.4 : (timing.liftOffsets.last ?? 0)
+        let liftLimit = distance * 0.4
 
         var liftEnd = start
         let offsets = timing.liftOffsets.map { min($0, liftLimit) }

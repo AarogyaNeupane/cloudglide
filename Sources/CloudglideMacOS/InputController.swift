@@ -30,6 +30,9 @@ public actor MacOSInputController: DesktopToolExecutor {
 
     private let ledger = InputStateLedger()
     private let eventSource: CGEventSource?
+    /// The drag source of a file drop in progress. An interrupted drop is cancelled with Escape
+    /// before the button is released, so the release cannot complete it.
+    private var activeFileDragSource: FileDragSource?
 
     public init() {
         let src = CGEventSource(stateID: .privateState)
@@ -100,6 +103,17 @@ public actor MacOSInputController: DesktopToolExecutor {
         guard !plan.isEmpty else { return }
 
         let releasePos = position ?? CGEvent(source: nil)?.location ?? .zero
+        if let source = activeFileDragSource, !plan.mouseButtonsToRelease.isEmpty,
+           await MainActor.run(body: { source.phase == .dragging }) {
+            for keyDown in [true, false] {
+                if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: 53, keyDown: keyDown) {
+                    ev.flags = []
+                    ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
         for btn in plan.mouseButtonsToRelease {
             let upType: CGEventType = btn == "right" ? .rightMouseUp : .leftMouseUp
             let cgBtn: CGMouseButton = btn == "right" ? .right : .left
@@ -332,13 +346,14 @@ public actor MacOSInputController: DesktopToolExecutor {
     // MARK: - Drag and Drop
 
     private enum DragPickupError: Error {
+        case sourceNotVisible
         case notPressed
         case sessionDidNotStart
     }
 
-    /// Posts a planned press-drag-release gesture. `awaitPickup` runs after the lift moves, before
-    /// travel, and may throw to abort; the button is always released on any error or cancellation.
-    private func performDragGesture(_ steps: [DragGestureStep], awaitPickup: (() async throws -> Void)? = nil) async throws {
+    /// Posts a planned press-drag-release gesture. `checkpoint` runs after the last step of each phase
+    /// and may throw to abort; the button is always released on any error or cancellation.
+    private func performDragGesture(_ steps: [DragGestureStep], checkpoint: ((DragGesturePhase) async throws -> Void)? = nil) async throws {
         var lastPoint: CGPoint?
         var pressed = false
         do {
@@ -369,8 +384,8 @@ public actor MacOSInputController: DesktopToolExecutor {
                 if step.pauseAfterMs > 0 {
                     try await Task.sleep(nanoseconds: UInt64(step.pauseAfterMs * 1_000_000))
                 }
-                if let awaitPickup, step.phase == .lift, index + 1 < steps.count, steps[index + 1].phase != .lift {
-                    try await awaitPickup()
+                if let checkpoint, index + 1 < steps.count, steps[index + 1].phase != step.phase {
+                    try await checkpoint(step.phase)
                 }
             }
         } catch {
@@ -398,8 +413,8 @@ public actor MacOSInputController: DesktopToolExecutor {
 
     /// Drops files from known paths onto `toX`/`toY` with Cloudglide as the drag source.
     private func executeFileDrop(_ action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper, startedAtMs t0: Double) async throws -> ActionOutcome {
-        func failure(_ detail: String) -> ActionOutcome {
-            ActionOutcome(actionID: action.id, kind: .drag, succeeded: false, detail: detail, durationMs: MonotonicClock.nowMs() - t0)
+        func failure(_ detail: String, nothingDropped: Bool = true) -> ActionOutcome {
+            ActionOutcome(actionID: action.id, kind: .drag, succeeded: false, detail: detail, durationMs: MonotonicClock.nowMs() - t0, safeToReplan: nothingDropped)
         }
 
         let urls: [URL]
@@ -423,27 +438,39 @@ public actor MacOSInputController: DesktopToolExecutor {
         let label = names.count == 1 ? names[0] : "\(names.count) files (\(names.prefix(3).joined(separator: ", "))\(names.count > 3 ? ", ..." : ""))"
         let source = await MainActor.run { FileDragSource(fileURLs: urls, center: start) }
         await MainActor.run { source.show() }
+        activeFileDragSource = source
+        defer { activeFileDragSource = nil }
 
         do {
-            try await waitForWindowOnScreen(source)
+            guard try await waitForWindowOnScreen(source, at: start) else { throw DragPickupError.sourceNotVisible }
             let steps = DragGesturePlanner.plan(from: Point2D(x: start.x, y: start.y), to: Point2D(x: target.x, y: target.y), bounds: bounds)
-            try await performDragGesture(steps, awaitPickup: {
-                let deadline = MonotonicClock.nowMs() + 900
-                while true {
-                    let phase = await MainActor.run { source.phase }
-                    if phase == .dragging { return }
-                    if case .ended = phase { return }
-                    if MonotonicClock.nowMs() > deadline {
-                        throw phase == .idle ? DragPickupError.notPressed : DragPickupError.sessionDidNotStart
+            try await performDragGesture(steps, checkpoint: { phase in
+                switch phase {
+                case .press:
+                    // The press must have reached the drag source before anything moves with the button down.
+                    guard try await Self.poll(timeoutMs: 250, { await MainActor.run { source.phase != .idle } }) else {
+                        throw DragPickupError.notPressed
                     }
-                    try await Task.sleep(nanoseconds: 10_000_000)
+                case .lift:
+                    let started = try await Self.poll(timeoutMs: 900) {
+                        await MainActor.run {
+                            if case .idle = source.phase { return false }
+                            if case .pressed = source.phase { return false }
+                            return true
+                        }
+                    }
+                    guard started else { throw DragPickupError.sessionDidNotStart }
+                default:
+                    break
                 }
             })
         } catch let error as DragPickupError {
             await MainActor.run { source.close() }
             switch error {
+            case .sourceNotVisible:
+                return failure("Could not pick up \(label): another window covers the spot where Cloudglide shows the file. Nothing was pressed or dropped.")
             case .notPressed:
-                return failure("Could not pick up \(label): the drag source did not receive the press, so another window may cover it. Nothing was dropped.")
+                return failure("Could not pick up \(label): the press did not reach Cloudglide's drag source. Nothing was dropped.")
             case .sessionDidNotStart:
                 return failure("Could not start dragging \(label). Nothing was dropped.")
             }
@@ -466,7 +493,7 @@ public actor MacOSInputController: DesktopToolExecutor {
 
         let at = "(\(Int(target.x)),\(Int(target.y)))"
         guard let operation else {
-            return failure("Dropped \(label) at \(at), but the drop did not finish. Check the screen before retrying.")
+            return failure("Dropped \(label) at \(at), but the drop did not finish. Check the screen before retrying.", nothingDropped: false)
         }
         if operation.isEmpty {
             return failure("The target at \(at) rejected \(label); nothing was uploaded. Make sure the drop zone is visible (open the upload dialog first) or use the site's file picker.")
@@ -488,8 +515,14 @@ public actor MacOSInputController: DesktopToolExecutor {
     private func openedDroppedFileInstead(at point: CGPoint, titleBefore: String?, names: [String]) async throws -> String? {
         let deadline = MonotonicClock.nowMs() + 800
         repeat {
-            if let title = Self.windowTitle(at: point), title != titleBefore,
-               let name = names.first(where: { title.localizedCaseInsensitiveContains($0) }) {
+            // Prefer the web area's URL: a browser that opened the file shows a file:// URL for it.
+            // Fall back to the window title, which browsers set to the file's name.
+            if let url = Self.webAreaURL(at: point) {
+                if url.isFileURL, let name = names.first(where: { $0 == url.lastPathComponent }) {
+                    return name
+                }
+            } else if let title = Self.windowTitle(at: point), title != titleBefore,
+                      let name = names.first(where: { title.hasPrefix($0) }) {
                 return name
             }
             try await Task.sleep(nanoseconds: 100_000_000)
@@ -500,7 +533,6 @@ public actor MacOSInputController: DesktopToolExecutor {
     /// True when the app that owns the window under `point` is registered to open https URLs.
     private static func isWebBrowserWindow(at point: CGPoint) -> Bool {
         let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, 0.25)
         var hitRef: AXUIElement?
         var pid: pid_t = 0
         guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef) == .success,
@@ -510,10 +542,34 @@ public actor MacOSInputController: DesktopToolExecutor {
         return NSWorkspace.shared.urlsForApplications(toOpen: probe).contains { $0.standardizedFileURL == bundleURL }
     }
 
+    /// URL of the web page under a CoreGraphics global point, from the nearest AXWebArea ancestor.
+    private static func webAreaURL(at point: CGPoint) -> URL? {
+        let systemWide = AXUIElementCreateSystemWide()
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef) == .success,
+              var element = hitRef else { return nil }
+        for _ in 0..<40 {
+            AXUIElementSetMessagingTimeout(element, 0.25)
+            var roleRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
+            if (roleRef as? String) == "AXWebArea" {
+                var urlRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRef) == .success else { return nil }
+                if let url = urlRef as? URL { return url }
+                if let text = urlRef as? String { return URL(string: text) }
+                return nil
+            }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parentRef, CFGetTypeID(parentRef) == AXUIElementGetTypeID() else { return nil }
+            element = parentRef as! AXUIElement
+        }
+        return nil
+    }
+
     /// Title of the window under a CoreGraphics global point, read through Accessibility.
     private static func windowTitle(at point: CGPoint) -> String? {
         let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, 0.25)
         var hitRef: AXUIElement?
         guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef) == .success,
               let hit = hitRef else { return nil }
@@ -533,18 +589,39 @@ public actor MacOSInputController: DesktopToolExecutor {
         return titleRef as? String
     }
 
-    /// Waits until the window server lists the drag source window, so the press lands on it.
-    private func waitForWindowOnScreen(_ source: FileDragSource) async throws {
+    /// Waits until the drag source window is the frontmost window under `point` that belongs to another
+    /// process or to the source itself, so the synthetic press lands on it. Returns false on timeout.
+    private func waitForWindowOnScreen(_ source: FileDragSource, at point: CGPoint) async throws -> Bool {
         let windowNumber = await MainActor.run { source.windowNumber }
-        let deadline = MonotonicClock.nowMs() + 500
+        let ownPID = Int(getpid())
+        let deadline = MonotonicClock.nowMs() + 600
         while MonotonicClock.nowMs() < deadline {
             try Task.checkCancellation()
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-            if list.contains(where: { ($0[kCGWindowNumber as String] as? Int) == windowNumber }) {
+            // The list is ordered front to back. Cloudglide's own overlays ignore mouse events, so skip them.
+            let front = list.first { info in
+                guard let boundsInfo = info[kCGWindowBounds as String] as? NSDictionary,
+                      let bounds = CGRect(dictionaryRepresentation: boundsInfo as CFDictionary), bounds.contains(point) else { return false }
+                let number = info[kCGWindowNumber as String] as? Int
+                let owner = info[kCGWindowOwnerPID as String] as? Int
+                let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
+                return number == windowNumber || (owner != ownPID && alpha > 0.01)
+            }
+            if (front?[kCGWindowNumber as String] as? Int) == windowNumber {
                 try await Task.sleep(nanoseconds: 30_000_000)
-                return
+                return true
             }
             try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return false
+    }
+
+    private static func poll(timeoutMs: Double, _ condition: () async -> Bool) async throws -> Bool {
+        let deadline = MonotonicClock.nowMs() + timeoutMs
+        while true {
+            if await condition() { return true }
+            if MonotonicClock.nowMs() > deadline { return false }
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
     }
 

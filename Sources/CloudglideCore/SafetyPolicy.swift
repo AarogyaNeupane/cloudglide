@@ -114,7 +114,8 @@ public struct SafetyPolicy: Sendable {
             if action.isFileDrop {
                 for path in action.filePaths ?? [] {
                     if let why = FileDrop.sensitivityReason(for: path) {
-                        return SafetyAssessment(tier: .consequential, reason: "Dropping \(path) could share private data: \(why).")
+                        let destination = targetApp.isEmpty ? "" : " into \(targetApp)"
+                        return SafetyAssessment(tier: .consequential, reason: "Dropping \(path)\(destination) could share private data: \(why).")
                     }
                 }
             }

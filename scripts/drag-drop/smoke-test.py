@@ -105,12 +105,20 @@ def main():
         received = {f['name']: f['sha256'] for d in drops for f in d.get('files', [])}
         counts = (drops[-1] if drops else next((e for e in reversed(events) if 'counts' in e), {})).get('counts', {})
         navigated = any(e['event'] == 'leave' for e in events) and not drops
+        try:
+            outcome = json.loads(probe.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            outcome = {}
+        reported = outcome.get('succeeded')  # None for --legacy, which has no outcome
+        ready = any(e['event'] == 'ready' for e in events)
+        file_count = sum(len(d.get('files', [])) for d in drops)
         if args.mode == 'reject':
             # The page must receive nothing, and Cloudglide must report the drop as failed whether the
             # browser refused it or opened the file itself.
-            ok = probe.returncode == 0 and not drops and '"succeeded":false' in probe.stdout
+            ok = probe.returncode == 0 and ready and not drops and reported is False
         else:
-            ok = probe.returncode == 0 and received == expected
+            ok = (probe.returncode == 0 and ready and len(drops) == 1 and file_count == len(expected)
+                  and received == expected and reported is not False)
         print(json.dumps({
             'browser': args.browser, 'scenario': args.scenario, 'mode': args.mode, 'legacy': args.legacy,
             'run': run_id, 'passed': ok, 'drops': len(drops), 'files_match': received == expected,

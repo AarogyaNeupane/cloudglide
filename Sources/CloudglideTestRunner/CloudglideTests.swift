@@ -210,6 +210,7 @@ actor ControllableDesktopExecutor: DesktopToolExecutor {
     enum Behavior: Sendable {
         case succeed
         case returnFailure(String)
+        case returnReplannableFailure(String)
         case throwError(String)
     }
 
@@ -231,6 +232,8 @@ actor ControllableDesktopExecutor: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "Executed \(action.kind.rawValue)", durationMs: 2.0)
         case .returnFailure(let detail):
             return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: detail, durationMs: 2.0)
+        case .returnReplannableFailure(let detail):
+            return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: detail, durationMs: 2.0, safeToReplan: true)
         case .throwError(let message):
             throw ScriptedTestError.actionFailed(message)
         }
