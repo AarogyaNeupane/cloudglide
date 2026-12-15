@@ -1,0 +1,484 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import ApplicationServices
+import CloudglideCore
+
+public enum InputControlError: Error, LocalizedError, Sendable {
+    case accessibilityDenied
+    case invalidParameters(String)
+    case appLaunchFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .accessibilityDenied:
+            return "Accessibility permission is required to control mouse and keyboard. Enable Cloudglide in System Settings > Privacy & Security > Accessibility."
+        case .invalidParameters(let msg):
+            return "Invalid action parameters: \(msg)"
+        case .appLaunchFailed(let app):
+            return "Could not open or focus application: \(app)"
+        }
+    }
+}
+
+/// Real macOS mouse, keyboard, and application controller using CoreGraphics CGEvent synthesis.
+/// Every synthetic event is tagged with `syntheticEventMarker` so PhysicalInputMonitor can distinguish
+/// Cloudglide's actions from real human mouse/keyboard input.
+public actor MacOSInputController: DesktopToolExecutor {
+    /// "CGLD" in ASCII hex, stamped on kCGEventSourceUserData.
+    public static let syntheticEventMarker: Int64 = 0x43474C44
+
+    private let ledger = InputStateLedger()
+    private let eventSource: CGEventSource?
+
+    public init() {
+        let src = CGEventSource(stateID: .privateState)
+        src?.userData = Self.syntheticEventMarker
+        self.eventSource = src
+    }
+
+    public func execute(action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> ActionOutcome {
+        try Task.checkCancellation()
+        let t0 = MonotonicClock.nowMs()
+
+        switch action.kind {
+        case .wait:
+            let ms = UInt64(max(10, min(action.durationMs ?? 250, 5_000)))
+            try await Task.sleep(nanoseconds: ms * 1_000_000)
+            return ActionOutcome(actionID: action.id, kind: .wait, succeeded: true, detail: "Waited \(ms) ms", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .openApp:
+            guard let name = action.appName, !name.isEmpty else {
+                throw InputControlError.invalidParameters("openApp requires appName")
+            }
+            if let url = URL(string: name),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" || scheme == "x-apple.systempreferences" {
+                let opened = await MainActor.run { NSWorkspace.shared.open(url) }
+                guard opened else { throw InputControlError.appLaunchFailed(name) }
+                try await Task.sleep(nanoseconds: 350_000_000)
+                return ActionOutcome(actionID: action.id, kind: .openApp, succeeded: true, detail: "Opened URL \(name)", durationMs: MonotonicClock.nowMs() - t0)
+            }
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "spotlight" {
+                try await pressKeyChord(key: "space", modifiers: ["cmd"])
+                try await Task.sleep(nanoseconds: 200_000_000)
+                return ActionOutcome(actionID: action.id, kind: .openApp, succeeded: true, detail: "Opened Spotlight", durationMs: MonotonicClock.nowMs() - t0)
+            }
+            try await openApplication(named: name)
+            return ActionOutcome(actionID: action.id, kind: .openApp, succeeded: true, detail: "Opened \(name)", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .focusApp:
+            guard let name = action.appName, !name.isEmpty else {
+                throw InputControlError.invalidParameters("focusApp requires appName")
+            }
+            try await openApplication(named: name)
+            return ActionOutcome(actionID: action.id, kind: .focusApp, succeeded: true, detail: "Focused \(name)", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .click, .doubleClick, .rightClick, .move, .drag, .scroll, .typeText, .pressKey:
+            guard AXIsProcessTrusted() else {
+                throw InputControlError.accessibilityDenied
+            }
+            return try await executeCGAction(action, frame: frame, mapper: mapper, startedAtMs: t0)
+
+        case .systemNotify:
+            let message = action.text ?? action.reason
+            let title = action.appName ?? "Cloudglide"
+            sendSystemNotification(title: title, message: message)
+            return ActionOutcome(actionID: action.id, kind: .systemNotify, succeeded: true, detail: "Sent macOS system notification: \(message)", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .annotate, .clearAnnotations, .finish:
+            return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "Handled by coordinator", durationMs: MonotonicClock.nowMs() - t0)
+        }
+    }
+
+    public func releaseAllHeldInputs() async {
+        await releaseAllHeldInputs(at: nil)
+    }
+
+    private func releaseAllHeldInputs(at position: CGPoint?) async {
+        let plan = await ledger.drainReleasePlan()
+        guard !plan.isEmpty else { return }
+
+        let releasePos = position ?? CGEvent(source: nil)?.location ?? .zero
+        for btn in plan.mouseButtonsToRelease {
+            let upType: CGEventType = btn == "right" ? .rightMouseUp : .leftMouseUp
+            let cgBtn: CGMouseButton = btn == "right" ? .right : .left
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: releasePos, mouseButton: cgBtn) {
+                ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        for key in plan.keysToRelease {
+            if let code = Self.keyCode(for: key),
+               let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) {
+                ev.flags = []
+                ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        for mod in plan.modifiersToRelease {
+            if let code = Self.modifierKeyCode(for: mod),
+               let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) {
+                ev.flags = []
+                ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    // MARK: - CoreGraphics Action Execution
+
+    private func executeCGAction(_ action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper, startedAtMs t0: Double) async throws -> ActionOutcome {
+        switch action.kind {
+        case .move:
+            let pt = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            postMouse(type: .mouseMoved, at: pt, button: .left)
+            return ActionOutcome(actionID: action.id, kind: .move, succeeded: true, detail: "Moved pointer to (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .click:
+            let pt = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            try await performClick(at: pt, button: .left, clicks: 1)
+            return ActionOutcome(actionID: action.id, kind: .click, succeeded: true, detail: "Clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .doubleClick:
+            let pt = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            try await performClick(at: pt, button: .left, clicks: 2)
+            return ActionOutcome(actionID: action.id, kind: .doubleClick, succeeded: true, detail: "Double-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .rightClick:
+            let pt = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            try await performClick(at: pt, button: .right, clicks: 1)
+            return ActionOutcome(actionID: action.id, kind: .rightClick, succeeded: true, detail: "Right-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .drag:
+            let start = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+            let end = try resolvePoint(x: action.toX, y: action.toY, frame: frame, mapper: mapper)
+            try Task.checkCancellation()
+            postMouse(type: .mouseMoved, at: start, button: .left)
+            try await Task.sleep(nanoseconds: 18_000_000)
+            try Task.checkCancellation()
+            await ledger.markMouseDown("left")
+            if Task.isCancelled {
+                await ledger.markMouseUp("left")
+                throw CancellationError()
+            }
+            var lastPoint = start
+            postMouse(type: .leftMouseDown, at: start, button: .left)
+            do {
+                let steps = 12
+                for i in 1...steps {
+                    try Task.checkCancellation()
+                    let frac = Double(i) / Double(steps)
+                    let cur = CGPoint(x: start.x + (end.x - start.x) * frac, y: start.y + (end.y - start.y) * frac)
+                    lastPoint = cur
+                    postMouse(type: .leftMouseDragged, at: cur, button: .left)
+                    try await Task.sleep(nanoseconds: 14_000_000)
+                }
+            } catch {
+                await releaseAllHeldInputs(at: lastPoint)
+                throw error
+            }
+            if await ledger.hasHeldInputs() {
+                postMouse(type: .leftMouseUp, at: end, button: .left)
+                await ledger.markMouseUp("left")
+            }
+            return ActionOutcome(actionID: action.id, kind: .drag, succeeded: true, detail: "Dragged (\(Int(start.x)),\(Int(start.y))) -> (\(Int(end.x)),\(Int(end.y)))", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .scroll:
+            if let x = action.x, let y = action.y {
+                let pt = try resolvePoint(x: x, y: y, frame: frame, mapper: mapper)
+                postMouse(type: .mouseMoved, at: pt, button: .left)
+            }
+            let totalDY = Int32(action.deltaY ?? -360)
+            let totalDX = Int32(action.deltaX ?? 0)
+            let steps = max(1, min(8, Int(max(abs(totalDY), abs(totalDX)) / 60)))
+            let stepDY = totalDY / Int32(steps)
+            let stepDX = totalDX / Int32(steps)
+            for i in 0..<steps {
+                try Task.checkCancellation()
+                let dy = (i == steps - 1) ? (totalDY - stepDY * Int32(steps - 1)) : stepDY
+                let dx = (i == steps - 1) ? (totalDX - stepDX * Int32(steps - 1)) : stepDX
+                if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+                    ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+                    ev.post(tap: .cghidEventTap)
+                }
+                if i + 1 < steps {
+                    try await Task.sleep(nanoseconds: 16_000_000)
+                }
+            }
+            return ActionOutcome(actionID: action.id, kind: .scroll, succeeded: true, detail: "Scrolled dx=\(totalDX) dy=\(totalDY)", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .typeText:
+            guard let text = action.text, !text.isEmpty else {
+                throw InputControlError.invalidParameters("typeText requires non-empty text")
+            }
+            try await typeUnicodeString(text)
+            return ActionOutcome(actionID: action.id, kind: .typeText, succeeded: true, detail: "Typed \(text.count) chars", durationMs: MonotonicClock.nowMs() - t0)
+
+        case .pressKey:
+            guard let key = action.key, !key.isEmpty else {
+                throw InputControlError.invalidParameters("pressKey requires key")
+            }
+            try await pressKeyChord(key: key, modifiers: action.modifiers ?? [])
+            let modStr = (action.modifiers ?? []).isEmpty ? "" : (action.modifiers ?? []).joined(separator: "+") + "+"
+            return ActionOutcome(actionID: action.id, kind: .pressKey, succeeded: true, detail: "Pressed \(modStr)\(key)", durationMs: MonotonicClock.nowMs() - t0)
+
+        default:
+            return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "No-op", durationMs: MonotonicClock.nowMs() - t0)
+        }
+    }
+
+    private func resolvePoint(x: Double?, y: Double?, frame: ScreenFrame, mapper: CoordinateMapper) throws -> CGPoint {
+        guard let x, let y else {
+            throw InputControlError.invalidParameters("Missing x/y coordinates")
+        }
+        let mapped = mapper.imagePixelToCGScreenPoint(
+            pixel: Point2D(x: x, y: y),
+            imageWidth: frame.imageWidth,
+            imageHeight: frame.imageHeight,
+            display: frame.display
+        )
+        return CGPoint(x: mapped.x, y: mapped.y)
+    }
+
+    private func performClick(at point: CGPoint, button: CGMouseButton, clicks: Int) async throws {
+        let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
+        let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
+        let btnName = button == .right ? "right" : "left"
+
+        try Task.checkCancellation()
+        postMouse(type: .mouseMoved, at: point, button: button)
+        try await Task.sleep(nanoseconds: 22_000_000)
+
+        for c in 1...clicks {
+            try Task.checkCancellation()
+            await ledger.markMouseDown(btnName)
+            if Task.isCancelled {
+                await ledger.markMouseUp(btnName)
+                throw CancellationError()
+            }
+            postMouse(type: downType, at: point, button: button, clickCount: c)
+            do {
+                try await Task.sleep(nanoseconds: 34_000_000)
+            } catch {
+                await releaseAllHeldInputs(at: point)
+                throw error
+            }
+            if await ledger.hasHeldInputs() {
+                postMouse(type: upType, at: point, button: button, clickCount: c)
+                await ledger.markMouseUp(btnName)
+            }
+            if c < clicks {
+                try await Task.sleep(nanoseconds: 35_000_000)
+            }
+        }
+        if button == .left && clicks == 1 {
+            try await Task.sleep(nanoseconds: 40_000_000)
+            _ = AccessibilityService.assistNativeMenuOrPopupIfClosed(at: point)
+        }
+    }
+
+    private func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickCount: Int = 1) {
+        guard let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
+            return
+        }
+        ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
+        ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+        ev.post(tap: .cghidEventTap)
+    }
+
+    /// Post Unicode directly so ñ, URLs and punctuation survive non-US input sources.
+    private func typeUnicodeString(_ text: String) async throws {
+        let target = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        for ch in text {
+            try Task.checkCancellation()
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target else { throw CancellationError() }
+            if ch == "\n" || ch == "\t" {
+                try await pressKeyChord(key: ch == "\n" ? "return" : "tab", modifiers: [])
+                continue
+            }
+            let units = Array(String(ch).utf16)
+            guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) else {
+                throw InputControlError.invalidParameters("Could not type text.")
+            }
+            for event in [down, up] {
+                event.flags = []
+                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+                event.post(tap: .cghidEventTap)
+            }
+            try await Task.sleep(for: .milliseconds(6))
+        }
+    }
+
+    private func sendSystemNotification(title: String, message: String) {
+        let escapedTitle = title.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let escapedMsg = message.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", "display notification \"\(escapedMsg)\" with title \"\(escapedTitle)\""]
+        proc.standardInput = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
+    private func pressKeyChord(key: String, modifiers: [String]) async throws {
+        guard let code = Self.keyCode(for: key) else {
+            throw InputControlError.invalidParameters("Unsupported key name: \(key)")
+        }
+        var flags: CGEventFlags = []
+        for mod in modifiers {
+            switch mod.lowercased() {
+            case "cmd", "command", "super", "meta": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "opt", "option", "alt": flags.insert(.maskAlternate)
+            case "ctrl", "control": flags.insert(.maskControl)
+            default: break
+            }
+        }
+
+        try Task.checkCancellation()
+        await ledger.markKeyDown(key)
+        for mod in modifiers { await ledger.markModifierDown(mod) }
+        if Task.isCancelled {
+            await ledger.markKeyUp(key)
+            for mod in modifiers { await ledger.markModifierUp(mod) }
+            throw CancellationError()
+        }
+
+        if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: true) {
+            down.flags = flags
+            down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+            down.post(tap: .cghidEventTap)
+        }
+        do {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        } catch {
+            await releaseAllHeldInputs()
+            throw error
+        }
+        if await ledger.hasHeldInputs() {
+            if let up = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) {
+                up.flags = flags
+                up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+                up.post(tap: .cghidEventTap)
+            }
+            await ledger.markKeyUp(key)
+            for mod in modifiers { await ledger.markModifierUp(mod) }
+        }
+
+        // Allow newly created windows/tabs (e.g. Cmd+N / Cmd+T) to become key before subsequent typing in the same batch
+        if flags.contains(.maskCommand) && ["n", "t", "o"].contains(key.lowercased()) {
+            try await Task.sleep(nanoseconds: 280_000_000)
+        }
+    }
+
+    /// Opens an application directly via NSWorkspace and verifies its bundle identifier.
+    public func launchVerifiedApplication(_ application: InstalledApplicationIndex.Application) async throws -> NSRunningApplication {
+        try Task.checkCancellation()
+        let name = application.url.lastPathComponent
+        guard InstalledApplicationIndex.isCurrent(application) else {
+            throw InputControlError.appLaunchFailed(name)
+        }
+        // If already running, explicitly activate all its windows too so macOS switches Spaces reliably.
+        if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: application.bundleID).first,
+           !existing.isTerminated {
+            _ = await MainActor.run {
+                existing.unhide()
+                existing.activate(options: [.activateAllWindows])
+            }
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        let app = try await NSWorkspace.shared.openApplication(at: application.url, configuration: config)
+        try Task.checkCancellation()
+        guard app.bundleIdentifier == application.bundleID else { throw InputControlError.appLaunchFailed(name) }
+        for _ in 0..<30 {
+            try Task.checkCancellation()
+            if app.isActive { return app }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        throw InputControlError.appLaunchFailed(name)
+    }
+
+    private func openApplication(named name: String) async throws {
+        if let app = try await InstalledApplicationIndex.shared.resolveFlexible(name) {
+            _ = try await launchVerifiedApplication(app)
+            return
+        }
+        // Fallback: match currently running regular GUI applications (handles apps outside standard /Applications roots)
+        if let runningApp = findRunningRegularApp(matching: name),
+           let bundleURL = runningApp.bundleURL,
+           let bundleID = runningApp.bundleIdentifier,
+           !AccessibilityService.isForbiddenBundleID(bundleID),
+           bundleID.lowercased() != "dev.cloudglide.desktop" {
+            let target = InstalledApplicationIndex.Application(url: bundleURL, bundleID: bundleID)
+            if InstalledApplicationIndex.isCurrent(target) {
+                _ = try await launchVerifiedApplication(target)
+                return
+            }
+            _ = await MainActor.run {
+                runningApp.unhide()
+                runningApp.activate(options: [.activateAllWindows])
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            return
+        }
+        throw InputControlError.appLaunchFailed(name)
+    }
+
+    private func findRunningRegularApp(matching query: String) -> NSRunningApplication? {
+        let foldedQuery = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryTokens = foldedQuery.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        guard !queryTokens.isEmpty else { return nil }
+
+        let candidates = NSWorkspace.shared.runningApplications.filter { app in
+            guard app.activationPolicy == .regular,
+                  !app.isTerminated,
+                  let bid = app.bundleIdentifier,
+                  !AccessibilityService.isForbiddenBundleID(bid),
+                  bid.lowercased() != "dev.cloudglide.desktop" else { return false }
+            let locName = (app.localizedName ?? "").folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            let tokens = locName.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+            guard queryTokens.count <= tokens.count else { return false }
+            for i in 0...(tokens.count - queryTokens.count) {
+                if Array(tokens[i..<(i + queryTokens.count)]) == queryTokens {
+                    return true
+                }
+            }
+            return false
+        }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    // MARK: - macOS Virtual Keycode Map
+
+    public static func modifierKeyCode(for name: String) -> CGKeyCode? {
+        switch name.lowercased() {
+        case "cmd", "command", "super", "meta": return 55
+        case "shift": return 56
+        case "opt", "option", "alt": return 58
+        case "ctrl", "control": return 59
+        default: return nil
+        }
+    }
+
+    public static func keyCode(for name: String) -> CGKeyCode? {
+        let map: [String: CGKeyCode] = [
+            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+            "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+            "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "plus": 24, "9": 25, "7": 26, "-": 27, "minus": 27, "8": 28,
+            "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36,
+            "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43,
+            "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
+            "backspace": 51, "delete": 51, "escape": 53, "esc": 53, "fn": 63, "globe": 63,
+            "left": 123, "right": 124, "down": 125, "up": 126,
+            "home": 115, "pageup": 116, "forwarddelete": 117, "end": 119, "pagedown": 121,
+            "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+            "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
+        ]
+        return map[name.lowercased()]
+    }
+}
