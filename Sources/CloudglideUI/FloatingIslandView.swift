@@ -4,12 +4,20 @@ import CloudglideCore
 import CloudglideProviders
 import CloudglideMacOS
 
+@MainActor private final class WelcomeEffects: ObservableObject {
+    @Published var arriving = false
+    @Published var shimmering = false
+}
+
 public struct FloatingIslandView: View {
     @ObservedObject public var vm: CloudglideViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Namespace private var welcomeSelection
+    @StateObject private var welcome = WelcomeEffects()
+
     public init(vm: CloudglideViewModel) { self.vm = vm }
 
     private var busy: Bool {
@@ -29,6 +37,16 @@ public struct FloatingIslandView: View {
     private var launcher: Bool { simpleDock && !active && !vm.sharing }
     private var hovering: Bool { launcher && vm.hovered && !vm.isDraggingIsland }
     private var working: Bool { simpleDock && busy }
+
+    private var voiceStage: Bool {
+        vm.isExpanded && vm.showingWelcome && vm.onboardingStep == .voice
+    }
+
+    private var pearl: LinearGradient {
+        LinearGradient(colors: [.white, Color(red: 0.78, green: 0.92, blue: 1),
+                                Color(red: 0.87, green: 0.98, blue: 0.95), .white],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
 
     private var label: String {
         if let compactConsent { return compactConsent }
@@ -60,6 +78,7 @@ public struct FloatingIslandView: View {
             if launcher { return 40 }
             return 44
         }
+        if vm.showingWelcome { return 348 }
         if vm.pendingConfirmation != nil { return 212 }
         if vm.selectedTab != .live { return 328 }
         let base: CGFloat = vm.needsConsent ? 212 : (vm.activity.isEmpty ? 128 : 176)
@@ -81,7 +100,8 @@ public struct FloatingIslandView: View {
 
     private func dock(panelHeight: CGFloat) -> some View {
         let nearTop = vm.islandNearTopEdge
-        let anchor: Alignment = nearTop ? .top : .bottom
+        let expandedAnchor: Alignment = vm.islandExpandedAnchorTop ? .top : .bottom
+        let anchor: Alignment = (vm.isExpanded || panelHeight > 216) ? expandedAnchor : (nearTop ? .top : .bottom)
         // Keep the 44 pt active dock centered on the 40 pt launcher.
         let extra = simpleDock ? (height - 40) / 2 : 0
         let inset: CGFloat = vm.isExpanded || panelHeight > 216 ? 6 : (nearTop ? 90 : 86)
@@ -92,7 +112,7 @@ public struct FloatingIslandView: View {
                 if vm.isExpanded {
                     editor
                         .frame(width: 544, height: height, alignment: anchor)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: nearTop ? -8 : 8)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: anchor == .top ? -8 : 8)))
                 } else {
                     compact.frame(width: width, height: height).transition(.opacity)
                 }
@@ -110,12 +130,17 @@ public struct FloatingIslandView: View {
                     }
             }
             .overlay(alignment: .center) {
-                if simpleDock {
+                if simpleDock || voiceStage {
                     // This layer never changes parent as the dock contracts.
                     IslandMark(active: active || vm.sharing || hovering, listening: vm.isListening,
-                               level: vm.audioLevel, floating: true, working: working)
-                        .scaleEffect(launcher ? 0.72 : 1)
-                        .offset(x: launcher ? 24 - width / 2 : 0, y: working ? (nearTop ? 56 : -56) : 0)
+                               level: vm.audioLevel, floating: true, working: working || (voiceStage && welcome.arriving))
+                        .scaleEffect(launcher ? 0.72 : voiceStage ? (welcome.arriving ? 1.65 : 1.28) : 1)
+                        .background {
+                            if voiceStage && !welcome.arriving { voiceHalo }
+                        }
+                        .offset(x: launcher ? 24 - width / 2 : 0,
+                                y: voiceStage ? (welcome.arriving ? 0 : -32) : working ? (nearTop ? 56 : -56) : 0)
+                        .animation(reduceMotion ? nil : .smooth(duration: 0.34), value: welcome.arriving)
                         .animation(reduceMotion ? nil : .smooth(duration: 0.48), value: working)
                         .allowsHitTesting(false)
                         .transition(.opacity)
@@ -172,7 +197,7 @@ public struct FloatingIslandView: View {
             vm.hovered = inside
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: anchor)
-        .padding(nearTop ? .top : .bottom, inset - extra)
+        .padding(anchor == .top ? .top : .bottom, inset - extra)
         .preferredColorScheme(.dark)
         .tint(.white)
         .foregroundStyle(.white)
@@ -252,7 +277,7 @@ public struct FloatingIslandView: View {
                     .lineLimit(2)
                 HStack(spacing: 14) {
                     if vm.isListening {
-                        Text("Say “confirm action” or “cancel”")
+                        Text(vm.confirmationVoiceHint)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
@@ -384,13 +409,15 @@ public struct FloatingIslandView: View {
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 13) {
-            if let request = vm.pendingConfirmation {
+            if vm.showingWelcome {
+                welcomeAssistant
+            } else if let request = vm.pendingConfirmation {
                 Text("Allow action in " + request.targetApp + "?").font(.headline)
                 Text(request.action.reason.isEmpty ? request.riskReason : request.action.reason).lineLimit(3).foregroundStyle(.white.opacity(0.78))
                 Spacer(minLength: 0)
                 HStack {
                     if vm.isListening {
-                        Text("Or say “confirm action”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.65))
+                        Text(vm.confirmationVoiceHint).font(.system(size: 12)).foregroundStyle(.white.opacity(0.65))
                     }
                     Spacer()
                     Button("Cancel") { vm.respondToConfirmation(approved: false) }
@@ -579,6 +606,420 @@ public struct FloatingIslandView: View {
         }
     }
 
+    private var welcomeAssistant: some View {
+        ZStack {
+            VStack(spacing: 16) {
+                welcomeHeader
+                ZStack {
+                    // Keep each page's frame alive for the outgoing slide, but only mount one page.
+                    ForEach(OnboardingStep.allCases) { step in
+                        let distance = step.stepIndex - vm.onboardingStep.stepIndex
+                        ZStack {
+                            if distance == 0 {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    switch step {
+                                    case .agent: welcomeAgent
+                                    case .permissions: welcomePermissions
+                                    case .voice: welcomeVoice
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                .transition(.opacity)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .offset(x: reduceMotion ? 0 : CGFloat(distance) * 40)
+                        .allowsHitTesting(distance == 0)
+                        .accessibilityHidden(distance != 0)
+                    }
+                }
+                .clipped()
+            }
+            .opacity(welcome.arriving ? 0 : 1)
+            .disabled(welcome.arriving)
+            .accessibilityHidden(welcome.arriving)
+            if welcome.arriving {
+                VStack(spacing: 5) {
+                    Text("Ready").font(.system(size: 24, weight: .semibold))
+                    Text(vm.voiceShortcut.map { "Press \($0) to speak" } ?? "Click the microphone to speak")
+                        .foregroundStyle(.secondary)
+                }
+                .offset(y: 79)
+                .transition(.opacity)
+            }
+        }
+        .background {
+            if !reduceTransparency && contrast != .increased {
+                Circle()
+                    .stroke(pearl, lineWidth: 0.8)
+                    .frame(width: 304, height: 304)
+                    .scaleEffect(welcome.arriving ? 1.22 : 0.18)
+                    .opacity(welcome.arriving ? 0 : 0.26)
+                    .animation(.easeOut(duration: 0.69), value: welcome.arriving)
+                    .opacity(welcome.arriving ? 1 : 0)
+                    .animation(.easeIn(duration: 0.06), value: welcome.arriving)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: vm.onboardingStep)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: welcome.arriving)
+        .task(id: welcome.arriving) {
+            guard welcome.arriving else { return }
+            do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
+            if voiceStage && vm.canCompleteWelcome {
+                vm.completeOnboarding()
+            } else {
+                welcome.arriving = false
+            }
+        }
+        .onDisappear { welcome.arriving = false }
+    }
+
+    private var welcomeHeader: some View {
+        HStack(spacing: 7) {
+            GlideMark().fill(pearl).frame(width: 21, height: 21).accessibilityHidden(true)
+            Text("Cloudglide").font(.system(size: 15, weight: .semibold))
+            Spacer()
+            HStack(spacing: 1) {
+                ForEach(OnboardingStep.allCases) { step in
+                    let selected = vm.onboardingStep == step
+                    Button { vm.onboardingStep = step } label: {
+                        Text("\(step.stepIndex + 1)  \(step.rawValue)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(selected ? .black : .white)
+                            .padding(.horizontal, 12).frame(height: 28)
+                            .background {
+                                if selected {
+                                    Capsule().fill(pearl)
+                                        .matchedGeometryEffect(id: "selection", in: welcomeSelection)
+                                }
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .background(.black.opacity(0.24), in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(contrast == .increased ? 0.7 : 0.17)))
+            Spacer()
+            ZStack {
+                if vm.canCompleteWelcome {
+                    icon("chevron.down", "Finish setup and collapse", action: vm.completeOnboarding)
+                }
+            }
+            .frame(width: 30, height: 30)
+        }
+    }
+
+    private func welcomeHeading(_ title: String, _ subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Text(subtitle).font(.system(size: 13)).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var welcomeAgent: some View {
+        switch vm.onboardingAgentFlow {
+        case .checking:
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("Checking signed-in agents on this Mac…").foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .detected(let candidates):
+            welcomeHeading("Compatible agent detected", "Choose a signed-in agent to use on this Mac.")
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach(candidates) { candidate in
+                        let first = candidate.id == candidates.first?.id
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(candidate.title).font(.headline)
+                                Text("\(candidate.defaultModel) · \(candidate.safeStatusLabel)")
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            .accessibilityElement(children: .combine)
+                            Spacer(minLength: 0)
+                            primary("Use \(candidate.title)") { vm.confirmDetectedSubscription(candidate) }
+                                .fixedSize()
+                        }
+                        .padding(12)
+                        .background(.white.opacity(first ? 0.11 : 0.05), in: RoundedRectangle(cornerRadius: 15))
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            Button("Configure manually", action: vm.switchOnboardingToManual)
+                .foregroundStyle(.secondary)
+        case .manual:
+            welcomeHeading("Set up your agent", "Connect a subscription, an OpenAI API key or a custom ACP agent.")
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(vm.subscriptionProviders) { item in
+                        let connecting = vm.signingIn == item.id
+                        HStack {
+                            Text(item.title).fontWeight(.medium)
+                            Spacer()
+                            if connecting { ProgressView().controlSize(.small) }
+                            subscriptionButton(connecting ? "Cancel" : "Connect") {
+                                if connecting { vm.cancelLogin() }
+                                else { vm.launchSubscriptionLogin(for: item.id) }
+                            }
+                            .disabled(vm.signingIn != nil && !connecting)
+                            .accessibilityLabel("\(connecting ? "Cancel" : "Connect"), \(item.title)")
+                        }
+                        .frame(height: 40)
+                        Divider()
+                    }
+                    openAIAPIRow(onboarding: true)
+                    Divider()
+                    customACPRow(onboarding: true)
+                }
+                .padding(.horizontal, 2)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            if let message = vm.loginMessage {
+                Text(OnboardingEvaluator.sanitizeCredentialFreeStatus(message))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            HStack {
+                if vm.providerHealths.contains(where: \.available) {
+                    Button("Back to detected", action: vm.switchOnboardingToDetected)
+                }
+                Spacer()
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    Task { await vm.refreshDiagnostics() }
+                }
+            }
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var welcomePermissions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            welcomeHeading("Permissions", "Allow Cloudglide to see your screen, control apps and hear you.")
+            permissionRow("Screen Recording", "display", vm.permissions.screenRecording, "Privacy_ScreenCapture")
+            permissionRow("Accessibility", "accessibility", vm.permissions.accessibility, "Privacy_Accessibility")
+            permissionRow("Microphone", "mic", vm.permissions.microphone == "authorized", "Privacy_Microphone")
+            Spacer(minLength: 0)
+            HStack {
+                if vm.allCorePermissionsGranted {
+                    Text("All permissions granted").foregroundStyle(.secondary)
+                }
+                Spacer()
+                primary("Continue", vm.advanceOnboardingStep)
+            }
+        }
+    }
+
+    private func permissionRow(_ title: String, _ symbol: String, _ granted: Bool, _ pane: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).foregroundStyle(pearl).frame(width: 20).accessibilityHidden(true)
+            Text(title).fontWeight(.medium)
+            Spacer()
+            if granted {
+                Image(systemName: "checkmark.circle.fill").font(.title3)
+                    .accessibilityLabel("\(title) allowed")
+            } else {
+                subscriptionButton("Allow") { vm.requestAccess(pane) }
+                    .accessibilityLabel("Allow \(title)")
+            }
+        }
+        .frame(height: 32)
+    }
+
+    private var voiceHalo: some View {
+        let progress = vm.sttAvailable ? 1 : vm.modelDownloadProgress ?? 0
+        return ZStack {
+            Circle().stroke(.white.opacity(contrast == .increased ? 0.64 : 0.16), lineWidth: 2)
+            Circle().trim(from: 0, to: progress)
+                .stroke(pearl, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.23), value: progress)
+        }
+        .frame(width: 94, height: 94)
+        .accessibilityHidden(true)
+    }
+
+    private func voiceModelMenu(onboarding: Bool) -> some View {
+        let activeModel = vm.activeVoiceModel
+        let downloading = vm.downloadingVoiceModelID != nil
+        return Menu {
+            ForEach(vm.voiceModels) { model in
+                let badge = model.badge.components(separatedBy: " · ")[0]
+                    .replacingOccurrences(of: "languages", with: "langs")
+                let detail = !onboarding && model.isDefault ? " (Default)" : " · \(badge)"
+                let installed = vm.isVoiceModelInstalled(model) ? " · Installed" : ""
+                let title = "\(model.displayName)\(detail) · \(model.sizeLabel)\(installed)"
+                Button {
+                    if model.id != vm.selectedVoiceModelID { vm.modelDownloadError = nil }
+                    vm.selectVoiceModel(model)
+                } label: {
+                    if model.id == vm.selectedVoiceModelID {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(verbatim: title)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "waveform")
+                Text(onboarding ? "Voice Model" : activeModel.shortName).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .medium))
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 12)
+            .frame(height: onboarding ? 36 : 30)
+            .background {
+                if #available(macOS 26, *), !reduceTransparency && contrast != .increased {
+                    Color.clear.glassEffect(.regular.interactive(), in: Capsule())
+                } else {
+                    Capsule().fill(Color(white: 0.19))
+                        .overlay(Capsule().strokeBorder(.white.opacity(contrast == .increased ? 0.75 : 0.18)))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(downloading)
+        .accessibilityLabel("Voice model")
+        .accessibilityValue(activeModel.displayName)
+        .help(downloading ? "Cancel the download to switch models" : "\(activeModel.displayName) · \(activeModel.badge)")
+    }
+
+    private var welcomeVoice: some View {
+        let model = vm.activeVoiceModel
+        let detail = model.isDefault ? "Default local voice" : model.badge
+        return VStack(spacing: 0) {
+            // Reserve the stage for the dock's persistent Metal mark and its 94 pt halo.
+            Color.clear.frame(height: 130).accessibilityHidden(true)
+            Text(model.displayName)
+                .font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Group {
+                if vm.sttAvailable {
+                    Text("\(model.shortName) is ready on this Mac.").foregroundStyle(.secondary)
+                } else if let progress = vm.modelDownloadProgress {
+                    Text("Downloading \(model.shortName) · \(Int(progress * 100))%").monospacedDigit()
+                } else if vm.modelDownloadError != nil {
+                    downloadError
+                } else {
+                    Text("\(detail) (\(model.sizeLabel))\nRequired to finish setup. Audio stays on this Mac.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.top, 5)
+            Spacer(minLength: 4)
+            HStack(spacing: 10) {
+                voiceModelMenu(onboarding: true)
+                welcomeVoiceAction
+            }
+            .padding(.bottom, 9)
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: vm.sttAvailable) { wasReady, ready in
+            guard !wasReady && ready && voiceStage else { return }
+            SoundFeedback.shared.playComplete()
+            welcome.shimmering = !reduceMotion && !reduceTransparency && contrast != .increased
+        }
+        .task(id: welcome.shimmering) {
+            guard welcome.shimmering else { return }
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            withAnimation(.easeOut(duration: 0.48)) { welcome.shimmering = false }
+        }
+        .onDisappear { welcome.shimmering = false }
+    }
+
+    @ViewBuilder private var welcomeVoiceAction: some View {
+        // Keep the selector and action stationary as the download changes state.
+        if !vm.sttAvailable && vm.modelDownloadProgress != nil {
+            Button(action: vm.cancelVoiceModelDownload) {
+                Text("Cancel download")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 206, height: 36)
+                    .background(.white.opacity(0.10), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(IslandControlStyle())
+        } else {
+            Button {
+                if vm.sttAvailable { startCloudglide() }
+                else { vm.downloadVoiceModel(vm.activeVoiceModel) }
+            } label: {
+                Text(vm.sttAvailable ? "Start using Cloudglide" : "Download \(vm.activeVoiceModel.shortName)")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .frame(width: 206, height: 36)
+                    .background(pearl, in: Capsule())
+                    .overlay {
+                        LinearGradient(colors: [.clear, .white.opacity(0.9), .clear],
+                                       startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 42, height: 64)
+                            .rotationEffect(.degrees(22))
+                            .offset(x: welcome.shimmering ? -140 : 140)
+                            .allowsHitTesting(false)
+                    }
+                    .clipShape(Capsule())
+                    .shadow(color: Color(red: 0.6, green: 0.87, blue: 1)
+                        .opacity(welcome.shimmering ? 0.42 : 0), radius: 14)
+            }
+            .buttonStyle(IslandControlStyle())
+        }
+    }
+
+    private func startCloudglide() {
+        guard vm.canCompleteWelcome && !welcome.arriving else { return }
+        SoundFeedback.shared.playComplete()
+        if reduceMotion { vm.completeOnboarding() }
+        else { welcome.arriving = true }
+    }
+
+    private var cancelDownload: some View {
+        Button("Cancel", action: vm.cancelVoiceModelDownload)
+            .accessibilityLabel("Cancel voice model download")
+    }
+
+    @ViewBuilder private var downloadError: some View {
+        if let error = vm.modelDownloadError {
+            Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2).help(error)
+        }
+    }
+
+    private var voiceModelRow: some View {
+        let model = vm.activeVoiceModel
+        let installed = vm.isVoiceModelInstalled(model)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Voice").fontWeight(.semibold)
+                    Text(installed ? "On this Mac" : "Not installed").font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(width: 88, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                voiceModelMenu(onboarding: false)
+                Spacer(minLength: 0)
+                if installed {
+                    Label("Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.secondary)
+                } else if let progress = vm.modelDownloadProgress {
+                    Text("\(Int(progress * 100))%").monospacedDigit()
+                        .accessibilityLabel("Voice model download \(Int(progress * 100))%")
+                    cancelDownload
+                } else {
+                    primary("Download") { vm.downloadVoiceModel(vm.activeVoiceModel) }
+                    Button("Open folder") { vm.showModelFolder() }
+                        .help("Add \(model.fileName) here to enable voice.")
+                }
+            }
+            .frame(minHeight: 40)
+            if !installed && vm.modelDownloadProgress == nil { downloadError }
+        }
+    }
+
     private var access: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 9) {
@@ -587,16 +1028,7 @@ public struct FloatingIslandView: View {
                 permission("Microphone", vm.permissions.microphone == "authorized", "Privacy_Microphone")
             }
             if let issue = vm.accessNotice { Text(issue).foregroundStyle(.secondary) }
-            HStack {
-                Text("Cohere Transcribe 2 Nano").fontWeight(.medium)
-                Spacer()
-                if vm.sttAvailable {
-                    Text("On this Mac").foregroundStyle(.secondary)
-                } else {
-                    Button("Open voice model folder") { vm.showModelFolder() }
-                        .help("Add cohere-transcribe-2.0-nano-Q8_0.gguf here to enable voice.")
-                }
-            }
+            voiceModelRow
             HStack(spacing: 18) {
                 Text(vm.voiceShortcut.map { "Voice  " + $0 } ?? "Use the microphone button")
                 Text(vm.composerRegistered ? "Type  ⌘⇧J" : "Typing shortcut in use")
@@ -673,7 +1105,9 @@ public struct FloatingIslandView: View {
                     subscriptionRow(item)
                     Divider().opacity(0.55)
                 }
-                customACPRow
+                openAIAPIRow(onboarding: false)
+                Divider().opacity(0.55)
+                customACPRow(onboarding: false)
             }
             .padding(.horizontal, 2)
         }
@@ -731,13 +1165,20 @@ public struct FloatingIslandView: View {
     private func modelMenu(_ item: CloudglideViewModel.SubscriptionProviderItem, selected: Bool) -> some View {
         let models = vm.modelsForProvider(item)
         let suggested = models.contains(item.defaultModel) ? item.defaultModel : models.first ?? item.defaultModel
+        return modelMenu(provider: item.title, models: models, suggested: suggested, selected: selected) { option in
+            vm.selectProvider(id: item.id, model: option)
+        }
+    }
+
+    private func modelMenu(provider: String, models: [String], suggested: String, selected: Bool,
+                           select: @escaping (String) -> Void) -> some View {
         let model = selected ? vm.selectedModel : suggested
         let shortName = model.hasPrefix("opencode/") ? String(model.dropFirst("opencode/".count)) : model
 
         return Menu {
             ForEach(models, id: \.self) { option in
                 Button {
-                    vm.selectProvider(id: item.id, model: option)
+                    select(option)
                 } label: {
                     if selected && option == model {
                         Label(option, systemImage: "checkmark")
@@ -761,7 +1202,7 @@ public struct FloatingIslandView: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .accessibilityLabel("\(item.title) model")
+        .accessibilityLabel("\(provider) model")
         .accessibilityValue(model)
         .help(model)
     }
@@ -777,20 +1218,48 @@ public struct FloatingIslandView: View {
         .buttonStyle(IslandControlStyle())
     }
 
-    private var customACPRow: some View {
-        let selected = vm.selectedProviderID == "acp-custom"
+    private func openAIAPIRow(onboarding: Bool) -> some View {
+        let usingAPI = vm.selectedProviderID == "openai-api"
+        let selected = !onboarding && usingAPI
+        let status = vm.hasOpenAIAPIKey ? (selected ? "Active" : "Keychain") : "API key"
+        let valid = vm.openAIAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("sk-")
+        let save = { vm.saveOpenAIAPIKey(advanceOnboarding: onboarding) }
+        return HStack(spacing: 12) {
+            providerName("OpenAI API", selected: selected, status: status)
+            if vm.hasOpenAIAPIKey {
+                let models = CloudglideViewModel.openAIAPIModels
+                modelMenu(provider: "OpenAI API", models: models, suggested: models.first ?? "Choose model",
+                          selected: usingAPI && models.contains(vm.selectedModel)) { option in
+                    vm.selectProvider(id: "openai-api", model: option)
+                    if onboarding { vm.advanceOnboardingStep() }
+                }
+                subscriptionButton("Remove", action: vm.removeOpenAIAPIKey)
+                    .accessibilityLabel("Remove OpenAI API key from Keychain")
+            } else {
+                SecureField("OpenAI API key (sk-...)", text: $vm.openAIAPIKeyInput)
+                    .modifier(AgentFieldStyle())
+                    .accessibilityLabel("OpenAI API key")
+                    .onSubmit { if valid { save() } }
+                subscriptionButton("Save", action: save)
+                    .accessibilityLabel("Save OpenAI API key in Keychain")
+                    .disabled(!valid)
+                    .opacity(valid ? 1 : 0.45)
+            }
+        }
+        .frame(height: 52)
+    }
+
+    private func customACPRow(onboarding: Bool) -> some View {
+        let selected = !onboarding && vm.selectedProviderID == "acp-custom"
+        let submit = onboarding ? vm.confirmManualCustomACP : useCustomACP
         let valid = vm.customACPCommand.hasPrefix("/")
         return HStack(spacing: 12) {
             providerName("Custom ACP", selected: selected, status: selected ? "Active" : nil)
             TextField("Path to a signed-in ACP agent", text: $vm.customACPCommand)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .padding(.horizontal, 11)
-                .frame(height: 28)
-                .background(.white.opacity(0.07), in: Capsule())
+                .modifier(AgentFieldStyle())
                 .accessibilityLabel("Custom ACP command")
-                .onSubmit { if valid { useCustomACP() } }
-            subscriptionButton("Use", action: useCustomACP)
+                .onSubmit { if valid { submit() } }
+            subscriptionButton("Use", action: submit)
                 .accessibilityLabel("Use custom ACP")
                 .disabled(!valid)
                 .opacity(valid ? 1 : 0.45)
@@ -896,6 +1365,17 @@ private struct DockEdge: ViewModifier, Animatable {
             .scaleEffect(0.74 + 0.26 * reveal)
             .opacity(engaged ? reveal : 0)
             .offset(x: offset)
+    }
+}
+
+private struct AgentFieldStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .background(.white.opacity(0.07), in: Capsule())
     }
 }
 

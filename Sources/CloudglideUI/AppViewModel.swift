@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import SwiftUI
+import CryptoKit
 import CloudglideCore
 import CloudglideProviders
 import CloudglideMacOS
@@ -101,19 +102,47 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var isDraggingIsland: Bool = false
     @Published public var isSnappedToCenter: Bool = false
     @Published public var islandNearTopEdge: Bool = false
+    @Published public var islandExpandedAnchorTop: Bool = false
     @Published public var activeTaskTitle: String = "Cloudglide"
     @Published public var ambientToast: String?
     @Published public var pendingConfirmation: PendingConfirmation?
+    @Published public var confirmationNeedsClarification: Bool = false
+    @Published public var prefersSpanishUI: Bool = Locale.preferredLanguages.first?.lowercased().hasPrefix("es") == true
     @Published public var activity: [ActivityEntry] = []
+
+    public var confirmationVoiceHint: String {
+        ConfirmationIntentClassifier.confirmationPromptHint(
+            spanish: prefersSpanishUI,
+            needsClarification: confirmationNeedsClarification
+        )
+    }
 
     // Providers & Subscriptions
     @Published public var providerHealths: [ProviderHealth] = []
     @Published public var selectedProviderID: String = "codex-subscription"
     @Published public var selectedModel: String = "gpt-6.2-sol"
     @Published public var sttAvailable: Bool = false
+    @Published public var selectedVoiceModelID: String = {
+        let saved = UserDefaults.standard.string(forKey: "selectedVoiceModelID")
+        return LocalVoiceModelOption.option(id: saved).id
+    }()
+    @Published public var installedVoiceModelIDs: Set<String> = []
+    @Published public var downloadingVoiceModelID: String? = nil
     @Published public var customACPCommand: String = UserDefaults.standard.string(forKey: "customACPCommand") ?? ""
     @Published public var customACPName: String = "ACP Agent"
+    @Published public var openAIAPIKeyInput: String = ""
+    @Published public var hasOpenAIAPIKey: Bool = APIKeyKeychainStore.resolveOpenAIKey() != nil
     @Published public var permissions: PermissionStatus = PermissionsManager.currentStatus()
+
+    // First-Run Welcome Assistant & Voice Model Downloader
+    @Published public var hasCompletedOnboarding: Bool = UserDefaults.standard.bool(forKey: "hasCompletedOnboarding")
+    @Published public var showingWelcome: Bool = false
+    @Published public var onboardingStep: OnboardingStep = .agent
+    @Published public var onboardingPreferManual: Bool = false
+    @Published public var hasCheckedDiagnostics: Bool = false
+    @Published public var modelDownloadProgress: Double? = nil
+    @Published public var modelDownloadError: String? = nil
+    private var modelDownloadTask: Task<Void, Never>?
 
     // Memory
     @Published public var preferenceNotes: [MemoryRecord] = []
@@ -154,7 +183,9 @@ public final class CloudglideViewModel: ObservableObject {
         self.inputController = MacOSInputController()
         self.audioCapture = AudioCaptureService()
         self.physicalMonitor = PhysicalInputMonitor()
-        self.sttProvider = CohereSTTProvider()
+        let savedVoiceOption = LocalVoiceModelOption.option(id: UserDefaults.standard.string(forKey: "selectedVoiceModelID"))
+        self.sttProvider = CohereSTTProvider(option: savedVoiceOption)
+        self.selectedVoiceModelID = savedVoiceOption.id
         self.selectedProviderID = initialProvider.capabilities.providerID
         self.selectedModel = initialProvider.capabilities.defaultModel
         self.activeProvider = initialProvider
@@ -223,6 +254,11 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func openComposer(tab: CloudglideTab = .live) {
+        if showingWelcome && !canCompleteWelcome {
+            onboardingStep = .voice
+            return
+        }
+        showingWelcome = false
         selectedTab = tab
         isExpanded = true
         onExpandStateChanged?(true)
@@ -233,13 +269,301 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func collapseComposer() {
+        if showingWelcome && !canCompleteWelcome {
+            onboardingStep = .voice
+            return
+        }
         clearConsentState()
+        showingWelcome = false
         isExpanded = false
         onExpandStateChanged?(false)
     }
 
     public func openSettings(tab: CloudglideTab = .models) {
         openComposer(tab: tab)
+    }
+
+    public var onboardingAgentFlow: OnboardingAgentFlow {
+        let catalog = Self.allSubscriptionProviders.map {
+            OnboardingEvaluator.CatalogEntry(
+                id: $0.id,
+                title: $0.title,
+                defaultModel: $0.defaultModel,
+                fallbackModels: $0.fallbackModels
+            )
+        }
+        return OnboardingEvaluator.evaluate(
+            healths: providerHealths,
+            hasCheckedDiagnostics: hasCheckedDiagnostics,
+            catalog: catalog,
+            preferManual: onboardingPreferManual
+        )
+    }
+
+    public var allCorePermissionsGranted: Bool {
+        permissions.screenRecording && permissions.accessibility && permissions.microphone == "authorized"
+    }
+
+    public func openWelcome(step: OnboardingStep = .agent, preferManual: Bool = false) {
+        onboardingStep = step
+        onboardingPreferManual = preferManual
+        showingWelcome = true
+        selectedTab = .live
+        isExpanded = true
+        onExpandStateChanged?(true)
+        Task { await refreshDiagnostics() }
+    }
+
+    public func switchOnboardingToManual() {
+        onboardingPreferManual = true
+    }
+
+    public func switchOnboardingToDetected() {
+        onboardingPreferManual = false
+    }
+
+    public func confirmDetectedSubscription(_ candidate: DetectedSubscriptionCandidate) {
+        selectProvider(id: candidate.id, model: candidate.defaultModel)
+        advanceAfterAgentSelection()
+    }
+
+    public func confirmManualCustomACP() {
+        let trimmed = customACPCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return }
+        customACPCommand = trimmed
+        selectProvider(id: "acp-custom", model: "default")
+        advanceAfterAgentSelection()
+    }
+
+    public static let openAIAPIModels: [String] = ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini"]
+
+    public func saveOpenAIAPIKey(advanceOnboarding: Bool = false) {
+        let trimmed = openAIAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("sk-"), trimmed.count >= 16 else {
+            loginMessage = "Enter a valid OpenAI API key starting with sk-."
+            return
+        }
+        guard APIKeyKeychainStore.save(trimmed, account: "openai-api") else {
+            loginMessage = "Could not store the OpenAI API key in Keychain."
+            return
+        }
+        openAIAPIKeyInput = ""
+        hasOpenAIAPIKey = true
+        let targetModel = Self.openAIAPIModels.contains(selectedModel) ? selectedModel : "gpt-4.1"
+        selectProvider(id: "openai-api", model: targetModel)
+        loginMessage = "OpenAI API saved in Keychain."
+        Task { await refreshDiagnostics() }
+        if advanceOnboarding && showingWelcome {
+            advanceAfterAgentSelection()
+        }
+    }
+
+    public func removeOpenAIAPIKey() {
+        APIKeyKeychainStore.delete(account: "openai-api")
+        hasOpenAIAPIKey = APIKeyKeychainStore.resolveOpenAIKey() != nil
+        if selectedProviderID == "openai-api" && !hasOpenAIAPIKey {
+            Task { await refreshDiagnostics() }
+        }
+        loginMessage = "Removed OpenAI API key from Keychain."
+    }
+
+    private func advanceAfterAgentSelection() {
+        refreshAccess()
+        if !allCorePermissionsGranted {
+            onboardingStep = .permissions
+        } else if !sttAvailable {
+            onboardingStep = .voice
+        } else {
+            completeOnboarding()
+        }
+    }
+
+    public var canCompleteWelcome: Bool {
+        OnboardingEvaluator.canCompleteOnboarding(sttAvailable: sttAvailable)
+    }
+
+    public func advanceOnboardingStep() {
+        switch onboardingStep {
+        case .agent:
+            advanceAfterAgentSelection()
+        case .permissions:
+            if !sttAvailable {
+                onboardingStep = .voice
+            } else {
+                completeOnboarding()
+            }
+        case .voice:
+            if canCompleteWelcome {
+                completeOnboarding()
+            } else if modelDownloadTask == nil {
+                downloadVoiceModel()
+            }
+        }
+    }
+
+    public func completeOnboarding() {
+        guard canCompleteWelcome else {
+            onboardingStep = .voice
+            return
+        }
+        hasCompletedOnboarding = true
+        UserDefaults.standard.set(true, forKey: "hasCompletedOnboarding")
+        showingWelcome = false
+        collapseComposer()
+    }
+
+    public var voiceModels: [LocalVoiceModelOption] {
+        LocalVoiceModelOption.catalog
+    }
+
+    public var activeVoiceModel: LocalVoiceModelOption {
+        LocalVoiceModelOption.option(id: selectedVoiceModelID)
+    }
+
+    public func isVoiceModelInstalled(_ model: LocalVoiceModelOption) -> Bool {
+        installedVoiceModelIDs.contains(model.id) || model.isInstalled
+    }
+
+    public func refreshVoiceModels() {
+        let installed = Set(LocalVoiceModelOption.catalog.filter(\.isInstalled).map(\.id))
+        installedVoiceModelIDs = installed
+        sttAvailable = installed.contains(activeVoiceModel.id)
+    }
+
+    public func selectVoiceModel(_ model: LocalVoiceModelOption) {
+        selectedVoiceModelID = model.id
+        UserDefaults.standard.set(model.id, forKey: "selectedVoiceModelID")
+        refreshVoiceModels()
+        if model.isInstalled {
+            Task { [sttProvider] in
+                await sttProvider.setModel(model)
+                _ = try? await sttProvider.prepare()
+            }
+            sttAvailable = true
+        } else {
+            sttAvailable = false
+            Task { [sttProvider] in
+                await sttProvider.setModel(model)
+            }
+        }
+    }
+
+    public func cancelVoiceModelDownload() {
+        modelDownloadTask?.cancel()
+        modelDownloadTask = nil
+        downloadingVoiceModelID = nil
+        modelDownloadProgress = nil
+    }
+
+    public func downloadVoiceModel() {
+        downloadVoiceModel(activeVoiceModel)
+    }
+
+    public func downloadVoiceModel(_ model: LocalVoiceModelOption) {
+        guard modelDownloadTask == nil else { return }
+        selectedVoiceModelID = model.id
+        UserDefaults.standard.set(model.id, forKey: "selectedVoiceModelID")
+        downloadingVoiceModelID = model.id
+        modelDownloadError = nil
+        modelDownloadProgress = 0.0
+
+        let downloadURL = model.downloadURL
+        let expectedSHA256 = model.expectedSHA256
+        let expectedBytes = model.expectedBytes
+        let destination = model.localURL()
+
+        modelDownloadTask = Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.modelDownloadTask = nil
+                    self?.downloadingVoiceModelID = nil
+                }
+            }
+            let tempURL = destination.appendingPathExtension("part")
+            do {
+                let dir = destination.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? FileManager.default.removeItem(at: tempURL)
+
+                let (bytes, response) = try await URLSession.shared.bytes(from: downloadURL)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    throw NSError(domain: "CloudglideDownload", code: 1, userInfo: [NSLocalizedDescriptionKey: "Download failed. Try again."])
+                }
+                let total = http.expectedContentLength > 0 ? http.expectedContentLength : expectedBytes
+
+                FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: tempURL)
+                defer { try? handle.close() }
+
+                var hasher = SHA256()
+                var received: Int64 = 0
+                var buffer = Data()
+                buffer.reserveCapacity(131_072)
+                var lastReportedPercent = -1
+
+                for try await byte in bytes {
+                    try Task.checkCancellation()
+                    buffer.append(byte)
+                    if buffer.count >= 65_536 {
+                        try handle.write(contentsOf: buffer)
+                        hasher.update(data: buffer)
+                        received += Int64(buffer.count)
+                        buffer.removeAll(keepingCapacity: true)
+                        let frac = min(0.99, Double(received) / Double(max(1, total)))
+                        let pct = Int((frac * 100).rounded(.down))
+                        if pct > lastReportedPercent {
+                            lastReportedPercent = pct
+                            await MainActor.run { [weak self] in
+                                self?.modelDownloadProgress = frac
+                            }
+                        }
+                    }
+                }
+                if !buffer.isEmpty {
+                    try handle.write(contentsOf: buffer)
+                    hasher.update(data: buffer)
+                    received += Int64(buffer.count)
+                }
+                try handle.synchronize()
+                try handle.close()
+
+                let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                guard digest == expectedSHA256 else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    throw NSError(domain: "CloudglideDownload", code: 2, userInfo: [NSLocalizedDescriptionKey: "Model checksum mismatch. Please retry."])
+                }
+
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: destination)
+
+                if let stt = self?.sttProvider {
+                    await stt.setModel(model)
+                    _ = try? await stt.prepare()
+                }
+                let available = await self?.sttProvider.isAvailable() ?? false
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.refreshVoiceModels()
+                    self.sttAvailable = available
+                    self.modelDownloadProgress = nil
+                    self.modelDownloadError = nil
+                }
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: tempURL)
+                await MainActor.run { [weak self] in
+                    self?.modelDownloadProgress = nil
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                let msg = error.localizedDescription
+                await MainActor.run { [weak self] in
+                    self?.modelDownloadProgress = nil
+                    self?.modelDownloadError = msg
+                }
+            }
+        }
     }
 
     public func setIslandPosition(_ preset: IslandPositionPreset) {
@@ -269,6 +593,7 @@ public final class CloudglideViewModel: ObservableObject {
         if let item = Self.allSubscriptionProviders.first(where: { $0.id == selectedProviderID }) {
             return item.title
         }
+        if selectedProviderID == "openai-api" { return "OpenAI API" }
         return selectedProviderID == "acp-custom" ? (customACPName.isEmpty ? "Custom ACP" : customACPName) : "Agent"
     }
 
@@ -674,11 +999,13 @@ public final class CloudglideViewModel: ObservableObject {
                     }
                     switch ConfirmationIntentClassifier.classify(text, pending: activePending) {
                     case .approve:
+                        self.confirmationNeedsClarification = false
                         if matchesPending {
                             self.respondToConfirmation(approved: true, expectedID: activePending.id, expectedGeneration: activeGen)
                         }
                         return
                     case .deny:
+                        self.confirmationNeedsClarification = false
                         if matchesPending {
                             self.respondToConfirmation(approved: false, expectedID: activePending.id, expectedGeneration: activeGen)
                         } else {
@@ -688,10 +1015,16 @@ public final class CloudglideViewModel: ObservableObject {
                             Task { await self.engine.interrupt(reason: "Action canceled") }
                         }
                         return
+                    case .ambiguous:
+                        // Ask for clarification without executing or cancelling the pending action.
+                        self.prefersSpanishUI = ConfirmationIntentClassifier.looksSpanish(text)
+                        self.confirmationNeedsClarification = true
+                        return
                     case .newInstruction:
                         if Self.shareScreenCommands.contains(command) {
                             return
                         }
+                        self.confirmationNeedsClarification = false
                         self.pendingConfirmation = nil
                         self.pendingConfirmationGeneration = nil
                         self.send(text, voiceMs: MonotonicClock.nowMs() - end, fromVoice: true)
@@ -846,13 +1179,21 @@ public final class CloudglideViewModel: ObservableObject {
             switch ConfirmationIntentClassifier.classify(text, pending: activePending) {
             case .approve:
                 composerText = ""
+                confirmationNeedsClarification = false
                 respondToConfirmation(approved: true, expectedID: activePending.id, expectedGeneration: activeGen)
                 return
             case .deny:
                 composerText = ""
+                confirmationNeedsClarification = false
                 respondToConfirmation(approved: false, expectedID: activePending.id, expectedGeneration: activeGen)
                 return
+            case .ambiguous:
+                composerText = ""
+                prefersSpanishUI = ConfirmationIntentClassifier.looksSpanish(text)
+                confirmationNeedsClarification = true
+                return
             case .newInstruction:
+                confirmationNeedsClarification = false
                 pendingConfirmation = nil
                 pendingConfirmationGeneration = nil
             }
@@ -942,6 +1283,8 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     private func send(_ text: String, voiceMs: Double? = nil, fromVoice: Bool = false, resuming: String? = nil) {
+        prefersSpanishUI = ConfirmationIntentClassifier.looksSpanish(text)
+        confirmationNeedsClarification = false
         cancelWork(keepMic: live)
         clearConsentState()
         let token = generation
@@ -963,6 +1306,37 @@ public final class CloudglideViewModel: ObservableObject {
             if await engine.currentState() != .idle { await engine.interrupt(reason: "New instruction") }
             if restoringFocus { try? await Task.sleep(for: .milliseconds(95)) }
             guard token == generation, !Task.isCancelled else { return }
+
+            // Zero-latency native keyboard fast-path (Cmd+F find-in-page & reliable OS shortcuts).
+            // Executes locally with AX verification and zero LLM tokens; falls through seamlessly
+            // to the visual model whenever a shortcut is not applicable or unverifiable.
+            if permissions.accessibility,
+               let parsedDirect = DesktopRequest.parse(text) {
+                switch parsedDirect {
+                case .findInPage, .shortcut:
+                    localExecutionActive = true
+                    state = .acting(label: Self.desktopStatus(parsedDirect))
+                    let directReply: String? = (try? await AccessibleDesktop.performIfRecognized(
+                        text,
+                        input: inputController,
+                        onMove: { _, _ in },
+                        onClick: {}
+                    )) ?? nil
+                    localExecutionActive = false
+                    guard token == generation, !Task.isCancelled else { return }
+                    if let directReply {
+                        appendActivity(role: "user", text: text)
+                        appendActivity(role: "action", text: directReply)
+                        SoundFeedback.shared.playComplete()
+                        state = isListening ? .listening(partialTranscript: "") : .idle
+                        return
+                    }
+                    state = .thinking(label: "Understanding")
+                default:
+                    break
+                }
+            }
+
             guard !changingProvider, signingIn == nil else {
                 fail("Finish connecting your model first.")
                 return
@@ -1002,7 +1376,7 @@ public final class CloudglideViewModel: ObservableObject {
                 } else {
                     if !fromVoice { composerText = text }
                     if reason.contains("Model error") {
-                        fail("Couldn't connect to " + selectedModel + ". Check Subscriptions.")
+                        fail("Couldn't connect to " + selectedModel + ". Check Settings → Agent.")
                     } else if reason.contains("Screen capture") {
                         fail("Screen unavailable. Check Permissions.")
                     } else { fail(reason) }
@@ -1204,12 +1578,23 @@ public final class CloudglideViewModel: ObservableObject {
             case .copy: return "Copying selection"
             case .selectAll: return "Selecting all"
             case .nextTab, .previousTab: return "Switching tabs"
+            case .newTab: return "Opening new tab"
+            case .closeTab: return "Closing tab"
+            case .reload: return "Reloading page"
+            case .addressBar: return "Focusing address bar"
+            case .goBack: return "Going back"
+            case .goForward: return "Going forward"
+            case .save: return "Saving"
+            case .zoomIn: return "Zooming in"
+            case .zoomOut: return "Zooming out"
             case .tabKey, .shiftTabKey: return "Moving focus"
             case .escape: return "Pressing Escape"
             case .undo: return "Undoing"
             case .redo: return "Redoing"
             case .find: return "Opening Find"
             }
+        case .findInPage(let query):
+            return "Finding \"\(query)\""
         }
     }
 
@@ -1394,16 +1779,18 @@ public final class CloudglideViewModel: ObservableObject {
             preferredModel: selectedModel
         )
         self.providerHealths = healths
+        self.hasCheckedDiagnostics = true
+        self.hasOpenAIAPIKey = APIKeyKeychainStore.resolveOpenAIKey() != nil
+        self.refreshVoiceModels()
         self.sttAvailable = await sttProvider.isAvailable()
         self.metrics = await engine.metricsSnapshot()
 
-        // Zero-setup auto-detection: if the active provider is not signed in on this Mac
-        // (for example on first launch for a user who already logged into Claude Code, OpenCode,
-        // Antigravity, Cursor, or Devin in their terminal), switch automatically to the first
-        // detected signed-in subscription without requiring a manual Connect step.
+        // Zero-setup auto-detection: outside the Welcome Assistant (where the user explicitly confirms
+        // detected subscriptions), switch automatically to the first signed-in subscription.
         let currentAvailable = healths.first(where: { $0.providerID == selectedProviderID })?.available ?? false
         let bestHealth = healths.first(where: { $0.providerID == best.capabilities.providerID })
-        if !currentAvailable,
+        if !showingWelcome,
+           !currentAvailable,
            !changingProvider,
            signingIn == nil,
            bestHealth?.available == true,
@@ -1510,6 +1897,9 @@ public final class CloudglideViewModel: ObservableObject {
                 if ok {
                     let chosenModel = modelsForProvider(item).first ?? item.defaultModel
                     selectProvider(id: providerID, model: chosenModel)
+                    if showingWelcome {
+                        advanceAfterAgentSelection()
+                    }
                 }
             } catch {
                 if !Task.isCancelled { loginMessage = "Couldn't start \(item.title) sign-in." }
@@ -1590,10 +1980,12 @@ public final class CloudglideViewModel: ObservableObject {
                 if self.pendingConfirmation?.id != c.id {
                     self.pendingConfirmation = c
                     self.pendingConfirmationGeneration = self.generation
+                    self.confirmationNeedsClarification = false
                 }
             } else {
                 self.pendingConfirmation = nil
                 self.pendingConfirmationGeneration = nil
+                self.confirmationNeedsClarification = false
             }
         case .partialTranscript(let text):
             self.partialTranscript = text

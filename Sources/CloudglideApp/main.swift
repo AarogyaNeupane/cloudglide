@@ -715,6 +715,12 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         )
 
         island.show()
+        let args = CommandLine.arguments
+        if args.contains("--welcome-manual") {
+            vm.openWelcome(step: .agent, preferManual: true)
+        } else if args.contains("--welcome") || !vm.hasCompletedOnboarding {
+            vm.openWelcome(step: .agent, preferManual: false)
+        }
         // Exclude Cloudglide's own windows from ScreenCaptureKit frames so the model sees the user's desktop cleanly
         let ownIDs: Set<CGWindowID> = Set([island.windowID, overlay.windowID].filter { $0 != 0 })
         Task {
@@ -740,6 +746,7 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         menu.items.last?.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "Welcome Setup…", action: #selector(openWelcome), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Center Island", action: #selector(centerIsland), keyEquivalent: ""))
         let visibilityItem = NSMenuItem(title: "Hide Island", action: #selector(toggleIsland), keyEquivalent: "g")
         menu.addItem(visibilityItem)
@@ -773,6 +780,11 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     @objc private func openSettings() {
         islandController?.show()
         vm.openSettings(tab: .models)
+    }
+
+    @objc private func openWelcome() {
+        islandController?.show()
+        vm.openWelcome(step: .agent, preferManual: false)
     }
 
     @objc private func centerIsland() {

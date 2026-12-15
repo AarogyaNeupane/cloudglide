@@ -10,7 +10,7 @@ import CloudglideMacOS
 /// screen coordinates so movement is 120Hz smooth with zero SwiftUI gesture conflicts.
 public final class FloatingIslandPanel: NSPanel {
     public var allowKeyFocus: Bool = false
-    var canBeginNativeDrag: (() -> Bool)?
+    var canBeginNativeDrag: ((_ event: NSEvent) -> Bool)?
     var onNativeDragBegan: (() -> Void)?
     var onNativeDragMoved: ((_ startOrigin: NSPoint, _ startMouse: NSPoint, _ currentMouse: NSPoint) -> Void)?
     var onNativeDragEnded: (() -> Void)?
@@ -32,7 +32,7 @@ public final class FloatingIslandPanel: NSPanel {
     public override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
-            if event.clickCount == 1, canBeginNativeDrag?() == true {
+            if event.clickCount == 1, canBeginNativeDrag?(event) == true {
                 pendingDragDownScreen = NSEvent.mouseLocation
                 pendingDragStartOrigin = frame.origin
             } else {
@@ -44,7 +44,7 @@ public final class FloatingIslandPanel: NSPanel {
         case .leftMouseDragged:
             if let startMouse = pendingDragDownScreen,
                let startOrigin = pendingDragStartOrigin,
-               canBeginNativeDrag?() == true {
+               canBeginNativeDrag?(event) == true {
                 let currentMouse = NSEvent.mouseLocation
                 let dist = hypot(currentMouse.x - startMouse.x, currentMouse.y - startMouse.y)
                 if dist < Self.dragActivationThreshold {
@@ -194,9 +194,17 @@ public final class FloatingIslandWindowController {
         hostingView.sizingOptions = []
         panel.contentView = hostingView
 
-        panel.canBeginNativeDrag = { [weak self] in
+        panel.canBeginNativeDrag = { [weak self] event in
             guard let self else { return false }
-            return !self.vm.isExpanded && self.vm.pendingConfirmation == nil
+            guard self.vm.pendingConfirmation == nil else { return false }
+            if !self.vm.isExpanded { return true }
+            // When expanded (Welcome, Settings, Composer), allow smooth 120Hz dragging from
+            // the top chrome strip without ever interfering with text selection or scrolling.
+            let localY = event.locationInWindow.y
+            let nearTopStrip = localY >= (self.panel.frame.height - 62)
+            let hitView = self.panel.contentView?.hitTest(event.locationInWindow)
+            let isTextEditor = (hitView is NSTextView) || (hitView is NSTextField)
+            return nearTopStrip && !isTextEditor
         }
         panel.onNativeDragBegan = { [weak self] in
             self?.handleNativeDragBegan()
@@ -315,6 +323,12 @@ public final class FloatingIslandWindowController {
             vm.isSnappedToCenter = snappedCenter
         }
 
+        if vm.isExpanded {
+            let clamped = Self.clampedExpandedOrigin(NSPoint(x: rawX, y: rawY), in: screenFrame)
+            panel.setFrameOrigin(clamped)
+            return
+        }
+
         // Gentle magnetic snap to canonical bottom and top resting rails
         let bottomRailY = Self.bottomRailY(in: screenFrame)
         let topRailY = Self.topRailY(in: screenFrame)
@@ -330,17 +344,19 @@ public final class FloatingIslandWindowController {
     }
 
     private func updateNearTopEdge(panelOrigin: NSPoint, in screenFrame: NSRect, expanded: Bool) {
-        let nearTop: Bool
-        if expanded {
-            let collapsed = Self.resolvedOrigin(preset: vm.islandPosition, screenFrame: screenFrame, expanded: false)
-            let pillTopY = collapsed.y + Self.collapsedBottomPadding + Self.collapsedVisualHeight
-            nearTop = (screenFrame.maxY - pillTopY) < Self.topEdgeFlipThreshold
-        } else {
-            let pillTopY = panelOrigin.y + Self.collapsedBottomPadding + Self.collapsedVisualHeight
-            nearTop = (screenFrame.maxY - pillTopY) < Self.topEdgeFlipThreshold
-        }
+        let collapsed = expanded
+            ? Self.resolvedOrigin(preset: vm.islandPosition, screenFrame: screenFrame, expanded: false)
+            : panelOrigin
+        let pillBottomY = collapsed.y + Self.collapsedBottomPadding
+        let pillTopY = pillBottomY + Self.collapsedVisualHeight
+        let pillMidY = pillBottomY + Self.collapsedVisualHeight / 2
+        let nearTop = (screenFrame.maxY - pillTopY) < Self.topEdgeFlipThreshold
+        let anchorTop = pillMidY > screenFrame.midY
         if vm.islandNearTopEdge != nearTop {
             vm.islandNearTopEdge = nearTop
+        }
+        if vm.islandExpandedAnchorTop != anchorTop {
+            vm.islandExpandedAnchorTop = anchorTop
         }
     }
 
@@ -355,6 +371,32 @@ public final class FloatingIslandWindowController {
         let centerX = screenFrame.midX - Self.panelWidth / 2
         let bottomRailY = Self.bottomRailY(in: screenFrame)
         let topRailY = Self.topRailY(in: screenFrame)
+
+        if vm.isExpanded {
+            // Translate expanded panel position back to its equivalent collapsed anchor so
+            // collapsing returns smoothly to the exact spot where the user dropped the island.
+            let expandedAnchorTop = vm.islandExpandedAnchorTop
+            let collapsedY: CGFloat
+            if expandedAnchorTop {
+                let pillTopY = origin.y + Self.expandedHeight - 6
+                collapsedY = pillTopY - Self.collapsedVisualHeight - Self.collapsedBottomPadding
+            } else {
+                let pillBottomY = origin.y + 6
+                collapsedY = pillBottomY - Self.collapsedBottomPadding
+            }
+            let clamped = Self.clampedCollapsedOrigin(NSPoint(x: origin.x, y: collapsedY), in: screenFrame)
+            let bounds = Self.collapsedOriginBounds(in: screenFrame)
+            let spanX = max(1, bounds.maxX - bounds.minX)
+            let spanY = max(1, bounds.maxY - bounds.minY)
+            let xRatio = min(1, max(0, (clamped.x - bounds.minX) / spanX))
+            let yRatio = min(1, max(0, (clamped.y - bounds.minY) / spanY))
+            vm.islandPosition = .custom
+            UserDefaults.standard.set(IslandPositionPreset.custom.rawValue, forKey: "islandPositionPreset")
+            UserDefaults.standard.set(Double(xRatio), forKey: "islandCustomXRatio")
+            UserDefaults.standard.set(Double(yRatio), forKey: "islandCustomYRatio")
+            updateNearTopEdge(panelOrigin: clamped, in: screenFrame, expanded: false)
+            return
+        }
 
         if abs(origin.x - centerX) <= 4 && abs(origin.y - bottomRailY) <= 4 {
             vm.islandPosition = .bottomCenter

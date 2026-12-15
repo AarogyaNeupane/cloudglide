@@ -325,7 +325,11 @@ struct CloudglideTestRunner {
             ("StrokeTrajectory Catmull-Rom splines & drawPath JSON/streaming parser", testStrokeTrajectoryAndDrawPathParsing),
             ("TurnEngine multi-stroke canvas drawPath continuity & app-switch guard", testMultiStrokeCanvasDrawingContinuity),
             ("Annotations complete in 1 turn, accumulate inline & support multi-stroke freehand", testAnnotationNoLoopAndMultiStroke),
-            ("InputController key chord aliases, move fallback & safe move replan", testKeyChordsAndMoveRecovery)
+            ("InputController key chord aliases, move fallback & safe move replan", testKeyChordsAndMoveRecovery),
+            ("OnboardingEvaluator Flow A auto-detect, Flow B manual fallback & credential redaction", testOnboardingFlowsAndCredentialRedaction),
+            ("SafetyPolicy reduces friction on explicit routine sends while blocking accidental drafts & high-impact actions", testRoutineSendConfirmationPolicy),
+            ("LocalVoiceModelOption catalog (Cohere 2 default + Parakeet/Whisper/Moonshine) & OpenAI API registry", testVoiceCatalogAndOpenAIRegistry),
+            ("Zero-latency native findInPage & OS keyboard shortcuts parsing", testNativeFindInPageAndKeyboardShortcuts)
         ]
 
         print("=== Cloudglide Automated Test Suite (\(suite.count) tests) ===")
@@ -473,6 +477,23 @@ struct CloudglideTestRunner {
                 "Expected '\(newOrder)' to route as newInstruction"
             )
         }
+        // Ambiguous replies must ask for clarification without executing or silently cancelling
+        for unclear in [
+            "maybe", "not sure", "I don't know", "hmm", "depends",
+            "quizás", "tal vez", "no sé", "puede ser", "depende", "a ver"
+        ] {
+            try expectEqual(
+                ConfirmationIntentClassifier.classify(unclear, pending: sendPending),
+                .ambiguous,
+                "Expected '\(unclear)' to route as ambiguous"
+            )
+        }
+        try expectEqual(ConfirmationIntentClassifier.confirmationPromptHint(spanish: true, needsClarification: false), "¿Continuar? Sí o no")
+        try expectEqual(ConfirmationIntentClassifier.confirmationPromptHint(spanish: false, needsClarification: false), "Continue? Yes or no")
+        try expectEqual(ConfirmationIntentClassifier.confirmationPromptHint(spanish: true, needsClarification: true), "No quedó claro. ¿Continuar? Sí o no")
+        try expectEqual(ConfirmationIntentClassifier.confirmationPromptHint(spanish: false, needsClarification: true), "Not clear. Continue? Yes or no")
+        try expect(ConfirmationIntentClassifier.looksSpanish("manda este prompt por favor"))
+        try expect(!ConfirmationIntentClassifier.looksSpanish("please send this prompt now"))
 
         // Verify zero-token bilingual VoiceSleepClassifier (English + Spanish)
         for sleepPhrase in [
@@ -2431,5 +2452,223 @@ struct CloudglideTestRunner {
         let result = await engine.submitInstruction("Click upload")
         try expect(result.succeeded, "Safe .move failure should recover on the next step instead of hard-aborting")
         try expectEqual(await provider.callCount, 2)
+    }
+
+    static func testOnboardingFlowsAndCredentialRedaction() async throws {
+        let catalog: [OnboardingEvaluator.CatalogEntry] = [
+            .init(id: "codex-subscription", title: "ChatGPT / Codex", defaultModel: "gpt-6.2-sol", fallbackModels: ["gpt-6.2-sol"]),
+            .init(id: "claude-subscription", title: "Claude Code", defaultModel: "claude-sonnet-4-6", fallbackModels: ["claude-sonnet-4-6"]),
+            .init(id: "acp-opencode", title: "OpenCode", defaultModel: "opencode/nemotron-3.5-super-vl-free", fallbackModels: ["opencode/nemotron-3.5-super-vl-free"])
+        ]
+
+        func makeHealth(id: String, available: Bool, reason: String, defaultModel: String) -> ProviderHealth {
+            ProviderHealth(
+                providerID: id,
+                available: available,
+                reason: reason,
+                capabilities: ProviderCapabilities(
+                    providerID: id,
+                    displayName: id,
+                    authMode: .subscriptionCLI,
+                    streamingAudioInput: false,
+                    streamingAudioOutput: false,
+                    streamingVideoInput: false,
+                    supportsImages: true,
+                    supportsTools: true,
+                    supportsStructuredOutput: true,
+                    supportsCancellation: true,
+                    recommendedPipeline: .cascadedBatch,
+                    defaultModel: defaultModel,
+                    availableModels: [defaultModel],
+                    notes: ""
+                )
+            )
+        }
+
+        // 0. Before diagnostics finish -> .checking
+        let checking = OnboardingEvaluator.evaluate(healths: [], hasCheckedDiagnostics: false, catalog: catalog, preferManual: false)
+        try expectEqual(checking, .checking, "Before scan finishes, onboarding must be in .checking state")
+
+        // 1. Flow A: Compatible signed-in subscription detected (even if raw reason had email/token!) -> .detected with sanitized status
+        let detectedHealths = [
+            makeHealth(id: "codex-subscription", available: true, reason: "Signed in as user@example.com with sk-secret1234567890", defaultModel: "gpt-6.2-sol"),
+            makeHealth(id: "claude-subscription", available: false, reason: "CLI not found", defaultModel: "claude-sonnet-4-6"),
+            makeHealth(id: "acp-opencode", available: true, reason: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef123456", defaultModel: "opencode/nemotron-3.5-super-vl-free")
+        ]
+        let flowA = OnboardingEvaluator.evaluate(healths: detectedHealths, hasCheckedDiagnostics: true, catalog: catalog, preferManual: false)
+        guard case .detected(let candidates) = flowA else {
+            throw TestFailure(message: "Flow A must enter .detected when signed-in subscriptions exist")
+        }
+        try expectEqual(candidates.count, 2, "Flow A should expose both detected compatible subscriptions")
+        try expectEqual(candidates[0].id, "codex-subscription")
+        try expectEqual(candidates[0].safeStatusLabel, "Signed in on this Mac")
+        try expect(!candidates[0].safeStatusLabel.contains("@"), "Must never leak email addresses")
+        try expect(!candidates[0].safeStatusLabel.contains("sk-"), "Must never leak API keys/tokens")
+
+        // 2. Flow A -> Flow B override when user clicks Configure manually
+        let manualOverride = OnboardingEvaluator.evaluate(healths: detectedHealths, hasCheckedDiagnostics: true, catalog: catalog, preferManual: true)
+        try expectEqual(manualOverride, .manual, "User choosing manual setup must enter .manual even when subscriptions are detected")
+
+        // 3. Flow B: No compatible subscription detected -> automatic fallback to .manual
+        let noneDetected = [
+            makeHealth(id: "codex-subscription", available: false, reason: "Signed out", defaultModel: "gpt-6.2-sol"),
+            makeHealth(id: "claude-subscription", available: false, reason: "CLI not found", defaultModel: "claude-sonnet-4-6"),
+            makeHealth(id: "acp-opencode", available: false, reason: "CLI not found", defaultModel: "opencode/nemotron-3.5-super-vl-free")
+        ]
+        let flowB = OnboardingEvaluator.evaluate(healths: noneDetected, hasCheckedDiagnostics: true, catalog: catalog, preferManual: false)
+        try expectEqual(flowB, .manual, "Flow B must enter .manual automatically when no compatible subscription is detected")
+
+        // 4. Direct sanitizer redaction checks
+        try expectEqual(OnboardingEvaluator.sanitizeCredentialFreeStatus("api_key=abc1234567890"), "Signed in on this Mac")
+        try expectEqual(OnboardingEvaluator.sanitizeCredentialFreeStatus("gho_1234567890abcdef"), "Signed in on this Mac")
+        try expectEqual(OnboardingEvaluator.sanitizeCredentialFreeStatus("Ready on this Mac"), "Ready on this Mac")
+
+        // 5. Mandatory Cohere 2 voice model gate before completing onboarding
+        try expect(!OnboardingEvaluator.canCompleteOnboarding(sttAvailable: false), "Onboarding must NOT complete until Cohere 2 model is installed")
+        try expect(OnboardingEvaluator.canCompleteOnboarding(sttAvailable: true), "Onboarding can complete once Cohere 2 model is installed")
+    }
+
+    static func testRoutineSendConfirmationPolicy() async throws {
+        let policy = SafetyPolicy()
+        let clickSend = DesktopAction(kind: .click, x: 500, y: 780, reason: "Click Send button")
+        let pressEnter = DesktopAction(kind: .pressKey, key: "return", reason: "Submit prompt")
+
+        // 1. Explicit routine send in clearly targeted active chat -> NO redundant confirmation
+        for explicitSend in [
+            "manda este prompt",
+            "envía este mensaje",
+            "escribe hola y envíalo",
+            "send this prompt",
+            "submit this in the active chat"
+        ] {
+            let a1 = policy.assess(action: clickSend, targetApp: "T3 Code", bundleID: "dev.t3.code", userInstruction: explicitSend, windowTitle: "Cloudglide")
+            try expectEqual(a1.tier, .reversible, "Explicit routine send '\(explicitSend)' in active chat must not ask again")
+            let a2 = policy.assess(action: pressEnter, targetApp: "Slack", bundleID: "com.tinyspeck.slackmacgap", userInstruction: explicitSend, windowTitle: "#design")
+            try expectEqual(a2.tier, .reversible, "Explicit routine Return send '\(explicitSend)' in clear active Slack channel must not ask again")
+        }
+
+        // 2. Draft / dictation only -> MUST keep confirmation (zero accidental sends!)
+        for draftOnly in [
+            "dicta: llego en diez minutos",
+            "prepara un borrador diciendo que lo reviso mañana",
+            "solo escribe hola equipo",
+            "escribe esto pero no lo envíes",
+            "draft a reply saying thanks",
+            "just type hello without sending",
+            ""
+        ] {
+            let a1 = policy.assess(action: clickSend, targetApp: "T3 Code", bundleID: "dev.t3.code", userInstruction: draftOnly, windowTitle: "Cloudglide")
+            try expectEqual(a1.tier, .consequential, "Draft/dictation '\(draftOnly)' must NEVER auto-send without confirmation")
+            let a2 = policy.assess(action: pressEnter, targetApp: "Slack", bundleID: "com.tinyspeck.slackmacgap", userInstruction: draftOnly, windowTitle: "#design")
+            try expectEqual(a2.tier, .consequential, "Draft/dictation '\(draftOnly)' Return in Slack must require confirmation")
+        }
+
+        // 3. Ambiguous destination or uncertain send intent -> MUST ask confirmation
+        for ambiguous in [
+            "envíalo a algún chat",
+            "manda esto a alguien",
+            "no sé a quién mandarlo",
+            "send it to someone",
+            "maybe send this"
+        ] {
+            let a = policy.assess(action: clickSend, targetApp: "Slack", bundleID: "com.tinyspeck.slackmacgap", userInstruction: ambiguous, windowTitle: "#general")
+            try expectEqual(a.tier, .consequential, "Ambiguous send '\(ambiguous)' must ask confirmation")
+        }
+
+        // 4. High-impact / sensitive actions (broadcast, payment, delete, Mail, System Settings) -> ALWAYS confirm!
+        let broadcast = policy.assess(action: clickSend, targetApp: "Slack", bundleID: "com.tinyspeck.slackmacgap", userInstruction: "manda esto a @everyone en todos los canales", windowTitle: "#announcements")
+        try expectEqual(broadcast.tier, .consequential, "Broadcast to @everyone must still require confirmation")
+
+        let payment = policy.assess(action: clickSend, targetApp: "Safari", bundleID: "com.apple.Safari", userInstruction: "envía el pago de 500 dólares", windowTitle: "Checkout")
+        try expectEqual(payment.tier, .consequential, "Payment send must still require confirmation")
+
+        let mailSend = policy.assess(action: clickSend, targetApp: "Mail", bundleID: "com.apple.mail", userInstruction: "envía este correo", windowTitle: "New Message")
+        try expectEqual(mailSend.tier, .consequential, "External Mail send must still require confirmation")
+
+        let deleteAction = DesktopAction(kind: .click, x: 400, y: 300, reason: "Delete project permanently")
+        let delAssess = policy.assess(action: deleteAction, targetApp: "T3 Code", bundleID: "dev.t3.code", userInstruction: "send and delete project", windowTitle: "Cloudglide")
+        try expectEqual(delAssess.tier, .consequential, "Destructive delete must still require confirmation")
+
+        // 5. End-to-end TurnEngine test: "manda este prompt" sends directly without confirmationRequired event!
+        actor ConfirmSpy: TurnEventListener {
+            private(set) var confirmationCount = 0
+            func onEvent(_ event: TurnEvent) async {
+                if case .confirmationRequired = event { confirmationCount += 1 }
+            }
+        }
+        let spy = ConfirmSpy()
+        let frame = makeFrame(seq: 1, hash: 0x3333_4444_5555_6666, app: "T3 Code", bundleID: "dev.t3.code", windowTitle: "Cloudglide")
+        let desktop = FakeDesktopExecutor()
+        let engine = TurnEngine(
+            provider: ScriptedModelProvider(decisions: [
+                ModelDecision(spokenReply: "", statusLabel: "Sending", actions: [clickSend], needsVerification: false, done: true)
+            ]),
+            screen: ScriptedScreenCapture(latestFrames: [.success(frame)], freshFrames: [.success(frame)]),
+            desktop: desktop,
+            memory: try MemoryStore(databasePath: ":memory:"),
+            safety: SafetyPolicy(requireConfirmationForConsequential: true),
+            config: TurnEngineConfig(maxStepsPerTurn: 2, verificationSettleMs: 0)
+        )
+        _ = await engine.addListener(spy)
+        let res = await engine.submitInstruction("manda este prompt")
+        try expect(res.succeeded, "Explicit 'manda este prompt' should complete directly")
+        try expectEqual(await spy.confirmationCount, 0, "Explicit routine send in active chat must not trigger confirmation dialog")
+        try expectEqual(await desktop.executedActions.count, 1)
+    }
+
+    static func testVoiceCatalogAndOpenAIRegistry() async throws {
+        // 1. Default local voice model MUST be Cohere 2 Nano, with famous fast alternatives including Parakeet v3
+        try expectEqual(LocalVoiceModelOption.defaultModel.id, "cohere-transcribe-2.0-nano")
+        try expect(LocalVoiceModelOption.defaultModel.isDefault, "Cohere 2 must be flagged as default")
+        let ids = LocalVoiceModelOption.catalog.map(\.id)
+        try expectEqual(ids, [
+            "cohere-transcribe-2.0-nano",
+            "parakeet-tdt-0.6b-v3",
+            "whisper-large-v3-turbo",
+            "moonshine-streaming-small"
+        ])
+        for option in LocalVoiceModelOption.catalog {
+            try expectEqual(option.expectedSHA256.count, 64, "Model \(option.id) must pin a 64-char SHA-256 digest")
+            try expect(option.expectedBytes > 100_000_000, "Model \(option.id) must have verified byte size")
+            try expect(option.downloadURL.absoluteString.hasPrefix("https://huggingface.co/handy-computer/"))
+        }
+        try expectEqual(LocalVoiceModelOption.option(id: "unknown-id").id, LocalVoiceModelOption.cohere2.id)
+
+        // 2. OpenAI API provider creation & multi-model list
+        let openAI = ProviderRegistry.makeProvider(id: "openai-api", model: "gpt-4.1")
+        try expectEqual(openAI.capabilities.providerID, "openai-api")
+        try expectEqual(openAI.capabilities.defaultModel, "gpt-4.1")
+        try expect(openAI.capabilities.availableModels.contains("gpt-4.1"))
+        try expect(openAI.capabilities.availableModels.contains("gpt-4o"))
+    }
+
+    static func testNativeFindInPageAndKeyboardShortcuts() async throws {
+        // 1. Spanish & English find-in-page preserves literal query verbatim
+        try expectEqual(DesktopRequest.parse("busca la palabra Swift en esta página"), .findInPage(query: "Swift"))
+        try expectEqual(DesktopRequest.parse("busca \"API Key\" en la página"), .findInPage(query: "API Key"))
+        try expectEqual(DesktopRequest.parse("por favor encuentra Parakeet en esta página"), .findInPage(query: "Parakeet"))
+        try expectEqual(DesktopRequest.parse("find the word Cloudglide on this page"), .findInPage(query: "Cloudglide"))
+        try expectEqual(DesktopRequest.parse("search this page for Parakeet"), .findInPage(query: "Parakeet"))
+        try expectEqual(DesktopRequest.parse("look for Metal on this page"), .findInPage(query: "Metal"))
+        try expectEqual(DesktopRequest.parse("busca eso en esta página"), nil, "Ambiguous pronoun must not trigger literal Cmd+F")
+        try expectEqual(DesktopRequest.parse("don't zoom in yet"), nil, "Negated phrase must never trigger fast shortcut")
+        try expectEqual(DesktopRequest.parse("zoom in and click on the chart"), nil, "Compound sentence must go to visual model, never trigger mid-sentence")
+        try expectEqual(DesktopRequest.parse("acerca de este proyecto"), nil, "Mid-sentence 'acerca de' must never trigger zoom")
+
+        // 2. Zero-latency universal native OS shortcuts
+        try expectEqual(DesktopRequest.parse("nueva pestaña"), .shortcut(.newTab))
+        try expectEqual(DesktopRequest.parse("new tab"), .shortcut(.newTab))
+        try expectEqual(DesktopRequest.parse("cierra esta pestaña"), .shortcut(.closeTab))
+        try expectEqual(DesktopRequest.parse("close tab"), .shortcut(.closeTab))
+        try expectEqual(DesktopRequest.parse("recarga la página"), .shortcut(.reload))
+        try expectEqual(DesktopRequest.parse("reload page"), .shortcut(.reload))
+        try expectEqual(DesktopRequest.parse("barra de direcciones"), .shortcut(.addressBar))
+        try expectEqual(DesktopRequest.parse("ve atrás"), .shortcut(.goBack))
+        try expectEqual(DesktopRequest.parse("go forward"), .shortcut(.goForward))
+        try expectEqual(DesktopRequest.parse("guarda"), .shortcut(.save))
+        try expectEqual(DesktopRequest.parse("zoom in a bit"), .shortcut(.zoomIn))
+        try expectEqual(DesktopRequest.parse("zoom out"), .shortcut(.zoomOut))
+        try expectEqual(DesktopRequest.parse("aleja un poco"), .shortcut(.zoomOut))
+        try expectEqual(DesktopRequest.parse("make bigger"), nil, "Ambiguous 'make bigger' must go to visual model")
     }
 }
