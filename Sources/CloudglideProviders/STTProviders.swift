@@ -1,5 +1,6 @@
 import CTranscribe
 @preconcurrency import AVFoundation
+import Darwin
 @preconcurrency import Dispatch
 import Foundation
 import os
@@ -670,7 +671,7 @@ public actor CohereSTTProvider: STTProvider {
 
     private var pressureMonitor: PressureMonitor?
     private var pendingUnloadAfterCompute = false
-    private var idleUnloadTimeoutSeconds: TimeInterval? = 600
+    private var idleUnloadTimeoutSeconds: TimeInterval? = TimeInterval(CohereSTTProvider.recommendedIdleUnloadSeconds())
     private var idleTask: Task<Void, Never>?
 
     private func observeMemoryPressure() {
@@ -729,10 +730,21 @@ public actor CohereSTTProvider: STTProvider {
     }
 
     public func runtimeDiagnostics() -> String {
+        let pCores = Self.performanceCoreCount()
+        let threads = Self.optimalCPUThreadCount(
+            performanceCoreCount: pCores, activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount
+        )
+        let pCoreSummary = pCores.map { " (\($0) P-cores)" } ?? ""
+        let idlePolicySummary: String
+        if let seconds = idleUnloadTimeoutSeconds, seconds.isFinite, seconds > 0 {
+            idlePolicySummary = String(format: "%.0fs", seconds.rounded())
+        } else {
+            idlePolicySummary = "disabled"
+        }
         var lines = [
             "\(activeOption.displayName) (\(activeOption.id)) · \(runtime == nil ? "unloaded" : "loaded")",
             "Backend: \(runtime?.backendName ?? "inactive") · Metal available: \(transcribe_backend_available(TRANSCRIBE_BACKEND_METAL))",
-            "KV cache: F16 · CPU threads: \(Self.optimalCPUThreadCount())"
+            "KV cache: F16 · CPU threads: \(threads)\(pCoreSummary) · Idle unload: \(idlePolicySummary)"
         ]
         let current = runtime.flatMap { deviceInfo(transcribe_model_device($0.model)) }
         let needsScan = current == nil || current?.memory_total == 0 || copiedString(current?.description).isEmpty
@@ -791,13 +803,45 @@ public actor CohereSTTProvider: STTProvider {
     }
 }
 
+// MARK: - Hardware defaults
+
+extension CohereSTTProvider {
+    public static func performanceCoreCount() -> Int? {
+        var count: Int32 = 0
+        var size = MemoryLayout.size(ofValue: count)
+        guard sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0, count > 0 else { return nil }
+        return Int(count)
+    }
+
+    public static func optimalCPUThreadCount(performanceCoreCount: Int?, activeProcessorCount: Int) -> Int {
+        if let performanceCoreCount, performanceCoreCount > 0 {
+            return min(8, max(2, performanceCoreCount))
+        }
+        return min(8, max(2, activeProcessorCount / 2))
+    }
+
+    public static func optimalCPUThreadCount() -> Int {
+        optimalCPUThreadCount(
+            performanceCoreCount: performanceCoreCount(),
+            activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount
+        )
+    }
+
+    public static func optimalCPUThreadCount(activeProcessorCount: Int) -> Int {
+        optimalCPUThreadCount(performanceCoreCount: nil, activeProcessorCount: activeProcessorCount)
+    }
+
+    public static func recommendedIdleUnloadSeconds(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> UInt64 {
+        let threshold24GiB: UInt64 = 24 * 1_073_741_824
+        return physicalMemoryBytes >= threshold24GiB ? 1_800 : 600
+    }
+}
+
 // MARK: - Audio conditioning and transcript cleanup
 
 extension CohereSTTProvider {
-    public static func optimalCPUThreadCount(activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount) -> Int {
-        min(4, max(2, activeProcessorCount / 2))
-    }
-
     public static func preconditionPCM(_ samples: [Float], sampleRate: Int = 16_000) -> [Float] {
         SpeechVADEngine.conditionForSTT(samples, sampleRate: sampleRate, trimSilence: true)
     }

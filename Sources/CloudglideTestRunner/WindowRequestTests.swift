@@ -243,6 +243,8 @@ public enum WindowRequestTests {
         try await testLayoutExecution()
         try await testLayoutProtections()
         try testTypingChunks()
+        try testLiveExecutionGuard()
+        try await testProtectedAppLaunch(on: MacOSInputController())
         try testSafetyPolicy()
         try testCredentialManagers()
         try testReplyClassifiers()
@@ -603,12 +605,28 @@ public enum WindowRequestTests {
         func chunks(_ string: String, _ limit: Int) -> [Chunk] {
             MacOSInputController.chunkUnicodeUTF16Runs(string, maxUnitsPerChunk: limit)
         }
+        for bundleID in [
+            "com.mitchellh.ghostty", "com.googlecode.iterm2", "net.kovidgoyal.kitty",
+            "org.alacritty", "com.github.wez.wezterm", "com.apple.Terminal",
+            "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "com.tinyspeck.slackmacgap",
+            "com.google.Chrome", "company.thebrowser.Browser", "com.jetbrains.intellij",
+            "com.apple.TextEdit", "com.apple.Notes", ""
+        ] {
+            try checkEqual(MacOSInputController.typingMaxUnitsPerChunk(forBundleID: bundleID), 1, bundleID)
+        }
         try checkEqual(MacOSInputController.chunkUnicodeUTF16Runs(""), [])
+        let family = "👨‍👩‍👧‍👦"
+        let mixed = "ab😀e\u{0301}ñ\(family)\t\r\n"
+        let expected: [Chunk] = [
+            units("a"), units("b"), units("😀"), units("e\u{0301}"), units("ñ"), units(family), .tab, .newline
+        ]
+        try checkEqual(MacOSInputController.chunkUnicodeUTF16Runs(mixed), expected)
+        try checkEqual(chunks(mixed, 1), expected)
         try checkEqual(chunks("abcdefgh", 3), [units("abc"), units("def"), units("gh")])
         try checkEqual(chunks("ab", 0), [units("a"), units("b")])
         try checkEqual(chunks("ab", Int.min), [units("a"), units("b")])
         try checkEqual(chunks("12345678901234567890!", Int.max), [units("12345678901234567890"), units("!")])
-        let batched = MacOSInputController.chunkUnicodeUTF16Runs(String(repeating: "a", count: 200))
+        let batched = chunks(String(repeating: "a", count: 200), 16)
         try checkEqual(batched.count, 13)
         try checkEqual(batched, Array(repeating: units(String(repeating: "a", count: 16)), count: 12) + [units("aaaaaaaa")])
         try checkEqual(chunks("ñá ¡año!", 4), [units("ñá ¡"), units("año!")])
@@ -618,7 +636,6 @@ public enum WindowRequestTests {
         try checkEqual(chunks("a😀🚀b", 3), [units("a😀"), units("🚀b")])
         try checkEqual(chunks("123456789012345🚀", 16), [units("123456789012345"), units("🚀")])
         try checkEqual(chunks("12345678901234🚀b", 16), [units("12345678901234🚀"), units("b")])
-        let family = "👨‍👩‍👧‍👦"
         try checkEqual(chunks("a\(family)b", 3), [units("a"), units(family), units("b")])
         try checkEqual(chunks("123456\(family)!", 16), [units("123456"), units(family + "!")])
         try checkEqual(chunks("\nA\tB\r\n\t\nC", 16), [.newline, units("A"), .tab, units("B"), .newline, .tab, .newline, units("C")])
@@ -640,6 +657,59 @@ public enum WindowRequestTests {
     }
 
     // MARK: - Safety and Reply Classification
+
+    private static let protectedApps = [
+        ("com.1password.1password", "1Password"),
+        ("com.apple.keychainaccess", "Keychain Access"),
+        ("com.apple.Passwords", "Passwords")
+    ]
+
+    private static func testLiveExecutionGuard() throws {
+        func evaluate(_ id: String?, _ name: String?, secure: Bool, keyboard: Bool) -> InputControlError? {
+            MacOSInputController.evaluateLiveExecutionGuard(
+                frontmostBundleID: id, frontmostAppName: name,
+                secureEventInputEnabled: secure, requiresKeyboard: keyboard
+            )
+        }
+        for (id, name) in protectedApps {
+            let reason = "Blocked input to protected credential/security app (\(name))."
+            for keyboard in [false, true] {
+                let error = evaluate(id, name, secure: false, keyboard: keyboard)
+                try checkEqual(error, .blockedBySafetyPolicy(reason))
+                try checkEqual(error?.errorDescription, reason)
+            }
+            // The protected app takes precedence even when Secure Input is also active.
+            try checkEqual(evaluate(id, name, secure: true, keyboard: true), .blockedBySafetyPolicy(reason))
+            for missingName in [nil, ""] {
+                try checkEqual(evaluate(id, missingName, secure: false, keyboard: false),
+                               .blockedBySafetyPolicy("Blocked input to protected credential/security app (\(id))."))
+            }
+        }
+        let secureReason = "Blocked keyboard input while macOS Secure Input (password field) is active."
+        try checkEqual(evaluate("com.apple.Notes", "Notes", secure: true, keyboard: true),
+                       .blockedBySafetyPolicy(secureReason))
+        try checkEqual(evaluate(nil, nil, secure: true, keyboard: true), .blockedBySafetyPolicy(secureReason))
+        try checkEqual(evaluate("com.apple.Notes", "Notes", secure: true, keyboard: false), nil)
+        for keyboard in [false, true] {
+            try checkEqual(evaluate("com.apple.Notes", "Notes", secure: false, keyboard: keyboard), nil)
+        }
+    }
+
+    // Keep the non-Sendable NSRunningApplication result on the controller's actor.
+    private static func testProtectedAppLaunch(on controller: isolated MacOSInputController) async throws {
+        for (id, name) in protectedApps {
+            // A nonexistent URL must still report the safety block before checking the bundle on disk.
+            let application = InstalledApplicationIndex.Application(
+                unverifiedURL: URL(fileURLWithPath: "/nonexistent/\(name).app"), bundleID: id
+            )
+            do {
+                _ = try await controller.launchVerifiedApplication(application)
+                throw AssertionFailure(message: "Unexpectedly launched \(name)")
+            } catch let error as InputControlError {
+                try checkEqual(error, .blockedBySafetyPolicy("Blocked launching or focusing protected credential/security app (\(name))."))
+            }
+        }
+    }
 
     private static func testSafetyPolicy() throws {
         let policy = SafetyPolicy()
