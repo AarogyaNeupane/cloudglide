@@ -55,6 +55,7 @@ public struct FloatingIslandView: View {
         }
     }
     private var active: Bool { busy || vm.isListening || vm.microphoneStarting }
+    private var observeOnly: Bool { vm.safetyModeRaw == "observeOnly" }
     private var compactConfirmation: PendingConfirmation? { vm.isExpanded ? nil : vm.pendingConfirmation }
     private var compactConsent: String? { (vm.isExpanded || compactConfirmation != nil) ? nil : vm.consentNotice }
     private var reply: String? { (vm.isExpanded || compactConfirmation != nil || compactConsent != nil) ? nil : vm.ambientToast }
@@ -77,6 +78,7 @@ public struct FloatingIslandView: View {
 
     private static let settingsTabs: [CloudglideTab] = [.models, .general, .access, .memory]
     private static let appVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    private static let observeTint = Color(red: 0.78, green: 0.92, blue: 1)
     private static let pearl = LinearGradient(
         colors: [.white, Color(red: 0.78, green: 0.92, blue: 1),
                  Color(red: 0.87, green: 0.98, blue: 0.95), .white],
@@ -290,11 +292,14 @@ public struct FloatingIslandView: View {
     private var launcherControls: some View {
         ZStack {
             Button { vm.openComposer() } label: {
-                Text("Control your Mac")
-                    .font(.system(size: 13, weight: .medium))
-                    .fixedSize()
-                    .frame(width: 144, height: 40)
-                    .contentShape(Rectangle())
+                HStack(spacing: 6) {
+                    if observeOnly { observeOnlyIndicator }
+                    Text(observeOnly ? "Observe only" : "Control your Mac")
+                }
+                .font(.system(size: 13, weight: .medium))
+                .fixedSize()
+                .frame(width: 144, height: 40)
+                .contentShape(Rectangle())
             }
             .accessibilityHint("Open the composer.")
 
@@ -318,8 +323,16 @@ public struct FloatingIslandView: View {
                    listening: vm.isListening, audioMeter: vm.audioMeter, floating: !vm.isExpanded && compactConfirmation == nil)
     }
 
+    private var observeOnlyIndicator: some View {
+        Image(systemName: "eye")
+            .foregroundStyle(Self.observeTint)
+            .accessibilityLabel("Observe only")
+            .help(safetyModeCaption)
+    }
+
     @ViewBuilder
     private var statusIndicators: some View {
+        if observeOnly { observeOnlyIndicator }
         if vm.isListening || vm.microphoneStarting {
             Image(systemName: "mic.fill")
                 .font(.system(size: 11, weight: .semibold))
@@ -380,6 +393,7 @@ public struct FloatingIslandView: View {
             HStack(spacing: 9) {
                 if let notice {
                     mark
+                    if observeOnly && !engaged { observeOnlyIndicator }
                     Text(notice).font(.system(size: 13, weight: .medium))
                         .lineLimit(3).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
@@ -461,9 +475,19 @@ public struct FloatingIslandView: View {
                 }
             }
             .frame(width: 30, height: 30)
+            .overlay(alignment: .topTrailing) {
+                if observeOnly {
+                    observeOnlyIndicator
+                        .font(.system(size: 9, weight: .semibold))
+                        .frame(width: 16, height: 16)
+                        .background(Color(white: 0.17), in: Circle())
+                        .offset(x: 4, y: -4)
+                }
+            }
             .contentShape(Circle())
         }
         .accessibilityLabel(description)
+        .accessibilityValue(observeOnly ? "Observe only" : "")
         .buttonStyle(IslandControlStyle())
         .help(description)
     }
@@ -550,6 +574,16 @@ public struct FloatingIslandView: View {
         HStack(spacing: 10) {
             icon("gearshape", "Settings") { vm.openSettings() }
                 .accessibilityValue(vm.activeAgentDisplayName)
+            if observeOnly {
+                Label("Observe only", systemImage: "eye")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Self.observeTint)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(.white.opacity(0.085), in: Capsule())
+                    .accessibilityLabel("Observe only")
+                    .help(safetyModeCaption)
+            }
             Spacer()
             if active || vm.sharing { icon("stop.fill", "Stop", action: vm.stopOrPause) }
             icon(
@@ -605,8 +639,10 @@ public struct FloatingIslandView: View {
 
     private var generalSettingsContent: some View {
         VStack(spacing: 9) {
+            safetyModePicker
             generalPreferences
             diagnosticsCard
+            auditLogCard
             HStack(spacing: 10) {
                 ForEach(IslandPositionPreset.selectablePresets) { preset in
                     positionTile(preset)
@@ -662,6 +698,47 @@ public struct FloatingIslandView: View {
         }
         .frame(maxWidth: .infinity)
         .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: vm.islandPosition)
+    }
+
+    private var safetyModeCaption: String {
+        switch vm.safetyModeRaw {
+        case "observeOnly":
+            return vm.fastLocalActionsEnabled
+                ? "Locate the pointer or inspect a shared screen. Desktop control is blocked."
+                : "The agent can inspect a shared screen. Desktop control is blocked."
+        case "strict":
+            return vm.fastLocalActionsEnabled
+                ? "Blocks instant window and tab closes; allows safe tiling and search."
+                : "Requires stricter confirmation before mutating desktop actions."
+        default:
+            return vm.fastLocalActionsEnabled
+                ? "Local shortcuts can run instantly, including closing windows and tabs."
+                : "Requests go to the agent. Consequential actions need confirmation."
+        }
+    }
+
+    private var safetyModePicker: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 16) {
+                Text("Safety mode").font(.system(size: 13, weight: .medium))
+                Picker("Safety mode", selection: Binding(
+                    get: { vm.safetyModeRaw },
+                    set: { vm.setSafetyMode($0) }
+                )) {
+                    Text("Observe Only").tag("observeOnly")
+                    Text("Strict").tag("strict")
+                    Text("Balanced").tag("balanced")
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .accessibilityHint(safetyModeCaption)
+            }
+            Text(safetyModeCaption)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
+        }
     }
 
     private var generalPreferences: some View {
@@ -787,6 +864,105 @@ public struct FloatingIslandView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue(value ?? "No samples")
+    }
+
+    private var auditLogCard: some View {
+        let entries = vm.actionAuditLog
+        let rowHeight: CGFloat = 44
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Action Audit Log")
+                    .font(.system(size: 13, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(entries.count.formatted())
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .padding(.horizontal, 7)
+                    .frame(height: 18)
+                    .background(.white.opacity(0.09), in: Capsule())
+                    .accessibilityLabel(entries.count == 1 ? "1 action" : "\(entries.count) actions")
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    auditButton(vm.auditCopyFeedback ?? "Copy Log", "doc.on.doc") { vm.copyAuditLog() }
+                        .accessibilityLabel("Copy Log")
+                        .accessibilityValue(vm.auditCopyFeedback ?? "")
+                    auditButton("Clear", "trash") { vm.clearAuditLog() }
+                        .accessibilityLabel("Clear action audit log")
+                }
+                .disabled(entries.isEmpty)
+                .opacity(entries.isEmpty ? 0.45 : 1)
+            }
+            Divider()
+            if entries.isEmpty {
+                Label("No actions recorded yet.", systemImage: "clock.arrow.circlepath")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(minHeight: 32)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(entries) { entry in
+                            auditRow(entry).frame(height: rowHeight)
+                        }
+                    }
+                    .padding(.trailing, 8)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: CGFloat(min(entries.count, 3)) * rowHeight)
+            }
+        }
+        .padding(14)
+        .background { IslandSurface(radius: 16, awake: true) }
+    }
+
+    private func auditButton(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(.white.opacity(0.12), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(IslandControlStyle())
+    }
+
+    private func auditRow(_ entry: ActionAuditEntry) -> some View {
+        let statusColor: Color = switch entry.status {
+        case "Done": .mint
+        case "Failed": .red
+        case "Denied", "Blocked": .orange
+        default: .secondary
+        }
+        return HStack(spacing: 10) {
+            Text(verbatim: entry.source)
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 48, height: 21)
+                .background(.white.opacity(0.09), in: Capsule())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: entry.targetApp)
+                    .font(.system(size: 12, weight: .semibold))
+                    .truncationMode(.middle)
+                Text(verbatim: entry.summary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack(spacing: 5) {
+                    Circle().fill(statusColor).frame(width: 6, height: 6)
+                    Text(verbatim: entry.status).font(.system(size: 11.5, weight: .medium))
+                }
+                Text(entry.timestamp, format: .dateTime.hour().minute().second())
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize()
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .help("\(entry.targetApp) · \(entry.summary)\n\(entry.timestamp.formatted(date: .abbreviated, time: .standard))")
     }
 
     private func positionTile(_ preset: IslandPositionPreset) -> some View {

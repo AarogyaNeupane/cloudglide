@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import os
 import SwiftUI
 import CloudglideCore
 import CloudglideProviders
@@ -70,6 +71,59 @@ public struct ActivityEntry: Identifiable, Sendable {
         self.role = role
         self.text = text
         self.detail = detail
+    }
+}
+
+public struct ActionAuditEntry: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let timestamp: Date
+    public let source: String
+    public let targetApp: String
+    public let summary: String
+    public let status: String
+
+    public init(
+        id: UUID = UUID(), timestamp: Date = Date(), source: String,
+        targetApp: String, summary: String, status: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.source = source
+        self.targetApp = targetApp
+        self.summary = summary
+        self.status = status
+    }
+}
+
+/// Both streamed and final decisions pass through this boundary before macOS receives input.
+package final class SafetyModeDesktopExecutor: DesktopToolExecutor {
+    private let desktop: any DesktopToolExecutor
+    private let mode: OSAllocatedUnfairLock<String>
+
+    package init(desktop: any DesktopToolExecutor, mode: String) {
+        self.desktop = desktop
+        self.mode = OSAllocatedUnfairLock(initialState: CloudglideViewModel.normalizedSafetyMode(mode))
+    }
+
+    fileprivate func updateMode(_ value: String) {
+        mode.withLock { $0 = value }
+    }
+
+    package func execute(action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> ActionOutcome {
+        try Task.checkCancellation()
+        let currentMode = mode.withLock { $0 }
+        let observeOnlyAllowed: Set<DesktopActionKind> = [
+            .move, .scroll, .wait, .annotate, .clearAnnotations, .systemNotify, .finish
+        ]
+        if currentMode == "observeOnly", !observeOnlyAllowed.contains(action.kind) {
+            return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false,
+                                 detail: "Blocked by Observe Only mode.", durationMs: 0)
+        }
+        return try await desktop.execute(action: action, frame: frame, mapper: mapper)
+    }
+
+    package func releaseAllHeldInputs() async {
+        await desktop.releaseAllHeldInputs()
     }
 }
 
@@ -149,6 +203,21 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var fastLocalActionsEnabled: Bool = UserDefaults.standard.object(forKey: "fastLocalActionsEnabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fastLocalActionsEnabled, forKey: "fastLocalActionsEnabled") }
     }
+    nonisolated public static let safetyModeKey = "safetyMode"
+    @Published public var safetyModeRaw: String {
+        didSet {
+            let mode = Self.normalizedSafetyMode(safetyModeRaw)
+            if mode != safetyModeRaw { safetyModeRaw = mode }
+            UserDefaults.standard.set(mode, forKey: Self.safetyModeKey)
+            safetyDesktop.updateMode(mode)
+            syncSafetyModeToEngine()
+            // A shortcut or launch may still be resolving its target off the main actor.
+            if let activeLocalAction, !activeLocalAction.isAllowed(in: mode) {
+                cancelExecutionKeepMic()
+                Task { [inputController] in await inputController.releaseAllHeldInputs() }
+            }
+        }
+    }
     @Published public var soundEffectsEnabled: Bool = UserDefaults.standard.object(forKey: "soundEffectsEnabled") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(soundEffectsEnabled, forKey: "soundEffectsEnabled")
@@ -205,6 +274,9 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var confirmationNeedsClarification: Bool = false
     @Published public var prefersSpanishUI: Bool = Locale.preferredLanguages.first?.lowercased().hasPrefix("es") == true
     @Published public var activity: [ActivityEntry] = []
+    public static let maxAuditEntries = 100
+    @Published public private(set) var actionAuditLog: [ActionAuditEntry] = []
+    private var agentAuditContext: [String: (targetApp: String?, summary: String)] = [:]
 
     public var confirmationVoiceHint: String {
         ConfirmationIntentClassifier.confirmationPromptHint(
@@ -262,6 +334,7 @@ public final class CloudglideViewModel: ObservableObject {
     public let memoryStore: MemoryStore
     public let screenService: ScreenCaptureService
     public let inputController: MacOSInputController
+    private let safetyDesktop: SafetyModeDesktopExecutor
     public let audioCapture: AudioCaptureService
     public let physicalMonitor: PhysicalInputMonitor
     public let engine: TurnEngine
@@ -317,6 +390,8 @@ public final class CloudglideViewModel: ObservableObject {
             if recent.count == Self.maxPromptHistoryEntries { break }
         }
         self.promptHistory = recent.reversed()
+        let safetyMode = Self.normalizedSafetyMode(UserDefaults.standard.string(forKey: Self.safetyModeKey))
+        self.safetyModeRaw = safetyMode
         let effort = Self.normalizedCodexReasoningEffort(UserDefaults.standard.string(forKey: "codexReasoningEffort"))
         self.codexReasoningEffort = effort
         let provider: any ModelProvider
@@ -335,6 +410,7 @@ public final class CloudglideViewModel: ObservableObject {
         self.memoryStore = memoryStore
         self.screenService = ScreenCaptureService()
         self.inputController = MacOSInputController()
+        self.safetyDesktop = SafetyModeDesktopExecutor(desktop: inputController, mode: safetyMode)
         self.audioCapture = AudioCaptureService()
         self.physicalMonitor = PhysicalInputMonitor()
         self.sttProvider = sttProvider
@@ -346,11 +422,12 @@ public final class CloudglideViewModel: ObservableObject {
         self.engine = TurnEngine(
             provider: provider,
             screen: screenService,
-            desktop: inputController,
+            desktop: safetyDesktop,
             memory: memoryStore,
             safety: SafetyPolicy(),
             config: TurnEngineConfig()
         )
+        syncSafetyModeToEngine()
 
         SoundFeedback.shared.isEnabled = soundEffectsEnabled
         configureSTT { [cleanTranscriptEnabled] provider in
@@ -946,7 +1023,7 @@ public final class CloudglideViewModel: ObservableObject {
     private var pendingConfirmationGeneration: Int?
     private var activeEngineTurnGeneration: Int?
     private var lastOverlayReply: String?
-    private var localExecutionActive = false
+    private var activeLocalAction: FastLocalAction?
     private var lastTurnWasVoice = false
     private var generation = 0
 
@@ -981,7 +1058,7 @@ public final class CloudglideViewModel: ObservableObject {
                     if self.isExpanded { self.collapseComposer() }
                 }
             } else {
-                if self.localExecutionActive || self.turn != nil || self.pendingConfirmation != nil || self.activeEngineTurnGeneration != nil {
+                if self.activeLocalAction != nil || self.turn != nil || self.pendingConfirmation != nil || self.activeEngineTurnGeneration != nil {
                     self.cancelExecutionKeepMic()
                 }
                 Task {
@@ -1359,6 +1436,22 @@ public final class CloudglideViewModel: ObservableObject {
         fastLocalActionsEnabled = enabled
     }
 
+    nonisolated package static func normalizedSafetyMode(_ raw: String?) -> String {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "observeonly", "observe-only", "observe_only", "observe": "observeOnly"
+        case "strict": "strict"
+        default: "balanced"
+        }
+    }
+
+    public func setSafetyMode(_ mode: String) {
+        safetyModeRaw = Self.normalizedSafetyMode(mode)
+    }
+
+    private func syncSafetyModeToEngine() {
+        // The coordinator will connect engine.setSafetyMode(...) here at merge.
+    }
+
     public func setSoundEffectsEnabled(_ enabled: Bool) {
         soundEffectsEnabled = enabled
     }
@@ -1631,7 +1724,7 @@ public final class CloudglideViewModel: ObservableObject {
         generation &+= 1
         turn?.cancel()
         turn = nil
-        localExecutionActive = false
+        activeLocalAction = nil
         activeEngineTurnGeneration = nil
         lastOverlayReply = nil
         dismissToast()
@@ -1832,7 +1925,7 @@ public final class CloudglideViewModel: ObservableObject {
                         self.clearConsentState()
                         self.state = self.isListening ? .listening(partialTranscript: "") : .idle
                         self.showAmbientToast("Canceled. Still listening.")
-                    } else if self.localExecutionActive || self.turn != nil || self.activeEngineTurnGeneration != nil {
+                    } else if self.activeLocalAction != nil || self.turn != nil || self.activeEngineTurnGeneration != nil {
                         self.cancelExecutionKeepMic()
                         Task {
                             await self.engine.interrupt(reason: "Canceled by voice")
@@ -1940,7 +2033,7 @@ public final class CloudglideViewModel: ObservableObject {
         generation &+= 1
         turn?.cancel()
         turn = nil
-        localExecutionActive = false
+        activeLocalAction = nil
         activeEngineTurnGeneration = nil
         lastOverlayReply = nil
         pendingConfirmation = nil
@@ -1958,7 +2051,7 @@ public final class CloudglideViewModel: ObservableObject {
         microphoneStarting = false
         turn?.cancel()
         turn = nil
-        localExecutionActive = false
+        activeLocalAction = nil
         activeEngineTurnGeneration = nil
         lastOverlayReply = nil
         pendingConfirmation = nil
@@ -2126,7 +2219,7 @@ public final class CloudglideViewModel: ObservableObject {
             if await engine.currentState() != .idle { await engine.interrupt(reason: "Screen sharing stopped") }
             await inputController.releaseAllHeldInputs()
         }
-        if !localExecutionActive {
+        if activeLocalAction == nil {
             state = isListening ? .listening(partialTranscript: "") : .idle
         }
         if !silent {
@@ -2147,10 +2240,29 @@ public final class CloudglideViewModel: ObservableObject {
         case window(WindowRequest)
         case local(LocalIntent)
         case music(MusicRequest)
+
+        func isAllowed(in mode: String) -> Bool {
+            switch mode {
+            case "observeOnly": self == .local(.locatePointer) || self == .local(.inspectDesktop)
+            case "strict": self != .window(.close) && self != .keyboard(.shortcut(.closeTab))
+            default: true
+            }
+        }
     }
 
     package func fastLocalAction(for text: String) -> FastLocalAction? {
-        guard fastLocalActionsEnabled, pendingConfirmation == nil else { return nil }
+        fastLocalAction(for: text, sharing: sharing)
+    }
+
+    package func fastLocalAction(for text: String, sharing: Bool) -> FastLocalAction? {
+        guard fastLocalActionsEnabled, pendingConfirmation == nil,
+              let action = recognizedLocalAction(for: text), action.isAllowed(in: safetyModeRaw) else { return nil }
+        // Permission to capture a frame does not itself grant consent for this session.
+        if action == .local(.inspectDesktop) && !sharing { return nil }
+        return action
+    }
+
+    private func recognizedLocalAction(for text: String) -> FastLocalAction? {
         if permissions.accessibility {
             if let request = DesktopRequest.parse(text) {
                 switch request {
@@ -2161,8 +2273,6 @@ public final class CloudglideViewModel: ObservableObject {
             if let window = WindowRequest.parse(text) { return .window(window) }
         }
         if let intent = LocalIntent.parse(text), !intent.requiresVisualContinuation(for: text) {
-            // Permission to capture a frame does not itself grant consent for this session.
-            if intent == .inspectDesktop && !sharing { return nil }
             return .local(intent)
         }
         if permissions.accessibility, let music = MusicRequest.parse(text), music == .pause || music == .resume {
@@ -2171,13 +2281,48 @@ public final class CloudglideViewModel: ObservableObject {
         return nil
     }
 
+    private var currentAppName: String {
+        NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+    }
+
+    private func localAuditTarget(_ action: FastLocalAction) -> String {
+        switch action {
+        case .keyboard, .window: currentAppName
+        case .music: "Spotify"
+        case .local(.launch(let name)): name
+        case .local(.youtube): "YouTube"
+        case .local(.inspectDesktop), .local(.locatePointer): "Desktop"
+        }
+    }
+
+    private static func localFailureStatus(_ error: Error) -> String {
+        switch error {
+        case WindowControlError.accessibilityDenied, WindowControlError.blockedByPolicy,
+             WindowControlError.blockedByPrivacy, WindowControlError.blockedBySheet,
+             WindowControlError.controlOccluded, WindowControlError.targetChanged,
+             ScreenCaptureError.permissionDenied, ScreenCaptureError.blockedForSensitiveContent,
+             InputControlError.accessibilityDenied, SpotifyControllerError.accessibilityDenied,
+             SpotifyControllerError.focusLost, SpotifyControllerError.targetInvalidated:
+            "Blocked"
+        default: "Failed"
+        }
+    }
+
     /// Only a verified reply completes the turn. A window failure may occur after dispatch,
     /// so it must never be retried by the model.
     private func performFastLocalAction(
         _ action: FastLocalAction, text: String, fromVoice: Bool, token: Int
     ) async -> Bool {
-        localExecutionActive = true
-        defer { if token == generation { localExecutionActive = false } }
+        activeLocalAction = action
+        let targetApp = localAuditTarget(action)
+        var auditStatus: String?
+        var auditSummary = text
+        defer {
+            if token == generation { activeLocalAction = nil }
+            if let auditStatus {
+                recordAudit(source: "Local", targetApp: targetApp, summary: auditSummary, status: auditStatus)
+            }
+        }
         let onMove: @MainActor @Sendable (Point2D, String) -> Void = { [weak self] point, label in
             guard let self, self.generation == token, !Task.isCancelled else { return }
             self.onCursorMoveRequested?(point, label, true)
@@ -2200,28 +2345,43 @@ public final class CloudglideViewModel: ObservableObject {
                     windowReq, input: inputController, onMove: onMove, onClick: onClick
                 )
             case .local(let intent):
+                if intent == .inspectDesktop, !permissions.screenRecording || !permissions.accessibility {
+                    auditStatus = "Blocked"
+                }
                 reply = try await performLocal(intent, fromVoice: fromVoice)
             case .music(let musicReq):
                 state = .acting(label: musicActionLabel(for: musicReq))
                 reply = try await SpotifyController.perform(musicReq, onMove: onMove, onClick: onClick)
             }
         } catch is CancellationError {
+            auditStatus = "Cancelled"
             if token == generation { state = isListening ? .listening(partialTranscript: "") : .idle }
             return true
         } catch {
-            guard token == generation, !Task.isCancelled else { return true }
+            guard token == generation, !Task.isCancelled else {
+                auditStatus = "Cancelled"
+                return true
+            }
+            auditStatus = Self.localFailureStatus(error)
+            auditSummary = "\(text) · \(error.localizedDescription)"
             if case .window = action {
                 fail(error.localizedDescription)
                 return true
             }
             reply = nil
         }
-        guard token == generation, !Task.isCancelled else { return true }
+        guard token == generation, !Task.isCancelled else {
+            auditStatus = "Cancelled"
+            return true
+        }
+        // A nil reply without an error is a pre-dispatch handoff, not a blocked action.
         guard let reply else {
             holdActivityLabel(nil)
             state = .thinking(label: "Understanding")
             return false
         }
+        auditStatus = auditStatus ?? "Done"
+        auditSummary = MemoryStore.containsLikelySecret(text) == nil ? reply : Self.redactedAuditText
         appendActivity(role: "user", text: text)
         appendActivity(role: "action", text: reply)
         SoundFeedback.shared.playComplete()
@@ -2247,7 +2407,7 @@ public final class CloudglideViewModel: ObservableObject {
             defer {
                 if token == generation {
                     turn = nil
-                    localExecutionActive = false
+                    activeLocalAction = nil
                     activeEngineTurnGeneration = nil
                     finishOneShotVisionIfNeeded()
                 }
@@ -2283,6 +2443,7 @@ public final class CloudglideViewModel: ObservableObject {
             appendActivity(role: "user", text: text)
             await screenService.selectDisplay(Self.pointerDisplayID)
             guard token == generation, !Task.isCancelled else { return }
+            agentAuditContext.removeAll(keepingCapacity: true)
             activeEngineTurnGeneration = token
             let result = await engine.submitInstruction(text, voiceToIntentMs: voiceMs)
             guard token == generation else { return }
@@ -2293,7 +2454,7 @@ public final class CloudglideViewModel: ObservableObject {
                     // The reply is already shown in the floating on-screen card; do not duplicate it in the island.
                     holdActivityLabel(nil)
                     turn = nil
-                    localExecutionActive = false
+                    activeLocalAction = nil
                     activeEngineTurnGeneration = nil
                     state = isListening ? .listening(partialTranscript: "") : .idle
                 } else {
@@ -2551,7 +2712,7 @@ public final class CloudglideViewModel: ObservableObject {
     private func fail(_ message: String) {
         holdActivityLabel(nil)
         turn = nil
-        localExecutionActive = false
+        activeLocalAction = nil
         activeEngineTurnGeneration = nil
         state = isListening ? .listening(partialTranscript: "") : .idle
         appendActivity(role: "system", text: message)
@@ -2567,7 +2728,7 @@ public final class CloudglideViewModel: ObservableObject {
         pendingConfirmationGeneration = nil
         activeEngineTurnGeneration = nil
         lastOverlayReply = nil
-        localExecutionActive = false
+        activeLocalAction = nil
         state = .idle
         Task {
             if await engine.currentState() != .idle { await engine.interrupt(reason: "Stopped") }
@@ -2729,6 +2890,7 @@ public final class CloudglideViewModel: ObservableObject {
             "Agent · \(agent) (\(identifier(selectedProviderID))) · \(identifier(selectedModel))",
             "Voice · \(activeVoiceModel.displayName) · \(sttAvailable ? "available" : "unavailable") · \(Self.normalizedVoiceHotkeyMode(voiceHotkeyModeRaw))",
             "Clean filler words · \(cleanTranscriptEnabled ? "on" : "off")",
+            "Safety mode · \(safetyModeRaw)",
             "Instant local actions · \(fastLocalActionsEnabled ? "on" : "off")"
         ]
         if selectedProviderID == "codex-subscription" {
@@ -2982,12 +3144,93 @@ public final class CloudglideViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Action audit
+
+    private static let redactedAuditText = "[redacted sensitive content]"
+
+    private static func auditText(_ raw: String) -> String {
+        // Check the entire field before shortening it, including multi-line private keys.
+        guard MemoryStore.containsLikelySecret(raw) == nil else { return redactedAuditText }
+        let line = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard line == raw || MemoryStore.containsLikelySecret(line) == nil else { return redactedAuditText }
+        return line.count > 240 ? String(line.prefix(239)) + "…" : line
+    }
+
+    public func recordAudit(source: String, targetApp: String, summary: String, status: String) {
+        let entry = ActionAuditEntry(
+            source: Self.auditText(source), targetApp: Self.auditText(targetApp),
+            summary: Self.auditText(summary), status: Self.auditText(status)
+        )
+        actionAuditLog = [entry] + actionAuditLog.prefix(Self.maxAuditEntries - 1)
+    }
+
+    public func clearAuditLog() {
+        actionAuditLog.removeAll()
+    }
+
+    public func formattedAuditLog() -> String {
+        guard !actionAuditLog.isEmpty else { return "No actions recorded yet." }
+        return actionAuditLog.map { entry in
+            "\(entry.timestamp.ISO8601Format()) · \(entry.source) · \(entry.status) · \(entry.targetApp) · \(entry.summary)"
+        }.joined(separator: "\n")
+    }
+
+    private static let auditCopied = "Log copied"
+    private static let auditCopyFailed = "Couldn’t copy log"
+
+    var auditCopyFeedback: String? {
+        guard ambientToast == Self.auditCopied || ambientToast == Self.auditCopyFailed else { return nil }
+        return ambientToast
+    }
+
+    public func copyAuditLog() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let copied = pasteboard.setString(formattedAuditLog(), forType: .string)
+        showAmbientToast(copied ? Self.auditCopied : Self.auditCopyFailed)
+    }
+
+    private func trackAgentAction(_ action: DesktopAction, targetApp: String? = nil, started: Bool = false) {
+        // Never cache the typed payload. Resolve an unspecified app at dispatch, since an
+        // earlier action in the same proposal may have switched the foreground app.
+        let proposedApp = targetApp ?? agentAuditContext[action.id]?.targetApp ?? action.appName
+        let app = Self.auditText(proposedApp ?? "")
+        let target = app.isEmpty ? (started ? Self.auditText(currentAppName) : nil) : app
+        let summary = action.text.flatMap(MemoryStore.containsLikelySecret) == nil
+            ? Self.auditText(action.reason)
+            : Self.redactedAuditText
+        agentAuditContext[action.id] = (target, summary.isEmpty ? action.kind.rawValue : summary)
+    }
+
+    private func auditAgentOutcome(_ outcome: ActionOutcome) {
+        let context = agentAuditContext.removeValue(forKey: outcome.actionID)
+        let status: String
+        if outcome.succeeded { status = "Done" }
+        else if outcome.cancelled { status = "Cancelled" }
+        else if outcome.detail.localizedCaseInsensitiveContains("blocked") { status = "Blocked" }
+        else if outcome.detail.localizedCaseInsensitiveContains("denied") { status = "Denied" }
+        else { status = "Failed" }
+
+        let action = context?.summary ?? outcome.kind.rawValue
+        let detail = Self.auditText(outcome.detail)
+        let summary: String
+        if action == Self.redactedAuditText || detail == Self.redactedAuditText {
+            summary = Self.redactedAuditText
+        } else if detail.isEmpty || detail == action || (outcome.succeeded && action != outcome.kind.rawValue) {
+            summary = action
+        } else {
+            summary = "\(action) · \(detail)"
+        }
+        recordAudit(source: "Agent", targetApp: context?.targetApp ?? currentAppName, summary: summary, status: status)
+    }
+
     // MARK: - Event Handling
 
-    fileprivate func handleEngineEvent(_ event: TurnEvent) {
+    package func handleEngineEvent(_ event: TurnEvent) {
         let isCurrentTurn = activeEngineTurnGeneration == generation
         switch event {
         case .stateChanged(let newState):
+            if case .idle = newState { agentAuditContext.removeAll(keepingCapacity: true) }
             guard isCurrentTurn else { return }
             if case .idle = newState, isListening {
                 self.state = .listening(partialTranscript: "")
@@ -3010,6 +3253,10 @@ public final class CloudglideViewModel: ObservableObject {
         case .finalTranscript:
             break
         case .modelDecision(let decision, let latencyMs):
+            // The policy can reject a proposal without ever emitting actionStarted.
+            for action in decision.actions where agentAuditContext[action.id] == nil {
+                trackAgentAction(action)
+            }
             guard isCurrentTurn else { return }
             if let title = decision.taskTitle, !title.isEmpty {
                 self.activeTaskTitle = title
@@ -3019,6 +3266,7 @@ public final class CloudglideViewModel: ObservableObject {
                 appendActivity(role: "assistant", text: reply, detail: "\(Int(latencyMs)) ms")
             }
         case .actionStarted(let action, let screenPoint):
+            trackAgentAction(action, started: true)
             guard isCurrentTurn else { return }
             if let pt = screenPoint {
                 let chip = action.reason.isEmpty ? action.kind.rawValue : String(action.reason.prefix(34))
@@ -3028,6 +3276,8 @@ public final class CloudglideViewModel: ObservableObject {
             }
             appendActivity(role: "action", text: action.reason.isEmpty ? action.kind.rawValue : action.reason)
         case .actionCompleted(let outcome):
+            // Denials also arrive here. Recording at the outcome avoids counting the prompt twice.
+            auditAgentOutcome(outcome)
             guard isCurrentTurn else { return }
             if outcome.succeeded, [.click, .rightClick, .doubleClick].contains(outcome.kind) { onClickCompleted?() }
             if !outcome.succeeded { onClearOverlay?() }
@@ -3043,9 +3293,12 @@ public final class CloudglideViewModel: ObservableObject {
             lastOverlayReply = reply
             dismissToast()
             onCursorChatBubble?(reply)
-        case .interrupted:
+        case .interrupted(let reason, _):
+            agentAuditContext.removeAll(keepingCapacity: true)
+            recordAudit(source: "Agent", targetApp: currentAppName, summary: reason, status: "Cancelled")
             onClearOverlay?()
         case .confirmationRequired(let pending):
+            trackAgentAction(pending.action, targetApp: pending.targetApp)
             guard isCurrentTurn else { return }
             self.pendingConfirmation = pending
             self.pendingConfirmationGeneration = self.generation
