@@ -3,6 +3,7 @@ import Foundation
 import Metal
 import os
 import CloudglideCore
+import CloudglideMacOS
 import CloudglideProviders
 import CloudglideUI
 
@@ -21,6 +22,12 @@ enum UIAndMetalOptimizationTests {
             ("Adaptive frame pacing", testFramePacing),
             ("Audio meter and observation", testAudioMeter),
             ("Voice modes, Escape hook, and activity cap", testVoiceModesAndActivity),
+            ("Composer history, draft and persistence", testPromptHistory),
+            ("Local actions, sound, vocabulary and reasoning preferences", testPowerPreferences),
+            ("Local action permission and confirmation checks", testLocalActionRouting),
+            ("Private diagnostics summary", testDiagnosticsSummary),
+            ("Native speech queue and partials", testStreamingQueue),
+            ("Speech fallback and cancellation", testStreamingRecovery),
             ("Feedback WAV buffers", testSoundFeedback),
             ("Shared persistent HTTP session and parsing", testSharedDirectAPISessionAndParsing),
             ("Claude & ACP ordered JSONL framing", testPersistentSessionOrderedFraming),
@@ -211,6 +218,412 @@ enum UIAndMetalOptimizationTests {
         try check(stopHookCalled == 1, "stopOrPause must invoke onStopOrPause hook to cancel active hotkey hold")
         await vm.shutdown()
         return "Voice trigger defaults, Escape hold hook, and 200-entry history"
+    }
+
+    @MainActor
+    private static func withIsolatedPreferences(_ body: @MainActor (UserDefaults) async throws -> Void) async throws {
+        let defaults = UserDefaults.standard
+        let keys = [
+            "composerPromptHistory", "fastLocalActionsEnabled", "soundEffectsEnabled", "cleanTranscriptEnabled",
+            "customVoiceVocabulary", "codexReasoningEffort", "selectedVoiceModelID", "speculativePrewarm"
+        ]
+        let saved = keys.map { ($0, defaults.object(forKey: $0)) }
+        let sound = SoundFeedback.shared.isEnabled
+        defer {
+            for (key, value) in saved {
+                if let value { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+            SoundFeedback.shared.isEnabled = sound
+        }
+        for key in keys { defaults.removeObject(forKey: key) }
+        defaults.set(false, forKey: "speculativePrewarm")
+        defaults.set(LocalVoiceModelOption.moonshineSmall.id, forKey: "selectedVoiceModelID")
+        try await body(defaults)
+    }
+
+    @MainActor
+    private static func withModel(
+        _ speech: TestVoiceTranscriber = TestVoiceTranscriber(),
+        _ body: @MainActor (CloudglideViewModel) async throws -> Void
+    ) async throws {
+        let vm = CloudglideViewModel(
+            memoryStore: try MemoryStore(databasePath: ":memory:"), initialProvider: StubUIModelProvider(),
+            startBackgroundServices: false, sttProvider: speech
+        )
+        do { try await body(vm) }
+        catch {
+            await speech.releaseAll()
+            await vm.shutdown()
+            throw error
+        }
+        await vm.shutdown()
+    }
+
+    @MainActor
+    static func testPromptHistory() async throws -> String {
+        try await withIsolatedPreferences { defaults in
+            let newest = (5..<55).map { "prompt \($0)" }
+            try await withModel { vm in
+                try check(vm.promptHistory.isEmpty && vm.navigatePromptHistory(direction: -1) == nil, "Empty history")
+                for text in [" \n ", "  first ", "first", "second", "first"] {
+                    vm.recordPromptHistory(text)
+                }
+                try check(vm.promptHistory == ["first", "second", "first"], "Only consecutive duplicates should be dropped")
+
+                let draft = " unfinished\nsecond line "
+                vm.composerText = draft
+                let steps: [(Int, String?)] = [
+                    (1, nil), (-1, "first"), (-1, "second"), (-1, "first"), (-1, nil),
+                    (1, "second"), (1, "first"), (1, draft), (1, nil)
+                ]
+                for (index, step) in steps.enumerated() {
+                    let selected = vm.navigatePromptHistory(direction: step.0)
+                    try check(selected == step.1, "History navigation failed at step \(index)")
+                    if let selected { vm.composerText = selected }
+                }
+                _ = vm.navigatePromptHistory(direction: -1)
+                vm.resetPromptHistoryNavigation()
+                vm.composerText = "edited"
+                try check(vm.navigatePromptHistory(direction: -1) == "first", "Edits must restart at newest prompt")
+                try check(vm.navigatePromptHistory(direction: 1) == "edited", "Reset kept an obsolete draft")
+
+                for index in 0..<55 { vm.recordPromptHistory("prompt \(index)") }
+                try check(CloudglideViewModel.maxPromptHistoryEntries == 50 && vm.promptHistory == newest, "History cap or order")
+                try check(defaults.stringArray(forKey: "composerPromptHistory") == newest, "Persisted history cap or order")
+            }
+            try await withModel { vm in
+                try check(vm.promptHistory == newest, "History must survive model recreation")
+                for reply in ["yes", "no", "maybe"] {
+                    vm.pendingConfirmation = PendingConfirmation(
+                        action: DesktopAction(kind: .click, x: 0, y: 0, reason: "Send message"),
+                        riskReason: "Requires confirmation", targetApp: "Mail"
+                    )
+                    vm.composerText = reply
+                    vm.submitComposerText()
+                    try check(vm.composerText.isEmpty && vm.promptHistory == newest,
+                              "Confirmation \(reply) must be consumed without entering history")
+                }
+                // Cancel synchronously before the submitted instruction can perform any action.
+                vm.composerText = "Open Safari"
+                vm.submitComposerText()
+                vm.stopOrPause()
+                try check(vm.promptHistory.last == "Open Safari", "New instruction during confirmation was lost")
+                vm.composerText = "  Describe this page  "
+                vm.submitComposerText()
+                vm.stopOrPause()
+                try check(vm.promptHistory.last == "Describe this page", "Typed instruction was not saved")
+            }
+        }
+        return "Draft restored, bounds respected, latest 50 prompts reloaded in order"
+    }
+
+    @MainActor
+    static func testPowerPreferences() async throws -> String {
+        for effort in ["low", "medium", "high", "ultra"] {
+            try check(CloudglideViewModel.normalizedCodexReasoningEffort(effort.uppercased()) == effort, "Rejected \(effort)")
+        }
+        for invalid in [nil, "", "maximum"] {
+            try check(CloudglideViewModel.normalizedCodexReasoningEffort(invalid) == "low", "Invalid effort fallback")
+        }
+        let terms = "  SwiftUI, \nGhostty, swiftui\r\n VS Code ,GHOSTTY, "
+        try check(CloudglideViewModel.parseCustomVocabulary(terms) == ["SwiftUI", "Ghostty", "VS Code"],
+                  "Vocabulary must trim, deduplicate and preserve first spelling")
+        try await withIsolatedPreferences { defaults in
+            SoundFeedback.shared.isEnabled = false
+            let speech = TestVoiceTranscriber()
+            try await withModel(speech) { vm in
+                try check(vm.fastLocalActionsEnabled && vm.soundEffectsEnabled && SoundFeedback.shared.isEnabled
+                          && !vm.cleanTranscriptEnabled && vm.customVoiceVocabulary.isEmpty && vm.codexReasoningEffort == "low",
+                          "Incorrect preference defaults or unsynchronised sound")
+                vm.setFastLocalActionsEnabled(false)
+                vm.setSoundEffectsEnabled(false)
+                vm.setCleanTranscriptEnabled(true)
+                vm.customVoiceVocabulary = terms
+                vm.setCodexReasoningEffort("HIGH")
+                try check(!SoundFeedback.shared.isEnabled, "Sound switch did not mute cues")
+                try check(defaults.object(forKey: "fastLocalActionsEnabled") as? Bool == false
+                          && defaults.object(forKey: "soundEffectsEnabled") as? Bool == false
+                          && defaults.object(forKey: "cleanTranscriptEnabled") as? Bool == true
+                          && defaults.string(forKey: "customVoiceVocabulary") == terms
+                          && defaults.string(forKey: "codexReasoningEffort") == "high", "Preference setters did not persist")
+                let hints = vm.effectiveSTTVocabularyHints(runningApps: ["Mail", "ghostty", "CloudGlide", "Safari"])
+                try check(hints == ["SwiftUI", "Ghostty", "VS Code", "Cloudglide", "Mail", "Safari"],
+                          "Vocabulary priority or deduplication across apps")
+                try await waitFor("Live settings did not reach speech recognizer") {
+                    await speech.configured(clean: true, terms: ["SwiftUI", "Ghostty", "VS Code", "Cloudglide"])
+                }
+            }
+            SoundFeedback.shared.isEnabled = true
+            let reloaded = TestVoiceTranscriber()
+            try await withModel(reloaded) { vm in
+                try check(!vm.fastLocalActionsEnabled && !vm.soundEffectsEnabled && !SoundFeedback.shared.isEnabled
+                          && vm.cleanTranscriptEnabled && vm.customVoiceVocabulary == terms && vm.codexReasoningEffort == "high",
+                          "Stored preferences were not reapplied")
+                try await waitFor("Stored settings did not reach speech recognizer") {
+                    await reloaded.configured(clean: true, terms: ["SwiftUI", "Ghostty", "VS Code", "Cloudglide"])
+                }
+                vm.fastLocalActionsEnabled = true
+                vm.soundEffectsEnabled = true
+                vm.cleanTranscriptEnabled = false
+                vm.customVoiceVocabulary = "Metal"
+                vm.codexReasoningEffort = "ULTRA"
+                try check(SoundFeedback.shared.isEnabled && defaults.object(forKey: "fastLocalActionsEnabled") as? Bool == true
+                          && defaults.object(forKey: "soundEffectsEnabled") as? Bool == true
+                          && defaults.object(forKey: "cleanTranscriptEnabled") as? Bool == false
+                          && defaults.string(forKey: "customVoiceVocabulary") == "Metal"
+                          && defaults.string(forKey: "codexReasoningEffort") == "ultra", "Direct preference changes were lost")
+                vm.codexReasoningEffort = "unknown"
+                try check(vm.codexReasoningEffort == "low" && defaults.string(forKey: "codexReasoningEffort") == "low",
+                          "Invalid reasoning effort must be normalized on write")
+                try await waitFor("Direct settings changes did not reach speech recognizer") {
+                    await reloaded.configured(clean: false, terms: ["Metal", "Cloudglide"])
+                }
+            }
+        }
+        return "Defaults, setters, direct changes, reload, sound, vocabulary priority and reasoning levels"
+    }
+
+    @MainActor
+    static func testLocalActionRouting() async throws -> String {
+        typealias Route = (String, CloudglideViewModel.FastLocalAction)
+        let independent: [Route] = [
+            ("open Safari", .local(.launch("Safari"))),
+            ("search for Karol G on YouTube", .local(.youtube("Karol G"))),
+            ("where is my cursor", .local(.locatePointer))
+        ]
+        let requiresAccessibility: [Route] = [
+            ("new tab", .keyboard(.shortcut(.newTab))),
+            ("look for Metal on this page", .keyboard(.findInPage(query: "Metal"))),
+            ("pause Spotify", .music(.pause)), ("resume Spotify", .music(.resume)),
+            ("close this window", .window(.close)), ("minimize window", .window(.minimize))
+        ]
+        try await withIsolatedPreferences { _ in
+            try await withModel { vm in
+                for (text, action) in independent {
+                    try check(vm.fastLocalAction(for: text) == action, "Unexpected permission requirement for \(text)")
+                }
+                for (text, _) in requiresAccessibility {
+                    try check(vm.fastLocalAction(for: text) == nil, "Missing Accessibility guard for \(text)")
+                }
+                vm.permissions = PermissionStatus(screenRecording: false, accessibility: true, microphone: "denied")
+                for (text, action) in requiresAccessibility {
+                    try check(vm.fastLocalAction(for: text) == action, "Wrong route with Accessibility for \(text)")
+                }
+                vm.permissions = PermissionStatus(screenRecording: true, accessibility: true, microphone: "denied")
+                for text in ["play Karol G on YouTube", "play Provenza on Spotify", "click the blue icon", "check permissions"] {
+                    try check(vm.fastLocalAction(for: text) == nil, "Visual instruction bypassed screen consent for \(text)")
+                }
+                vm.fastLocalActionsEnabled = false
+                for (text, _) in independent + requiresAccessibility {
+                    try check(vm.fastLocalAction(for: text) == nil, "Disabled local action routed for \(text)")
+                }
+                vm.fastLocalActionsEnabled = true
+                vm.pendingConfirmation = PendingConfirmation(
+                    action: DesktopAction(kind: .click, x: 0, y: 0), riskReason: "Confirm", targetApp: "Mail"
+                )
+                for (text, _) in independent + requiresAccessibility {
+                    try check(vm.fastLocalAction(for: text) == nil, "Pending confirmation bypassed for \(text)")
+                }
+            }
+        }
+        return "Local routing with and without Accessibility, screen consent, opt-out and confirmation guards"
+    }
+
+    @MainActor
+    static func testDiagnosticsSummary() async throws -> String {
+        try await withIsolatedPreferences { _ in
+            try await withModel { vm in
+                vm.selectedProviderID = "codex-subscription"
+                vm.selectedModel = "test-model"
+                vm.openAIAPIKeyInput = "private-openai"
+                vm.directKeyDrafts = ["provider": "private-direct"]
+                vm.goKeyInput = "private-go"
+                vm.customACPCommand = "private-command"
+                vm.composerText = "private-draft"
+                vm.customVoiceVocabulary = "private-term"
+                vm.appendActivity(role: "user", text: "private-activity")
+                let initial = vm.diagnosticsSummary()
+                vm.metrics = await vm.engine.metricsSnapshot()
+                let empty = vm.diagnosticsSummary()
+                for summary in [initial, empty] {
+                    try check(summary.contains("Ready") && summary.contains("0 turns"), "Missing diagnostics idle state")
+                }
+                vm.metrics = SessionMetricsSnapshot(
+                    voiceToIntent: .compute(from: [123.2, 321]),
+                    intentToFirstAction: .compute(from: [456.8, 654]),
+                    actionToVerification: .compute(from: [89, 199]), cancellation: .compute(from: []),
+                    totalTurns: 7, succeededTurns: 5, cancelledTurns: 1, staleFrameRejections: 1,
+                    totalInputTokens: 412, totalOutputTokens: 137
+                )
+                let active = vm.diagnosticsSummary()
+                for summary in [initial, empty, active] {
+                    for field in ["Cloudglide", "Hardware", "macOS", "GB", "Agent", vm.selectedProviderID,
+                                  vm.selectedModel, "Voice", vm.activeVoiceModel.displayName] {
+                        try check(summary.contains(field), "Missing diagnostic field \(field)")
+                    }
+                    try check(!summary.contains("private-"), "Diagnostics included credentials or private user content")
+                }
+                for field in ["7 turns", "Voice → Intent p50", "123 ms", "Intent → Action p50", "457 ms",
+                              "Verify p50", "89 ms", "Tokens", "549"] {
+                    try check(active.contains(field), "Missing metric \(field)")
+                }
+                vm.selectedProviderID = "acp-custom"
+                vm.customACPName = "private-agent"
+                vm.selectedModel = "sk-private-test-identifier"
+                try check(!vm.diagnosticsSummary().contains("private-"), "Unsafe custom agent or model leaked")
+            }
+        }
+        return "Hardware, agent, speech, empty and populated metrics, and sensitive data exclusion"
+    }
+
+    @MainActor
+    private static func waitFor(_ message: String, until predicate: @MainActor () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(await predicate()) {
+            guard ContinuousClock.now < deadline else { throw Failure(message) }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    @MainActor
+    static func testStreamingQueue() async throws -> String {
+        try await withIsolatedPreferences { _ in
+            let speech = TestVoiceTranscriber(paused: [.probe, .feed])
+            try await withModel(speech) { vm in
+                vm.userBeganSpeaking()
+                vm.handleStreamingAudioChunk([1, 2])
+                try await waitFor("Missing streaming probe") { await speech.waiting(.probe) }
+                vm.preview([1, 2])
+                vm.startEndpointCandidate([1, 2])
+                vm.handleStreamingAudioChunk([3])
+                await speech.release(.probe)
+                try await waitFor("Initial speech chunks were dropped") { await speech.waiting(.feed) }
+                vm.handleStreamingAudioChunk([4])
+                await speech.release(.feed)
+                try await waitFor("Native partial did not reach the UI") {
+                    vm.partialTranscript.hasPrefix("partial ") && vm.state == .listening(partialTranscript: vm.partialTranscript)
+                }
+                vm.preview([1, 2, 3, 4])
+                vm.startEndpointCandidate([1, 2, 3, 4])
+                await speech.pause(.feed)
+                vm.handleStreamingAudioChunk([5])
+                try await waitFor("Next feed did not start") { await speech.waiting(.feed) }
+                vm.handleStreamingAudioChunk([6])
+                let completion = vm.decode([1, 2, 3, 4, 5, 6], end: MonotonicClock.nowMs())
+                await speech.release(.feed)
+                await completion.value
+                let session = await speech.events.filter { $0 != .probe }
+                try check(await speech.fed == [1, 2, 3, 4, 5, 6], "Queued audio was dropped, duplicated or reordered")
+                try check(session.first == .begin && session.last == .finalize
+                          && session.dropFirst().dropLast().allSatisfy { $0 == .feed },
+                          "Native stream was interrupted by a preview, endpoint or premature finalization")
+                try check(vm.partialTranscript.isEmpty && vm.state == .idle && vm.activity.isEmpty, "Stale UI after decode")
+            }
+            let cumulative = TestVoiceTranscriber()
+            try await withModel(cumulative) { vm in
+                vm.userBeganSpeaking()
+                vm.preview([1, 2])
+                try await waitFor("Cumulative preview produced no partial") { vm.partialTranscript == "partial 1" }
+                vm.preview([1, 2, 3])
+                vm.startEndpointCandidate([1, 2, 3, 4])
+                await vm.decode([1, 2, 3, 4, 5], end: MonotonicClock.nowMs()).value
+                try check(await cumulative.fed == [1, 2, 3, 4, 5], "Cumulative VAD clips replayed or dropped audio")
+                try check(await cumulative.offline.isEmpty, "Cumulative events reset the native stream")
+            }
+        }
+        return "Audio queued during probe and feed, partial rendered, one native finalization"
+    }
+
+    @MainActor
+    static func testStreamingRecovery() async throws -> String {
+        try await withIsolatedPreferences { _ in
+            let clip: [Float] = [1, 2, 3]
+            let trimmed = TestVoiceTranscriber()
+            try await withModel(trimmed) { vm in
+                vm.userBeganSpeaking()
+                vm.preview(clip + [4])
+                await vm.decode(clip, end: MonotonicClock.nowMs()).value
+                try check(await trimmed.offline == [clip], "A shortened final clip must not use a longer preview")
+            }
+            for mode in [TestVoiceTranscriber.Mode.unsupported, .emptyFinal, .feedError, .finalizeError] {
+                let speech = TestVoiceTranscriber(mode: mode, paused: [.probe])
+                try await withModel(speech) { vm in
+                    vm.userBeganSpeaking()
+                    vm.handleStreamingAudioChunk(clip)
+                    try await waitFor("Missing capability check for \(mode)") { await speech.waiting(.probe) }
+                    let completion = vm.decode(clip, end: MonotonicClock.nowMs())
+                    await speech.release(.probe)
+                    await completion.value
+                    let events = await speech.events
+                    try check(await speech.offline == [clip], "\(mode) must decode the full clip offline exactly once")
+                    if mode == .unsupported {
+                        try check(!events.contains(.begin), "Unsupported recognizer started a stream")
+                    } else {
+                        try check(events.contains(.feed) && (mode == .feedError || events.contains(.finalize)),
+                                  "\(mode) skipped the native path")
+                    }
+                    try check(vm.partialTranscript.isEmpty && vm.state == .idle && vm.activity.isEmpty, "\(mode) left stale UI")
+                }
+            }
+
+            let speech = TestVoiceTranscriber(paused: [.feed])
+            try await withModel(speech) { vm in
+                var partials: [String] = []
+                let subscription = vm.$partialTranscript.sink { partials.append($0) }
+                defer { subscription.cancel() }
+                vm.userBeganSpeaking()
+                vm.handleStreamingAudioChunk([1])
+                try await waitFor("Missing first feed") { await speech.waiting(.feed) }
+                await speech.pause(.reset)
+                vm.userBeganSpeaking()
+                vm.handleStreamingAudioChunk([2])
+                await speech.release(.feed)
+                try await waitFor("Cancelled stream was not reset") { await speech.waiting(.reset) }
+                await speech.release(.reset)
+                try await waitFor("Replacement partial missing") { vm.partialTranscript == "partial 2" }
+                await vm.decode([2], end: MonotonicClock.nowMs()).value
+                let events = await speech.events
+                let lifecycle = events.filter { $0 != .probe && $0 != .feed && $0 != .reset }
+                try check(lifecycle == [.begin, .resetDone, .begin, .finalize], "Reset must finish before replacement stream")
+                try check(!partials.contains("partial 1") && vm.partialTranscript.isEmpty, "Cancelled feed published a late partial")
+            }
+
+            let switching = TestVoiceTranscriber(paused: [.feed])
+            try await withModel(switching) { vm in
+                vm.userBeganSpeaking()
+                vm.handleStreamingAudioChunk(clip)
+                try await waitFor("Model switch needs an active stream") { await switching.waiting(.feed) }
+                vm.selectVoiceModel(.cohere2)
+                vm.preview(clip)
+                vm.startEndpointCandidate(clip)
+                await switching.release(.feed)
+                try await waitFor("Model switch was not applied") { await switching.events.contains(.setModel) }
+                try check(await switching.events.suffix(2) == [.resetDone, .setModel], "Model changed before reset")
+                try check(vm.partialTranscript.isEmpty && vm.state == .idle, "Model switch left a stale partial")
+                vm.userBeganSpeaking()
+                vm.handleStreamingAudioChunk([4])
+                try await waitFor("Model switch stopped new recognition") { vm.partialTranscript == "partial 4" }
+            }
+            try check(await switching.events.suffix(2) == [.resetDone, .close], "Shutdown closed a live stream")
+            try check(await switching.offline.isEmpty, "Retired speech restarted after model change")
+
+            // Some capture sources only deliver the final clip. Stop while its result is still pending.
+            let stopping = TestVoiceTranscriber(mode: .emptyFinal, paused: [.finalize])
+            try await withModel(stopping) { vm in
+                vm.userBeganSpeaking()
+                let completion = vm.decode(clip, end: MonotonicClock.nowMs())
+                try await waitFor("Whole clip did not reach native finalization") { await stopping.waiting(.finalize) }
+                try check(await stopping.fed == clip, "Whole utterance must be fed once when no chunks arrived")
+                vm.stopListening()
+                await stopping.release(.finalize)
+                await completion.value
+                let events = await stopping.events
+                try check(events.last == .resetDone && !events.contains(.offline), "Stopped finalization restarted recognition")
+                try check(vm.state == .idle && vm.partialTranscript.isEmpty && vm.activity.isEmpty, "Late result after stop")
+            }
+        }
+        return "Full-clip fallback on unsupported, failed or empty streams and ordered reset on interruption"
     }
 
     static func testSoundFeedback() throws -> String {
@@ -506,6 +919,86 @@ enum UIAndMetalOptimizationTests {
 
         await vm.shutdown()
         return "Hover cooldown, drag guard, coalescing & PTT bypass verified"
+    }
+}
+
+/// Paused calls deliberately complete even after cancellation to exercise stale-result handling.
+private actor TestVoiceTranscriber: VoiceTranscriber {
+    enum Mode { case normal, unsupported, emptyFinal, feedError, finalizeError }
+    enum Event: Hashable { case probe, begin, feed, reset, resetDone, finalize, offline, setModel, close }
+
+    private let mode: Mode
+    private var paused: Set<Event>
+    private var waiters: [Event: [CheckedContinuation<Void, Never>]] = [:]
+    private var cleanTranscript: Bool?
+    private var vocabulary: [String] = []
+    private(set) var events: [Event] = []
+    private(set) var fed: [Float] = []
+    private(set) var offline: [[Float]] = []
+
+    init(mode: Mode = .normal, paused: Set<Event> = []) {
+        self.mode = mode
+        self.paused = paused
+    }
+
+    func pause(_ event: Event) { paused.insert(event) }
+    func waiting(_ event: Event) -> Bool { waiters[event] != nil }
+    func release(_ event: Event) {
+        paused.remove(event)
+        waiters.removeValue(forKey: event)?.forEach { $0.resume() }
+    }
+    func releaseAll() {
+        for event in paused { release(event) }
+    }
+    private func record(_ event: Event) async {
+        events.append(event)
+        if paused.contains(event) {
+            await withCheckedContinuation { waiters[event, default: []].append($0) }
+        }
+    }
+
+    func isAvailable() async -> Bool { true }
+    func isModelLoaded() -> Bool { true }
+    func prepare() throws -> String { "test" }
+    func setModel(_ model: LocalVoiceModelOption) { events.append(.setModel) }
+    func close() { events.append(.close) }
+    func setCleanTranscript(_ enabled: Bool) { cleanTranscript = enabled }
+    func setVocabularyHint(_ terms: [String]) { vocabulary = terms }
+    func configured(clean: Bool, terms: [String]) -> Bool {
+        cleanTranscript == clean && vocabulary.starts(with: terms)
+    }
+
+    func supportsNativeStreaming() async -> Bool {
+        await record(.probe)
+        return mode != .unsupported
+    }
+    func beginStream(languageHint: String?) async throws { await record(.begin) }
+    func feedStream(_ samples: [Float]) async throws -> STTStreamSnapshot {
+        fed.append(contentsOf: samples)
+        await record(.feed)
+        if mode == .feedError { throw URLError(.cannotDecodeContentData) }
+        let text = "partial \(Int(samples.first ?? 0))"
+        return STTStreamSnapshot(
+            fullText: text, committedText: "", tentativeText: text, revision: fed.count,
+            isFinal: false, resultChanged: true, inputReceivedMs: 1, audioCommittedMs: 0, bufferedMs: 1
+        )
+    }
+    func resetStream() async {
+        await record(.reset)
+        events.append(.resetDone)
+    }
+    func finalizeStream() async throws -> STTResult {
+        await record(.finalize)
+        if mode == .finalizeError { throw URLError(.cannotDecodeContentData) }
+        return result(mode == .emptyFinal ? "  \n" : "cancel")
+    }
+    func transcribe(samples: [Float], languageHint: String?) async throws -> STTResult {
+        offline.append(samples)
+        await record(.offline)
+        return result("cancel")
+    }
+    private func result(_ text: String) -> STTResult {
+        STTResult(text: text, latencyMs: 1, engineID: "test", modelID: "test")
     }
 }
 

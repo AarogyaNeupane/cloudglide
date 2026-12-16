@@ -5,6 +5,25 @@ import CloudglideCore
 import CloudglideProviders
 import CloudglideMacOS
 
+/// The file-based STTProvider interface does not cover live microphone recognition.
+package protocol VoiceTranscriber: Actor {
+    func isAvailable() async -> Bool
+    func isModelLoaded() -> Bool
+    func prepare() throws -> String
+    func setModel(_ model: LocalVoiceModelOption)
+    func setCleanTranscript(_ enabled: Bool)
+    func setVocabularyHint(_ terms: [String])
+    func supportsNativeStreaming() async -> Bool
+    func beginStream(languageHint: String?) async throws
+    func feedStream(_ samples: [Float]) async throws -> STTStreamSnapshot
+    func finalizeStream() async throws -> STTResult
+    func resetStream() async
+    func transcribe(samples: [Float], languageHint: String?) async throws -> STTResult
+    func close()
+}
+
+extension CohereSTTProvider: VoiceTranscriber {}
+
 public enum CloudglideTab: String, CaseIterable, Identifiable {
     case access = "Permissions"
     case live = "Live"
@@ -122,6 +141,44 @@ public final class CloudglideViewModel: ObservableObject {
     private var enteredViaPushToTalk = false
     @Published public var partialTranscript: String = ""
     @Published public var composerText: String = ""
+    public static let maxPromptHistoryEntries = 50
+    @Published public private(set) var promptHistory: [String]
+    private var historyNavigation: (index: Int, draft: String)?
+
+    @Published public var fastLocalActionsEnabled: Bool = UserDefaults.standard.object(forKey: "fastLocalActionsEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(fastLocalActionsEnabled, forKey: "fastLocalActionsEnabled") }
+    }
+    @Published public var soundEffectsEnabled: Bool = UserDefaults.standard.object(forKey: "soundEffectsEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(soundEffectsEnabled, forKey: "soundEffectsEnabled")
+            SoundFeedback.shared.isEnabled = soundEffectsEnabled
+        }
+    }
+    @Published public var cleanTranscriptEnabled: Bool = UserDefaults.standard.bool(forKey: "cleanTranscriptEnabled") {
+        didSet {
+            UserDefaults.standard.set(cleanTranscriptEnabled, forKey: "cleanTranscriptEnabled")
+            configureSTT { [cleanTranscriptEnabled] provider in
+                await provider.setCleanTranscript(cleanTranscriptEnabled)
+            }
+        }
+    }
+    @Published public var customVoiceVocabulary: String = UserDefaults.standard.string(forKey: "customVoiceVocabulary") ?? "" {
+        didSet {
+            UserDefaults.standard.set(customVoiceVocabulary, forKey: "customVoiceVocabulary")
+            refreshSTTVocabularyHints()
+        }
+    }
+    public static let codexReasoningEfforts = ["low", "medium", "high", "ultra"]
+    @Published public var codexReasoningEffort: String {
+        didSet {
+            let effort = Self.normalizedCodexReasoningEffort(codexReasoningEffort)
+            if effort != codexReasoningEffort { codexReasoningEffort = effort }
+            UserDefaults.standard.set(effort, forKey: "codexReasoningEffort")
+            guard oldValue != effort, selectedProviderID == "codex-subscription" else { return }
+            replaceProvider(CodexSubscriptionProvider(model: selectedModel, reasoningEffort: effort))
+        }
+    }
+
     @Published public var hovered = false {
         didSet {
             if hovered && !oldValue && !isDraggingIsland {
@@ -225,7 +282,8 @@ public final class CloudglideViewModel: ObservableObject {
     package private(set) var voicePrearmScheduledCount: Int = 0
     package var voicePrearmHandlerForTesting: (@Sendable () async -> Void)?
 
-    private let sttProvider: CohereSTTProvider
+    private let sttProvider: any VoiceTranscriber
+    private var sttBarrier: Task<Void, Never>?
     /// Prepares likely targets while the user speaks. Nil when `speculativePrewarm` is turned off.
     private let speculation: SpeculationController?
     private var activeProvider: any ModelProvider
@@ -233,27 +291,59 @@ public final class CloudglideViewModel: ObservableObject {
     private var permissionPollTask: Task<Void, Never>?
     private var didBecomeActiveObserver: (any NSObjectProtocol)?
 
-    public init(
+    public convenience init(
         memoryStore: MemoryStore,
         initialProvider: any ModelProvider,
         startBackgroundServices: Bool = true
     ) {
+        let option = LocalVoiceModelOption.option(id: UserDefaults.standard.string(forKey: "selectedVoiceModelID"))
+        self.init(memoryStore: memoryStore, initialProvider: initialProvider,
+                  startBackgroundServices: startBackgroundServices, sttProvider: CohereSTTProvider(option: option))
+    }
+
+    package init(
+        memoryStore: MemoryStore,
+        initialProvider: any ModelProvider,
+        startBackgroundServices: Bool,
+        sttProvider: any VoiceTranscriber
+    ) {
+        let savedPrompts = UserDefaults.standard.stringArray(forKey: "composerPromptHistory") ?? []
+        var recent: [String] = []
+        for text in savedPrompts.reversed() {
+            let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prompt.isEmpty, recent.last != prompt else { continue }
+            recent.append(prompt)
+            if recent.count == Self.maxPromptHistoryEntries { break }
+        }
+        self.promptHistory = recent.reversed()
+        let effort = Self.normalizedCodexReasoningEffort(UserDefaults.standard.string(forKey: "codexReasoningEffort"))
+        self.codexReasoningEffort = effort
+        let provider: any ModelProvider
+        if let codex = initialProvider as? CodexSubscriptionProvider, codex.reasoningEffort != effort {
+            provider = CodexSubscriptionProvider(
+                model: codex.model,
+                reasoningEffort: effort,
+                serviceTier: codex.serviceTier,
+                codexPath: codex.resolvedCodexPath.isEmpty ? nil : codex.resolvedCodexPath,
+                timeoutSeconds: codex.timeoutSeconds
+            )
+        } else {
+            provider = initialProvider
+        }
         self.voiceHotkeyModeRaw = Self.normalizedVoiceHotkeyMode(UserDefaults.standard.string(forKey: "voiceHotkeyMode"))
         self.memoryStore = memoryStore
         self.screenService = ScreenCaptureService()
         self.inputController = MacOSInputController()
         self.audioCapture = AudioCaptureService()
         self.physicalMonitor = PhysicalInputMonitor()
-        let savedVoiceOption = LocalVoiceModelOption.option(id: UserDefaults.standard.string(forKey: "selectedVoiceModelID"))
-        self.sttProvider = CohereSTTProvider(option: savedVoiceOption)
+        self.sttProvider = sttProvider
         self.speculation = Self.makeSpeculationController()
-        self.selectedVoiceModelID = savedVoiceOption.id
-        self.selectedProviderID = initialProvider.capabilities.providerID
-        self.selectedModel = initialProvider.capabilities.defaultModel
-        self.activeProvider = initialProvider
+        self.selectedProviderID = provider.capabilities.providerID
+        self.selectedModel = provider.capabilities.defaultModel
+        self.activeProvider = provider
 
         self.engine = TurnEngine(
-            provider: initialProvider,
+            provider: provider,
             screen: screenService,
             desktop: inputController,
             memory: memoryStore,
@@ -261,13 +351,19 @@ public final class CloudglideViewModel: ObservableObject {
             config: TurnEngineConfig()
         )
 
+        SoundFeedback.shared.isEnabled = soundEffectsEnabled
+        configureSTT { [cleanTranscriptEnabled] provider in
+            await provider.setCleanTranscript(cleanTranscriptEnabled)
+        }
+        if !customVoiceVocabulary.isEmpty { refreshSTTVocabularyHints() }
         if startBackgroundServices {
             refreshKeychainFlags()
             startPermissionWatcher()
             SoundFeedback.shared.prewarm()
             Task(priority: .utility) { await InstalledApplicationIndex.shared.warmUp() }
-            Task(priority: .utility) { await initialProvider.warmUp() }
-            startupWarmupTask = Task(priority: .utility) { [sttProvider] in
+            Task(priority: .utility) { await provider.warmUp() }
+            startupWarmupTask = Task(priority: .utility) { [sttProvider, sttBarrier] in
+                await sttBarrier?.value
                 guard !Task.isCancelled else { return }
                 guard (try? await sttProvider.prepare()) != nil else { return }
                 guard !Task.isCancelled else { return }
@@ -362,6 +458,10 @@ public final class CloudglideViewModel: ObservableObject {
         Task {
             if tab == .models { await refreshDiagnostics() }
             if tab == .memory { await refreshMemory() }
+            if tab == .general {
+                let snapshot = await engine.metricsSnapshot()
+                if metrics != snapshot { metrics = snapshot }
+            }
         }
     }
 
@@ -637,20 +737,16 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func selectVoiceModel(_ model: LocalVoiceModelOption) {
         cancelVoicePrearm(resetCooldown: true)
+        if model.id != selectedVoiceModelID {
+            cancelVoiceRecognition()
+            finishOneShotVisionIfNeeded()
+        }
         selectedVoiceModelID = model.id
         UserDefaults.standard.set(model.id, forKey: "selectedVoiceModelID")
         refreshVoiceModels()
-        if model.isInstalled {
-            Task { [sttProvider] in
-                await sttProvider.setModel(model)
-                _ = try? await sttProvider.prepare()
-            }
-            sttAvailable = true
-        } else {
-            sttAvailable = false
-            Task { [sttProvider] in
-                await sttProvider.setModel(model)
-            }
+        configureSTT { provider in
+            await provider.setModel(model)
+            if model.isInstalled { _ = try? await provider.prepare() }
         }
     }
 
@@ -666,9 +762,7 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func downloadVoiceModel(_ model: LocalVoiceModelOption) {
         guard modelDownloadTask == nil else { return }
-        cancelVoicePrearm(resetCooldown: true)
-        selectedVoiceModelID = model.id
-        UserDefaults.standard.set(model.id, forKey: "selectedVoiceModelID")
+        selectVoiceModel(model)
         downloadingVoiceModelID = model.id
         modelDownloadError = nil
         modelDownloadProgress = 0.0
@@ -678,7 +772,7 @@ public final class CloudglideViewModel: ObservableObject {
         let previous = retiringModelDownloadTask
         retiringModelDownloadTask = nil
 
-        modelDownloadTask = Task { [weak self, sttProvider] in
+        modelDownloadTask = Task { [weak self] in
             await previous?.value
             do {
                 if !model.isInstalled {
@@ -689,10 +783,11 @@ public final class CloudglideViewModel: ObservableObject {
                         }
                     }
                 }
+                try Task.checkCancellation()
                 guard let self else { return }
                 if self.selectedVoiceModelID == model.id {
-                    await sttProvider.setModel(model)
-                    _ = try? await sttProvider.prepare()
+                    self.configureSTT { provider in _ = try? await provider.prepare() }
+                    await self.sttBarrier?.value
                 }
                 guard self.modelDownloadAttempt == attempt || self.modelDownloadAttempt == nil else { return }
                 self.refreshVoiceModels()
@@ -942,6 +1037,8 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func shutdown() async {
+        modelDownloadTask?.cancel()
+        stopOrPause()
         startupWarmupTask?.cancel()
         startupWarmupTask = nil
         cancelVoicePrearm(resetCooldown: false)
@@ -960,9 +1057,9 @@ public final class CloudglideViewModel: ObservableObject {
         physicalMonitor.stop()
         await engine.stopLiveObservation()
         cancelLogin()
-        stopOrPause()
         if await engine.currentState() != .idle { await engine.interrupt(reason: "Cloudglide quit") }
         await activeProvider.shutdown()
+        await sttBarrier?.value
         await sttProvider.close()
     }
 
@@ -981,6 +1078,119 @@ public final class CloudglideViewModel: ObservableObject {
     private var heldSpeech: (samples: [Float], end: Double)?
     private var holdExceededLimit = false
     private var speechID = 0
+    private var speechCancelled = false
+    private var nativeStreamSession: NativeStreamSession?
+
+    /// One producer on the main actor and one consumer for the lifetime of an utterance.
+    /// Installing the session synchronously also protects the provider during the capability probe.
+    private struct NativeStreamSession {
+        let speechID: Int
+        let input: AsyncStream<[Float]>.Continuation
+        let worker: Task<STTResult?, Error>
+        var chunkSampleCount = 0
+        var capturePrefix: [Float] = []
+    }
+
+    deinit {
+        nativeStreamSession?.worker.cancel()
+        nativeStreamSession?.input.finish()
+    }
+
+    // Settings, model changes and stream teardown must be applied in submission order.
+    // Actor isolation alone does not serialize operations across their suspension points.
+    private func configureSTT(_ update: @escaping @Sendable (any VoiceTranscriber) async -> Void) {
+        sttBarrier = Task { [sttBarrier, sttProvider] in
+            await sttBarrier?.value
+            await update(sttProvider)
+        }
+    }
+
+    private func startNativeStream() {
+        cancelNativeStream()
+        startupWarmupTask?.cancel()
+        startupWarmupTask = nil
+        let id = speechID
+        let (chunks, input) = AsyncStream<[Float]>.makeStream()
+        let worker = Task<STTResult?, Error> { [weak self, sttProvider, sttBarrier] in
+            defer {
+                if self?.nativeStreamSession?.speechID == id { self?.nativeStreamSession = nil }
+            }
+            await sttBarrier?.value
+            do {
+                try Task.checkCancellation()
+                let supported = await sttProvider.supportsNativeStreaming()
+                try Task.checkCancellation()
+                guard supported else { return nil }
+                try await sttProvider.beginStream(languageHint: nil)
+                for await chunk in chunks {
+                    try Task.checkCancellation()
+                    let snapshot = try await sttProvider.feedStream(chunk)
+                    try Task.checkCancellation()
+                    guard let self, self.speechID == id else { throw CancellationError() }
+                    let text = snapshot.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if self.decodeTask == nil, text != self.partialTranscript {
+                        self.publishPartial(text)
+                    }
+                }
+                try Task.checkCancellation()
+                let final = try await sttProvider.finalizeStream()
+                try Task.checkCancellation()
+                return final.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : final
+            } catch {
+                await sttProvider.resetStream()
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                return nil
+            }
+        }
+        nativeStreamSession = NativeStreamSession(speechID: id, input: input, worker: worker)
+    }
+
+    package func handleStreamingAudioChunk(_ samples: [Float]) {
+        guard !samples.isEmpty, let session = nativeStreamSession, session.speechID == speechID,
+              session.capturePrefix.isEmpty, decodeTask == nil else { return }
+        // Never finalize truncated audio if a producer exceeds the VAD's utterance budget.
+        guard samples.count <= SpeechVADEngine.maxUtteranceSamples - session.chunkSampleCount else {
+            cancelNativeStream()
+            return
+        }
+        nativeStreamSession?.chunkSampleCount += samples.count
+        session.input.yield(samples)
+    }
+
+    /// The current VAD emits cumulative previews, candidates and a final clip. Feed only
+    /// their new suffix until capture provides incremental chunks. Never mix the two sources.
+    private func offerCaptureSnapshot(_ samples: [Float]) {
+        guard let session = nativeStreamSession, session.speechID == speechID,
+              session.chunkSampleCount == 0, decodeTask == nil else { return }
+        let prefix = session.capturePrefix
+        guard samples.count <= SpeechVADEngine.maxUtteranceSamples,
+              samples.count >= prefix.count, samples.prefix(prefix.count) == prefix[...] else {
+            // A trimmed/revised clip must be decoded from scratch.
+            cancelNativeStream()
+            return
+        }
+        guard samples.count > prefix.count else { return }
+        nativeStreamSession?.capturePrefix = samples
+        session.input.yield(prefix.isEmpty ? samples : Array(samples.dropFirst(prefix.count)))
+    }
+
+    private func cancelNativeStream() {
+        guard let session = nativeStreamSession else { return }
+        nativeStreamSession = nil
+        session.worker.cancel()
+        session.input.finish()
+        // The worker resets even if cancelled mid-feed. The next begin waits for that reset.
+        configureSTT { _ in _ = await session.worker.result }
+    }
+
+    private func publishPartial(_ text: String) {
+        if !text.isEmpty { observeSpeculative(text) }
+        if partialTranscript != text { partialTranscript = text }
+        if pendingConfirmation == nil, decodeTask == nil, state != .listening(partialTranscript: text) {
+            state = .listening(partialTranscript: text)
+        }
+    }
+
     private var speculationUtterance: UInt64 = 0
     private var endpointCandidate: EndpointCandidate?
 
@@ -1074,7 +1284,10 @@ public final class CloudglideViewModel: ObservableObject {
         }
     }
 
-    private func startEndpointCandidate(_ samples: [Float]) {
+    package func startEndpointCandidate(_ samples: [Float]) {
+        guard !speechCancelled, decodeTask == nil else { return }
+        offerCaptureSnapshot(samples)
+        guard nativeStreamSession?.speechID != speechID else { return }
         // Abort any obsolete partial preview immediately so the Metal STT queue
         // prioritizes the full endpoint candidate instead of finishing an older clip.
         partialJob?.cancel()
@@ -1082,20 +1295,16 @@ public final class CloudglideViewModel: ObservableObject {
         discardEndpointCandidate()
         endpointCandidateToken &+= 1
         let token = endpointCandidateToken
-        let job = Task<STTResult?, Never> { [sttProvider] in
-            try? await sttProvider.transcribe(samples: samples, languageHint: nil)
+        let job = Task<STTResult?, Never> { [sttProvider, sttBarrier] in
+            await sttBarrier?.value
+            guard !Task.isCancelled else { return nil }
+            return try? await sttProvider.transcribe(samples: samples, languageHint: nil)
         }
         endpointCandidate = EndpointCandidate(token: token, speechID: speechID, samples: samples, job: job)
         Task { [weak self] in
             guard let text = await job.value?.text, !text.isEmpty,
                   let self, self.endpointCandidate?.token == token else { return }
-            self.observeSpeculative(text)
-            if self.decodeTask == nil {
-                if self.partialTranscript != text { self.partialTranscript = text }
-                if self.pendingConfirmation == nil, self.state != .listening(partialTranscript: text) {
-                    self.state = .listening(partialTranscript: text)
-                }
-            }
+            if self.decodeTask == nil { self.publishPartial(text) }
         }
     }
 
@@ -1145,6 +1354,28 @@ public final class CloudglideViewModel: ObservableObject {
         onVoiceHotkeyModeChanged?(normalized)
     }
 
+    public func setFastLocalActionsEnabled(_ enabled: Bool) {
+        fastLocalActionsEnabled = enabled
+    }
+
+    public func setSoundEffectsEnabled(_ enabled: Bool) {
+        soundEffectsEnabled = enabled
+    }
+
+    public func setCleanTranscriptEnabled(_ enabled: Bool) {
+        cleanTranscriptEnabled = enabled
+    }
+
+    package static func normalizedCodexReasoningEffort(_ raw: String?) -> String {
+        guard let effort = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              codexReasoningEfforts.contains(effort) else { return "low" }
+        return effort
+    }
+
+    public func setCodexReasoningEffort(_ effort: String) {
+        codexReasoningEffort = Self.normalizedCodexReasoningEffort(effort)
+    }
+
     public func toggleVoiceListening() {
         // If user presses Ctrl+Space right as they finish speaking, immediately flush & send their utterance
         // instead of discarding it; pressing again while idle stops listening cleanly.
@@ -1170,18 +1401,26 @@ public final class CloudglideViewModel: ObservableObject {
         )
     }
 
-    private func refreshSTTVocabularyHints() {
-        let runningApps = NSWorkspace.shared.runningApplications
+    package static func parseCustomVocabulary(_ raw: String) -> [String] {
+        let terms = raw.split { $0 == "," || $0.isNewline }.map(String.init)
+        return CohereSTTProvider.normalizeVocabularyTerms(terms, maxTerms: terms.count)
+    }
+
+    package func effectiveSTTVocabularyHints(runningApps: [String]? = nil) -> [String] {
+        let apps = runningApps ?? NSWorkspace.shared.runningApplications
             .filter { running in
                 running.activationPolicy == .regular
                     && !running.isTerminated
                     && !AccessibilityService.isForbiddenBundleID(running.bundleIdentifier ?? "")
             }
             .compactMap(\.localizedName)
-            .filter { !$0.isEmpty }
-        var terms = ["Cloudglide"]
-        terms.append(contentsOf: runningApps)
-        Task(priority: .utility) { [sttProvider] in
+        let terms = Self.parseCustomVocabulary(customVoiceVocabulary) + ["Cloudglide"] + apps
+        return CohereSTTProvider.normalizeVocabularyTerms(terms)
+    }
+
+    private func refreshSTTVocabularyHints() {
+        let terms = effectiveSTTVocabularyHints()
+        configureSTT { sttProvider in
             await sttProvider.setVocabularyHint(terms)
         }
     }
@@ -1227,7 +1466,7 @@ public final class CloudglideViewModel: ObservableObject {
     private func receiveUtterance(_ samples: [Float], end: Double) {
         // The VAD can finish a phrase during a pause with the key still down.
         // Keep it until release, bounded by the same limit as a single utterance.
-        guard !holdExceededLimit else { return }
+        guard !speechCancelled, !holdExceededLimit else { return }
         guard isPushToTalkActive || heldSpeech != nil else {
             decode(samples, end: end)
             return
@@ -1239,6 +1478,8 @@ public final class CloudglideViewModel: ObservableObject {
         } else if heldSpeech == nil {
             heldSpeech = (samples, end)
         } else {
+            // The current native session covers only the last phrase of this hold.
+            cancelNativeStream()
             heldSpeech?.samples.append(contentsOf: samples)
             heldSpeech?.end = end
         }
@@ -1273,12 +1514,7 @@ public final class CloudglideViewModel: ObservableObject {
             live = false
         }
         if holdExceededLimit || (shouldStopMic && !flushed && buffered == nil) {
-            partialJob?.cancel()
-            partialJob = nil
-            decodeTask?.cancel()
-            decodeTask = nil
-            cancelSpeculation()
-            partialTranscript = ""
+            cancelVoiceRecognition()
             if shouldStopMic {
                 sharing = false
                 stopLiveVision()
@@ -1309,6 +1545,7 @@ public final class CloudglideViewModel: ObservableObject {
             guard token == generation, !Task.isCancelled else { return }
             if currentState != .idle { await engine.interrupt(reason: "New instruction") }
             guard token == generation, !Task.isCancelled else { return }
+            await sttBarrier?.value
             let available = await sttProvider.isAvailable()
             guard token == generation, !Task.isCancelled else { return }
             guard available else {
@@ -1356,9 +1593,10 @@ public final class CloudglideViewModel: ObservableObject {
         }
     }
 
-    private func userBeganSpeaking() {
+    package func userBeganSpeaking() {
         holdActivityLabel(nil)
         speechID &+= 1
+        speechCancelled = false
         discardEndpointCandidate()
         beginSpeculation()
         if sharing { Task { [engine] in await engine.pauseLiveObservationForSpeech() } }
@@ -1367,6 +1605,11 @@ public final class CloudglideViewModel: ObservableObject {
         decodeTask?.cancel()
         decodeTask = nil
         partialTranscript = ""
+        if heldSpeech == nil {
+            startNativeStream()
+        } else {
+            cancelNativeStream()
+        }
         if pendingConfirmation != nil {
             return
         }
@@ -1390,20 +1633,18 @@ public final class CloudglideViewModel: ObservableObject {
         }
     }
 
-    private func preview(_ samples: [Float]) {
-        guard partialJob == nil, endpointCandidate == nil, decodeTask == nil else { return }
+    package func preview(_ samples: [Float]) {
+        guard !speechCancelled, partialJob == nil, endpointCandidate == nil, decodeTask == nil else { return }
+        offerCaptureSnapshot(samples)
+        guard nativeStreamSession?.speechID != speechID else { return }
         let id = speechID
         partialJob = Task {
+            await sttBarrier?.value
+            guard !Task.isCancelled, id == speechID else { return }
             let partial = try? await sttProvider.transcribe(samples: samples, languageHint: nil)
             guard !Task.isCancelled, id == speechID else { return }
             partialJob = nil
-            if let text = partial?.text, !text.isEmpty {
-                observeSpeculative(text)
-                if partialTranscript != text { partialTranscript = text }
-                if pendingConfirmation == nil, state != .listening(partialTranscript: text) {
-                    state = .listening(partialTranscript: text)
-                }
-            }
+            if let text = partial?.text, !text.isEmpty { publishPartial(text) }
         }
     }
 
@@ -1460,7 +1701,8 @@ public final class CloudglideViewModel: ObservableObject {
         return replaceMatches(voiceWhitespaceRegex, in: normalized, with: " ")
     }
 
-    private func decode(_ samples: [Float], end: Double) {
+    @discardableResult
+    package func decode(_ samples: [Float], end: Double) -> Task<Void, Never> {
         partialJob?.cancel()
         partialJob = nil
         decodeTask?.cancel()
@@ -1470,10 +1712,13 @@ public final class CloudglideViewModel: ObservableObject {
         let confirmGenSnapshot = pendingConfirmationGeneration
         let token = generation
         let candidateJob = takeEndpointCandidate(matching: samples)
+        offerCaptureSnapshot(samples)
+        let stream = nativeStreamSession?.speechID == currentSpeechID ? nativeStreamSession : nil
+        stream?.input.finish()
         if confirmSnapshot == nil {
             state = .thinking(label: "Transcribing")
         }
-        decodeTask = Task { [weak self] in
+        let task = Task { [weak self, sttBarrier] in
             guard let self else { return }
             defer {
                 if currentSpeechID == self.speechID && !Task.isCancelled {
@@ -1482,9 +1727,12 @@ public final class CloudglideViewModel: ObservableObject {
                 }
             }
             do {
-                let early = await withTaskCancellationHandler {
-                    await candidateJob?.value
+                let early: STTResult? = try await withTaskCancellationHandler {
+                    if let result = try await stream?.worker.value { return result }
+                    try Task.checkCancellation()
+                    return await candidateJob?.value
                 } onCancel: {
+                    stream?.worker.cancel()
                     candidateJob?.cancel()
                 }
                 try Task.checkCancellation()
@@ -1492,6 +1740,8 @@ public final class CloudglideViewModel: ObservableObject {
                 if let early {
                     result = early
                 } else {
+                    await sttBarrier?.value
+                    try Task.checkCancellation()
                     result = try await self.sttProvider.transcribe(samples: samples, languageHint: nil)
                 }
                 guard !Task.isCancelled, currentSpeechID == self.speechID, self.generation == token else { return }
@@ -1596,6 +1846,13 @@ public final class CloudglideViewModel: ObservableObject {
                     return
                 }
                 self.send(text, voiceMs: MonotonicClock.nowMs() - end, fromVoice: true)
+            } catch is CancellationError {
+                guard !Task.isCancelled, currentSpeechID == self.speechID, self.generation == token else { return }
+                self.cancelSpeculation()
+                self.partialTranscript = ""
+                if self.pendingConfirmation == nil {
+                    self.state = self.isListening ? .listening(partialTranscript: "") : .idle
+                }
             } catch {
                 guard !Task.isCancelled, currentSpeechID == self.speechID, self.generation == token else { return }
                 self.cancelSpeculation()
@@ -1605,6 +1862,8 @@ public final class CloudglideViewModel: ObservableObject {
                 }
             }
         }
+        decodeTask = task
+        return task
     }
 
     private func endLive() {
@@ -1641,16 +1900,33 @@ public final class CloudglideViewModel: ObservableObject {
         micStart = nil
         microphoneStarting = false
         stopCapture()
+        cancelVoiceRecognition()
+        if wasListening && !silent { SoundFeedback.shared.playVoiceStop() }
+    }
+
+    private func cancelVoiceRecognition() {
+        // Capture may still deliver the end of a cancelled utterance while the mic stays open.
+        speechCancelled = true
+        heldSpeech = nil
+        let wasDecoding = decodeTask != nil
+        partialJob?.cancel()
+        partialJob = nil
         decodeTask?.cancel()
         decodeTask = nil
+        cancelNativeStream()
         cancelSpeculation()
         partialTranscript = ""
-        if wasListening && !silent { SoundFeedback.shared.playVoiceStop() }
-        if case .listening = state { state = .idle }
+        let resting: AssistantState = isListening ? .listening(partialTranscript: "") : .idle
+        if case .listening = state {
+            state = resting
+        } else if pendingConfirmation == nil, wasDecoding {
+            state = resting
+        }
     }
 
     private func cancelExecutionKeepMic() {
         holdActivityLabel(nil)
+        cancelVoiceRecognition()
         generation &+= 1
         turn?.cancel()
         turn = nil
@@ -1684,12 +1960,7 @@ public final class CloudglideViewModel: ObservableObject {
         } else if !keepMic {
             stopListening(silent: false)
         } else {
-            partialJob?.cancel()
-            partialJob = nil
-            decodeTask?.cancel()
-            decodeTask = nil
-            cancelSpeculation()
-            partialTranscript = ""
+            cancelVoiceRecognition()
         }
         dismissToast()
         onClearOverlay?()
@@ -1721,20 +1992,49 @@ public final class CloudglideViewModel: ObservableObject {
         }
     }
 
+    public func recordPromptHistory(_ text: String) {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        resetPromptHistoryNavigation()
+        guard !prompt.isEmpty, promptHistory.last != prompt else { return }
+        var updated = promptHistory
+        updated.append(prompt)
+        if updated.count > Self.maxPromptHistoryEntries { updated.removeFirst() }
+        promptHistory = updated
+        UserDefaults.standard.set(updated, forKey: "composerPromptHistory")
+    }
+
+    public func resetPromptHistoryNavigation() {
+        historyNavigation = nil
+    }
+
+    public func navigatePromptHistory(direction: Int) -> String? {
+        guard direction == -1 || direction == 1 else { return nil }
+        let index = (historyNavigation?.index ?? promptHistory.endIndex) + direction
+        if index == promptHistory.endIndex {
+            let draft = historyNavigation?.draft
+            resetPromptHistoryNavigation()
+            return draft
+        }
+        guard promptHistory.indices.contains(index) else { return nil }
+        historyNavigation = (index, historyNavigation?.draft ?? composerText)
+        return promptHistory[index]
+    }
+
     public func submitComposerText() {
         let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if let activePending = pendingConfirmation, let activeGen = pendingConfirmationGeneration, activeGen == generation {
+        if let activePending = pendingConfirmation {
+            resetPromptHistoryNavigation()
             switch ConfirmationIntentClassifier.classify(text, pending: activePending) {
             case .approve:
                 composerText = ""
                 confirmationNeedsClarification = false
-                respondToConfirmation(approved: true, expectedID: activePending.id, expectedGeneration: activeGen)
+                respondToConfirmation(approved: true)
                 return
             case .deny:
                 composerText = ""
                 confirmationNeedsClarification = false
-                respondToConfirmation(approved: false, expectedID: activePending.id, expectedGeneration: activeGen)
+                respondToConfirmation(approved: false)
                 return
             case .ambiguous:
                 composerText = ""
@@ -1747,6 +2047,7 @@ public final class CloudglideViewModel: ObservableObject {
                 pendingConfirmationGeneration = nil
             }
         }
+        recordPromptHistory(text)
         send(text, voiceMs: nil, fromVoice: false)
     }
 
@@ -1831,7 +2132,95 @@ public final class CloudglideViewModel: ObservableObject {
         }
     }
 
+    package enum FastLocalAction: Equatable {
+        case keyboard(DesktopRequest)
+        case window(WindowRequest)
+        case local(LocalIntent)
+        case music(MusicRequest)
+    }
+
+    package func fastLocalAction(for text: String) -> FastLocalAction? {
+        guard fastLocalActionsEnabled, pendingConfirmation == nil else { return nil }
+        if permissions.accessibility {
+            if let request = DesktopRequest.parse(text) {
+                switch request {
+                case .findInPage, .shortcut: return .keyboard(request)
+                default: break
+                }
+            }
+            if let window = WindowRequest.parse(text) { return .window(window) }
+        }
+        if let intent = LocalIntent.parse(text), !intent.requiresVisualContinuation(for: text) {
+            // Permission to capture a frame does not itself grant consent for this session.
+            if intent == .inspectDesktop && !sharing { return nil }
+            return .local(intent)
+        }
+        if permissions.accessibility, let music = MusicRequest.parse(text), music == .pause || music == .resume {
+            return .music(music)
+        }
+        return nil
+    }
+
+    /// Only a verified reply completes the turn. A window failure may occur after dispatch,
+    /// so it must never be retried by the model.
+    private func performFastLocalAction(
+        _ action: FastLocalAction, text: String, fromVoice: Bool, token: Int
+    ) async -> Bool {
+        localExecutionActive = true
+        defer { if token == generation { localExecutionActive = false } }
+        let onMove: @MainActor @Sendable (Point2D, String) -> Void = { [weak self] point, label in
+            guard let self, self.generation == token, !Task.isCancelled else { return }
+            self.onCursorMoveRequested?(point, label, true)
+        }
+        let onClick: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, self.generation == token, !Task.isCancelled else { return }
+            self.onClickCompleted?()
+        }
+        let reply: String?
+        do {
+            switch action {
+            case .keyboard(let request):
+                state = .acting(label: Self.desktopStatus(request))
+                reply = try await AccessibleDesktop.performIfRecognized(
+                    text, input: inputController, onMove: onMove, onClick: onClick
+                )
+            case .window(let windowReq):
+                state = .acting(label: windowReq == .close ? "Closing window" : "Minimizing window")
+                reply = try await WindowControl.perform(
+                    windowReq, input: inputController, onMove: onMove, onClick: onClick
+                )
+            case .local(let intent):
+                reply = try await performLocal(intent, fromVoice: fromVoice)
+            case .music(let musicReq):
+                state = .acting(label: musicActionLabel(for: musicReq))
+                reply = try await SpotifyController.perform(musicReq, onMove: onMove, onClick: onClick)
+            }
+        } catch is CancellationError {
+            if token == generation { state = isListening ? .listening(partialTranscript: "") : .idle }
+            return true
+        } catch {
+            guard token == generation, !Task.isCancelled else { return true }
+            if case .window = action {
+                fail(error.localizedDescription)
+                return true
+            }
+            reply = nil
+        }
+        guard token == generation, !Task.isCancelled else { return true }
+        guard let reply else {
+            holdActivityLabel(nil)
+            state = .thinking(label: "Understanding")
+            return false
+        }
+        appendActivity(role: "user", text: text)
+        appendActivity(role: "action", text: reply)
+        SoundFeedback.shared.playComplete()
+        state = isListening ? .listening(partialTranscript: "") : .idle
+        return true
+    }
+
     private func send(_ text: String, voiceMs: Double? = nil, fromVoice: Bool = false, resuming: String? = nil) {
+        let hadPendingConfirmation = pendingConfirmation != nil
         prefersSpanishUI = ConfirmationIntentClassifier.looksSpanish(text)
         confirmationNeedsClarification = false
         cancelWork(keepMic: live, completingDecode: fromVoice && !live && decodeTask != nil)
@@ -1857,35 +2246,9 @@ public final class CloudglideViewModel: ObservableObject {
             if restoringFocus { try? await Task.sleep(for: .milliseconds(95)) }
             guard token == generation, !Task.isCancelled else { return }
 
-            // Zero-latency native keyboard fast-path (Cmd+F find-in-page & reliable OS shortcuts).
-            // Executes locally with AX verification and zero LLM tokens; falls through seamlessly
-            // to the visual model whenever a shortcut is not applicable or unverifiable.
-            if permissions.accessibility,
-               let parsedDirect = DesktopRequest.parse(text) {
-                switch parsedDirect {
-                case .findInPage, .shortcut:
-                    localExecutionActive = true
-                    state = .acting(label: Self.desktopStatus(parsedDirect))
-                    let directReply: String? = (try? await AccessibleDesktop.performIfRecognized(
-                        text,
-                        input: inputController,
-                        onMove: { _, _ in },
-                        onClick: {}
-                    )) ?? nil
-                    localExecutionActive = false
-                    guard token == generation, !Task.isCancelled else { return }
-                    if let directReply {
-                        appendActivity(role: "user", text: text)
-                        appendActivity(role: "action", text: directReply)
-                        SoundFeedback.shared.playComplete()
-                        state = isListening ? .listening(partialTranscript: "") : .idle
-                        return
-                    }
-                    state = .thinking(label: "Understanding")
-                default:
-                    break
-                }
-            }
+            if !hadPendingConfirmation, let action = fastLocalAction(for: text),
+               await performFastLocalAction(action, text: text, fromVoice: fromVoice, token: token) { return }
+            guard token == generation, !Task.isCancelled else { return }
 
             guard !changingProvider, signingIn == nil else {
                 fail("Finish connecting your model first.")
@@ -2093,6 +2456,7 @@ public final class CloudglideViewModel: ObservableObject {
             return try await BrowserLauncher.openYouTube(query: query)
         case .launch(let name):
             guard let application = try await InstalledApplicationIndex.shared.resolve(name) else { return nil }
+            try Task.checkCancellation()
             let app = application.url.deletingPathExtension().lastPathComponent
             state = .acting(label: "Opening \(app)")
             try Task.checkCancellation()
@@ -2316,6 +2680,71 @@ public final class CloudglideViewModel: ObservableObject {
         return item.fallbackModels
     }
 
+    private static let hardwareSummary: String = {
+        var bytes = [UInt8](repeating: 0, count: 256)
+        var size = bytes.count
+        let chip = sysctlbyname("machdep.cpu.brand_string", &bytes, &size, nil, 0) == 0
+            ? String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+            : "Mac"
+        let info = ProcessInfo.processInfo
+        let version = info.operatingSystemVersion
+        let memoryGB = info.physicalMemory / (1 << 30)
+        return "\(chip) · \(info.processorCount) cores · \(memoryGB) GB · macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+    }()
+
+    public func diagnosticsSummary() -> String {
+        // Only include identifiers and aggregate measurements. The custom agent name,
+        // command, health messages, vocabulary and conversation can contain private data.
+        func identifier(_ raw: String) -> String {
+            guard !raw.isEmpty, raw.count <= 128,
+                  !raw.contains(where: \.isWhitespace),
+                  OnboardingEvaluator.sanitizeCredentialFreeStatus(raw) == raw else { return "redacted" }
+            return raw
+        }
+        let agent = selectedProviderID == "acp-custom" ? "Custom ACP" : activeAgentDisplayName
+        var lines = [
+            "Cloudglide Diagnostics",
+            "Hardware · \(Self.hardwareSummary)",
+            "Agent · \(agent) (\(identifier(selectedProviderID))) · \(identifier(selectedModel))",
+            "Voice · \(activeVoiceModel.displayName) · \(sttAvailable ? "available" : "unavailable") · \(Self.normalizedVoiceHotkeyMode(voiceHotkeyModeRaw))",
+            "Clean filler words · \(cleanTranscriptEnabled ? "on" : "off")",
+            "Instant local actions · \(fastLocalActionsEnabled ? "on" : "off")"
+        ]
+        if selectedProviderID == "codex-subscription" {
+            lines.append("Reasoning effort · \(codexReasoningEffort)")
+        }
+        if let metrics, metrics.totalTurns > 0 {
+            func latency(_ value: LatencySummary) -> String {
+                value.count > 0 ? String(format: "%.0f ms", value.p50Ms) : "—"
+            }
+            lines += [
+                "Session · \(metrics.totalTurns) \(metrics.totalTurns == 1 ? "turn" : "turns") · \(metrics.succeededTurns) succeeded · \(metrics.cancelledTurns) cancelled",
+                "Voice → Intent p50 · \(latency(metrics.voiceToIntent))",
+                "Intent → Action p50 · \(latency(metrics.intentToFirstAction))",
+                "Verify p50 · \(latency(metrics.actionToVerification))",
+                "Tokens · \(metrics.totalInputTokens + metrics.totalOutputTokens) (\(metrics.totalInputTokens) input, \(metrics.totalOutputTokens) output)"
+            ]
+        } else {
+            lines.append("Ready · 0 turns")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static let diagnosticsCopied = "Diagnostics copied"
+    private static let diagnosticsCopyFailed = "Couldn’t copy diagnostics"
+
+    var diagnosticsCopyFeedback: String? {
+        guard ambientToast == Self.diagnosticsCopied || ambientToast == Self.diagnosticsCopyFailed else { return nil }
+        return ambientToast
+    }
+
+    public func copyDiagnosticsSummary() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let copied = pasteboard.setString(diagnosticsSummary(), forType: .string)
+        showAmbientToast(copied ? Self.diagnosticsCopied : Self.diagnosticsCopyFailed)
+    }
+
     public func refreshDiagnostics() async {
         refreshAccess()
         let epoch = providerEpoch
@@ -2361,25 +2790,31 @@ public final class CloudglideViewModel: ObservableObject {
         if id == "acp-custom" {
             UserDefaults.standard.set(customACPCommand, forKey: "customACPCommand")
         }
+        selectedProviderID = id
+        selectedModel = model
+        if id == "codex-subscription" {
+            replaceProvider(CodexSubscriptionProvider(model: model, reasoningEffort: codexReasoningEffort))
+        } else {
+            replaceProvider(ProviderRegistry.makeProvider(
+                id: id, model: model, customACPCommand: customACPCommand, customACPName: customACPName
+            ))
+        }
+    }
+
+    private func replaceProvider(_ newProvider: any ModelProvider) {
         providerEpoch &+= 1
         let epoch = providerEpoch
         changingProvider = true
-        selectedProviderID = id
-        selectedModel = model
-        let newProvider = ProviderRegistry.makeProvider(
-            id: id,
-            model: model,
-            customACPCommand: customACPCommand,
-            customACPName: customACPName
-        )
+        let id = selectedProviderID
+        let model = selectedModel
         let previousProvider = activeProvider
         activeProvider = newProvider
         Task {
-            await previousProvider.shutdown()
+            async let retired: Void = previousProvider.shutdown()
             guard epoch == providerEpoch else { return }
             await engine.setProvider(newProvider)
-            Task(priority: .utility) { await newProvider.warmUp() }
             guard epoch == providerEpoch else { return }
+            Task(priority: .utility) { await newProvider.warmUp() }
             changingProvider = false
             if remembersVision, live, isListening, permissions.screenRecording, permissions.accessibility {
                 sharing = true
@@ -2396,6 +2831,7 @@ public final class CloudglideViewModel: ObservableObject {
             } else {
                 loginMessage = "Now using " + model
             }
+            await retired
         }
     }
 

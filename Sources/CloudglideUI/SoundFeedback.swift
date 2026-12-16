@@ -6,7 +6,7 @@ import CoreAudio
 @MainActor
 public final class SoundFeedback {
     public static let shared = SoundFeedback()
-    public var isEnabled = true {
+    public var isEnabled: Bool {
         didSet {
             if !isEnabled {
                 pendingCues.removeAll()
@@ -23,7 +23,10 @@ public final class SoundFeedback {
     private var isWarmingUp = false
     private var pendingCues: [Cue] = []
 
-    public init() { prewarm() }
+    public init() {
+        isEnabled = UserDefaults.standard.object(forKey: "soundEffectsEnabled") as? Bool ?? true
+        prewarm()
+    }
 
     public func prewarm() {
         guard !isWarmingUp, sounds.isEmpty else { return }
