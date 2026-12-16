@@ -173,7 +173,8 @@ public actor TurnEngine {
     private let screen: any ScreenCaptureProvider
     private let desktop: any DesktopToolExecutor
     private let memory: MemoryStore
-    private let safety: SafetyPolicy
+    private var safety: SafetyPolicy
+    private var safetyRevision: UInt64 = 0
     private let speech: any SpeechOutputSink
     private let config: TurnEngineConfig
 
@@ -280,6 +281,35 @@ public actor TurnEngine {
         self.provider = newProvider
         self.providerGeneration &+= 1
         stopLiveObservation()
+    }
+
+    public func setSafetyPolicy(_ policy: SafetyPolicy) {
+        // A previously observed app may now be forbidden.
+        if policy.forbiddenBundleIDs != safety.forbiddenBundleIDs {
+            cancelInFlightLiveObservation()
+            latestLiveObservation = nil
+            liveObservationLastObservedFrame = nil
+        }
+        safety = policy
+        safetyRevision &+= 1
+        if policy.mode == .observeOnly, let pending = pendingConfirmation,
+           SafetyPolicy.isMutating(pending.action.kind) {
+            cancelConfirmation(id: pending.id)
+        }
+    }
+
+    public func setSafetyMode(_ mode: SafetyMode) {
+        guard mode != safety.mode else { return }
+        setSafetyPolicy(SafetyPolicy(
+            forbiddenBundleIDs: safety.forbiddenBundleIDs,
+            consequentialBundleIDs: safety.consequentialBundleIDs,
+            requireConfirmationForConsequential: safety.requireConfirmationForConsequential,
+            mode: mode
+        ))
+    }
+
+    public func currentSafetyMode() -> SafetyMode {
+        safety.mode
     }
 
     /// Starts cancellable background visual observation for eligible subscriptionCLI image-capable providers.
@@ -840,9 +870,8 @@ public actor TurnEngine {
 
             // Resolve any action already dispatched during live token streaming
             let streamedExecution = await streamState.awaitCompletedAction()
-            if await streamState.didRecordFirstAction() {
-                recordedFirstAction = true
-            }
+            let streamedPreview = await streamState.didRecordFirstAction()
+            if streamedPreview { recordedFirstAction = true }
 
             let executableActions = decision.actions.filter { $0.kind != .finish }
             if executableActions.isEmpty {
@@ -1135,81 +1164,107 @@ public actor TurnEngine {
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }
 
-                // SafetyPolicy check
-                let assessment = safety.assess(
-                    action: action,
-                    targetApp: frame.frontmostApp,
-                    bundleID: frame.frontmostBundleID,
-                    userInstruction: instruction,
-                    windowTitle: frame.windowTitle
-                )
-                if assessment.tier == .forbidden {
-                    let outcome = ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Blocked: \(assessment.reason)", durationMs: 0)
-                    allOutcomes.append(outcome)
-                    await emit(.actionCompleted(outcome))
-                    await setState(.idle)
-                    return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: "Controlling this app is not allowed.", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
-                }
+                // Approval, cursor preview and the frame check can all yield to a policy update.
+                // Reassess before dispatch without repeating a preview or an existing approval.
+                var approved = false
+                var previewed = actionIndex == 0 && streamedPreview
+                var assessedRevision: UInt64
+                var postPreviewFence: FrameFenceDecision?
+                repeat {
+                    assessedRevision = safetyRevision
+                    let assessment = safety.assess(
+                        action: action,
+                        targetApp: frame.frontmostApp,
+                        bundleID: frame.frontmostBundleID,
+                        userInstruction: instruction,
+                        windowTitle: frame.windowTitle
+                    )
+                    if assessment.tier == .forbidden {
+                        let reply = safety.mode == .observeOnly && assessment.reason.hasPrefix("Observe-only mode")
+                            ? "Observe-only mode is active; desktop input is disabled."
+                            : "Controlling this app is not allowed."
+                        let outcome = ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Blocked: \(assessment.reason)", durationMs: 0)
+                        allOutcomes.append(outcome)
+                        await emit(.actionCompleted(outcome))
+                        await setState(.idle)
+                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: reply, outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    }
 
-                var didWaitForConfirmation = false
-                if assessment.tier == .consequential && safety.requireConfirmationForConsequential {
-                    didWaitForConfirmation = true
-                    let pending = PendingConfirmation(action: action, riskReason: assessment.reason, targetApp: frame.frontmostApp)
-                    pendingConfirmation = pending
-                    pendingConfirmationEpoch = epoch
-                    confirmationDecision = nil
-                    await setState(.awaitingConfirmation(pending))
-                    await emit(.confirmationRequired(pending))
+                    if !approved, assessment.tier == .consequential, safety.requireConfirmationForConsequential {
+                        let pending = PendingConfirmation(action: action, riskReason: assessment.reason, targetApp: frame.frontmostApp)
+                        pendingConfirmation = pending
+                        pendingConfirmationEpoch = epoch
+                        confirmationDecision = nil
+                        await setState(.awaitingConfirmation(pending))
+                        if pendingConfirmation?.id == pending.id {
+                            await emit(.confirmationRequired(pending))
+                        }
 
-                    let approved = await waitForConfirmation(pending: pending, epoch: epoch)
-                    cancelConfirmation(id: pending.id)
+                        approved = await waitForConfirmation(pending: pending, epoch: epoch)
+                        cancelConfirmation(id: pending.id)
+                        if isCancelled(epoch: epoch) {
+                            cancelledTurns += 1
+                            return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                        }
+                        // Switching to observe-only dismisses a pending mutation prompt.
+                        if safetyRevision != assessedRevision && (approved || safety.mode == .observeOnly) {
+                            continue
+                        }
+                        if !approved {
+                            let outcome = ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Denied by user", durationMs: 0)
+                            allOutcomes.append(outcome)
+                            await emit(.actionCompleted(outcome))
+                            await setState(.idle)
+                            return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: "Action denied.", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                        }
+                    }
+
+                    let acting = AssistantState.acting(label: action.reason.isEmpty ? decision.statusLabel : action.reason)
+                    if !previewed || state != acting { await setState(acting) }
+                    if !previewed {
+                        previewed = true
+                        // Compute screen point for virtual cursor preview (always provide a sensible anchor for visibility)
+                        var screenPoint: Point2D?
+                        if let anchor = action.primaryPoint {
+                            screenPoint = mapper.imagePixelToCGScreenPoint(
+                                pixel: anchor,
+                                imageWidth: frame.imageWidth,
+                                imageHeight: frame.imageHeight,
+                                display: frame.display
+                            )
+                        } else if Self.usesDefaultCenterAnchor(action.kind) {
+                            screenPoint = Point2D(
+                                x: frame.display.cgBounds.x + frame.display.cgBounds.width * 0.5,
+                                y: frame.display.cgBounds.y + frame.display.cgBounds.height * 0.45
+                            )
+                        }
+
+                        if !recordedFirstAction {
+                            recordedFirstAction = true
+                            intentToFirstActionSamples.append(MonotonicClock.nowMs() - turnStartMs)
+                        }
+
+                        await emit(.actionStarted(action, screenPoint: screenPoint))
+
+                        // Allow the non-key overlay to arrive and revalidate frame after animation or approval.
+                        if isCoordinateAction, !isConsecutiveCanvasStroke, action.primaryPoint != nil, screenPoint != nil {
+                            try? await Task.sleep(for: .milliseconds(215))
+                        }
+                    }
                     if isCancelled(epoch: epoch) {
                         cancelledTurns += 1
                         return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                     }
-                    if !approved {
-                        let outcome = ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Denied by user", durationMs: 0)
-                        allOutcomes.append(outcome)
-                        await emit(.actionCompleted(outcome))
-                        await setState(.idle)
-                        return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: false, finalReply: "Action denied.", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                    // Even consecutive strokes can lose focus while waiting for approval.
+                    if approved || (!isConsecutiveCanvasStroke && (isCoordinateAction || assessment.tier == .consequential)) {
+                        let fence = await checkFrameStaleness(decisionFrame: frame)
+                        postPreviewFence = fence
+                        guard case .valid = fence else { break }
+                    } else {
+                        postPreviewFence = nil
                     }
-                }
-
-                // Compute screen point for virtual cursor preview (always provide a sensible anchor for visibility)
-                var screenPoint: Point2D?
-                if let anchor = action.primaryPoint {
-                    screenPoint = mapper.imagePixelToCGScreenPoint(
-                        pixel: anchor,
-                        imageWidth: frame.imageWidth,
-                        imageHeight: frame.imageHeight,
-                        display: frame.display
-                    )
-                } else if Self.usesDefaultCenterAnchor(action.kind) {
-                    screenPoint = Point2D(
-                        x: frame.display.cgBounds.x + frame.display.cgBounds.width * 0.5,
-                        y: frame.display.cgBounds.y + frame.display.cgBounds.height * 0.45
-                    )
-                }
-
-                if !recordedFirstAction {
-                    recordedFirstAction = true
-                    intentToFirstActionSamples.append(MonotonicClock.nowMs() - turnStartMs)
-                }
-
-                await setState(.acting(label: action.reason.isEmpty ? decision.statusLabel : action.reason))
-                await emit(.actionStarted(action, screenPoint: screenPoint))
-
-                // Allow the non-key overlay to arrive and revalidate frame after animation or approval.
-                if isCoordinateAction, !isConsecutiveCanvasStroke, action.primaryPoint != nil, screenPoint != nil {
-                    try? await Task.sleep(for: .milliseconds(215))
-                }
-                if isCancelled(epoch: epoch) {
-                    cancelledTurns += 1
-                    return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
-                }
-                if !isConsecutiveCanvasStroke && (isCoordinateAction || didWaitForConfirmation || assessment.tier == .consequential) {
-                    let fence = await checkFrameStaleness(decisionFrame: frame)
+                } while assessedRevision != safetyRevision && !isCancelled(epoch: epoch)
+                if let fence = postPreviewFence {
                     if isCancelled(epoch: epoch) {
                         await desktop.releaseAllHeldInputs()
                         cancelledTurns += 1
@@ -2282,7 +2337,7 @@ public actor TurnEngine {
     private actor StreamedStepState {
         private var streamedAnnotations: [ScreenAnnotation] = []
         private var dispatchedActionIndex: Int?
-        private var actionTask: Task<StreamedActionExecution, Never>?
+        private var actionTask: Task<StreamedActionExecution?, Never>?
         private var recordedFirstActionFlag: Bool = false
 
         func appendAnnotation(_ ann: ScreenAnnotation) -> [ScreenAnnotation] {
@@ -2310,7 +2365,7 @@ public actor TurnEngine {
             recordedFirstActionFlag
         }
 
-        func registerActionTask(index: Int, task: Task<StreamedActionExecution, Never>) -> Bool {
+        func registerActionTask(index: Int, task: Task<StreamedActionExecution?, Never>) -> Bool {
             guard dispatchedActionIndex == nil else {
                 task.cancel()
                 return false
@@ -2389,7 +2444,9 @@ public actor TurnEngine {
                 return
             }
 
-            // Safety first: NEVER speculatively execute consequential or forbidden actions while streaming.
+            // Outside balanced mode, mutations always wait for the complete decision.
+            guard safety.mode == .balanced || !SafetyPolicy.isMutating(action.kind) else { return }
+            let assessedRevision = safetyRevision
             let assessment = safety.assess(
                 action: action,
                 targetApp: frame.frontmostApp,
@@ -2433,14 +2490,7 @@ public actor TurnEngine {
             let isCoordinateAction = Self.isCoordinateAction(action.kind)
             let isKeyboardAction = Self.isKeyboardInputAction(action.kind)
             let hasExplicitPoint = isCoordinateAction && action.primaryPoint != nil && screenPoint != nil
-            let desktopExec = self.desktop
-            let task = Task<StreamedActionExecution, Never> { [weak self] in
-                guard let self else {
-                    return StreamedActionExecution(
-                        index: index,
-                        outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Engine released", durationMs: 0, cancelled: true)
-                    )
-                }
+            let task = Task<StreamedActionExecution?, Never> { [self] in
                 if hasExplicitPoint {
                     do { try await Task.sleep(for: .milliseconds(215)) } catch {
                         return StreamedActionExecution(
@@ -2449,8 +2499,7 @@ public actor TurnEngine {
                         )
                     }
                 }
-                let cancelledBeforeFence = await self.isCancelled(epoch: epoch)
-                if Task.isCancelled || cancelledBeforeFence {
+                if isCancelled(epoch: epoch) {
                     return StreamedActionExecution(
                         index: index,
                         outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)
@@ -2458,8 +2507,7 @@ public actor TurnEngine {
                 }
                 if isCoordinateAction || isKeyboardAction {
                     let fence = await self.checkFrameStaleness(decisionFrame: frame)
-                    let cancelledAfterFence = await self.isCancelled(epoch: epoch)
-                    if Task.isCancelled || cancelledAfterFence {
+                    if isCancelled(epoch: epoch) {
                         return StreamedActionExecution(
                             index: index,
                             outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)
@@ -2482,10 +2530,12 @@ public actor TurnEngine {
                         )
                     }
                 }
+                // A policy change during the preview or frame check defers execution to runTurnLoop.
+                guard safetyRevision == assessedRevision else { return nil }
                 let startMs = MonotonicClock.nowMs()
                 let outcome: ActionOutcome
                 do {
-                    outcome = try await desktopExec.execute(action: action, frame: frame, mapper: mapper)
+                    outcome = try await desktop.execute(action: action, frame: frame, mapper: mapper)
                 } catch {
                     outcome = ActionOutcome(
                         actionID: action.id,

@@ -1,5 +1,18 @@
 import Foundation
 
+public enum SafetyMode: String, CaseIterable, Codable, Sendable, Equatable {
+    case observeOnly, strict, balanced
+
+    public static func normalized(_ raw: String?) -> SafetyMode {
+        let key = (raw ?? "").lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
+        switch key {
+        case "observeonly", "readonly": return .observeOnly
+        case "strict": return .strict
+        default: return .balanced
+        }
+    }
+}
+
 public enum ActionRiskTier: String, Codable, Sendable, Equatable {
     case safe
     case reversible
@@ -21,7 +34,11 @@ public struct SafetyPolicy: Sendable {
     public let forbiddenBundleIDs: Set<String>
     private let forbiddenBundleIDsLowercased: Set<String>
     public let consequentialBundleIDs: Set<String>
+    private let consequentialBundleIDsLowercased: Set<String>
     public let requireConfirmationForConsequential: Bool
+    public let mode: SafetyMode
+
+    private static let terminalBundleIDsLowercased = Set(DesktopRequest.terminalBundleIDs.map { $0.lowercased() })
 
     // Match a full application name or the final component of an application path.
     private static let credentialAppName: NSRegularExpression = IntentRegex.compile(
@@ -32,6 +49,9 @@ public struct SafetyPolicy: Sendable {
           | (?:(?:apple|icloud)\s*)?keychain(?:\s*access)? | security\s*agent
           | (?:1|one)[\s-]*password\d* | keepass(?:[\s-]*xc?)?
           | bitwarden | dashlane | proton[\s-]*pass
+          | core\s*auth\s*ui | local\s*authentication(?:[\s.]*ui\s*agent)? | authorization\s*host
+          | last\s*pass | enpass | nord\s*pass | robo\s*form | mac\s*pass
+          | (?:twilio\s*)?authy | yubi\s*oath | yubi(?:co|key)\s*authenticator
         )
         (?:\s+(?:\d+(?:\.\d+)*|desktop|beta|preview|mini|helper|(?:[-–—]\s*)?password\s*manager))*
         (?:\.app)?\s*$
@@ -39,14 +59,17 @@ public struct SafetyPolicy: Sendable {
         options: .allowCommentsAndWhitespace
     )
 
-    // Preserve priority in the reported reason even when multiple intents appear out of order.
+    // List order determines the reported intent. At the same offset match the longest phrase first.
     private static let pointerTerms = [
-        "delete", "remove", "erase", "empty trash", "purchase", "pay", "checkout",
+        "delete account", "delete", "remove", "erase", "empty trash", "purchase", "pay", "checkout",
         "confirm payment", "uninstall", "format disk", "eliminar", "borrar", "pagar", "comprar",
+        "force push", "merge pull request", "publish", "deploy", "revoke", "factory reset",
+        "wipe", "destroy", "terminate", "close account", "place order", "submit order",
+        "transfer", "wire", "sign out", "log out",
         "send", "enviar"
     ]
     private static let pointerIntent: NSRegularExpression = IntentRegex.compile(
-        #"\b(?:\#(pointerTerms.joined(separator: "|")))\b"#
+        #"\b(?:\#(pointerTerms.sorted { $0.count > $1.count }.joined(separator: "|")))\b"#
     )
 
     private static func pointerWord(in reason: String) -> String? {
@@ -62,6 +85,29 @@ public struct SafetyPolicy: Sendable {
         }
         return best == pointerTerms.endIndex ? nil : pointerTerms[best]
     }
+
+    // Look ahead for flags and shell pipelines so the confirmation never echoes URLs or arguments.
+    private static let destructiveCommand: NSRegularExpression = IntentRegex.compile(
+        #"""
+        \b(?:
+            rm\s+(?:-[a-z]+\h+)*?-(?:-(?:recursive|force)|(?=[a-z]*[rf])[a-z]+)\b
+          | sudo(?=\s) | mkfs\b | dd\s+if= | shutdown\b | reboot\b
+          | diskutil\s+erase
+          | git\s+(?:
+                push\b(?=[^\r\n;&|]*?\h(?:--force|-f)\b)
+              | reset\s+--hard\b
+              | clean\b(?=[^\r\n;&|]*?\h(?:--force|-[diqx]*f[dfiqx]*)\b)
+            )
+          | (?:chmod|chown)\s+-r\b
+          | (?:curl|wget)\b(?=[^\r\n;|]*\|\h*(?:sudo\h+)?(?:/(?:usr/)?bin/)?(?:ba|z)?sh\b)
+          | killall\b | p?kill\s+-9\b
+          | drop\s+(?:table|database)\b | truncate\s+table\b
+          | terraform\s+destroy\b | kubectl\s+delete\b | docker\s+system\s+prune\b
+          | csrutil\b | nvram\b | launchctl\s+unload\b | defaults\s+delete\b
+        )
+        """#,
+        options: .allowCommentsAndWhitespace
+    )
 
     private static let draftHoldOrAmbiguous: NSRegularExpression = IntentRegex.compile(
         #"""
@@ -119,8 +165,30 @@ public struct SafetyPolicy: Sendable {
         guard !name.isEmpty else { return false }
         let lower = name.lowercased()
         if forbiddenBundleIDsLowercased.contains(lower) { return true }
-        // KeePass is the shortest protected name. Short app names need no ICU search.
-        return lower.utf8.count >= 7 && Self.matches(Self.credentialAppName, in: lower)
+        // Authy is the shortest protected name.
+        return lower.utf8.count >= 5 && Self.matches(Self.credentialAppName, in: lower)
+    }
+
+    static func isMutating(_ kind: DesktopActionKind) -> Bool {
+        switch kind {
+        case .move, .scroll, .wait, .annotate, .clearAnnotations, .systemNotify, .finish:
+            return false
+        case .click, .doubleClick, .rightClick, .drag, .drawPath, .typeText, .pressKey, .openApp, .focusApp:
+            return true
+        }
+    }
+
+    // InputController accepts inline chords as well as separate modifier names.
+    private static func keyChord(_ action: DesktopAction) -> (key: String, modifiers: Set<String>) {
+        var key = (action.key ?? "").lowercased()
+        var modifiers = Set((action.modifiers ?? []).map { $0.lowercased() })
+        if key.utf8.contains(UInt8(ascii: "+")) {
+            let parts = key.split(separator: "+", omittingEmptySubsequences: false)
+            modifiers.formUnion(parts.dropLast().map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            key = String(parts.last ?? "")
+        }
+        key.removeAll { $0.isWhitespace || $0 == "-" || $0 == "_" }
+        return (key, modifiers)
     }
 
     public init(
@@ -128,11 +196,21 @@ public struct SafetyPolicy: Sendable {
             "com.apple.keychainaccess",
             "com.apple.Passwords",
             "com.apple.SecurityAgent",
+            "com.apple.CoreAuthUI",
+            "com.apple.LocalAuthentication.UIAgent",
+            "com.apple.authorizationhost",
             "org.keepassxc.keepassxc",
             "com.1password.1password",
             "com.agilebits.onepassword7",
             "com.bitwarden.desktop",
             "com.dashlane.Dashlane",
+            "com.lastpass.LastPass",
+            "in.sinew.Enpass-Desktop",
+            "com.nordpass.macos",
+            "com.roboform.mac",
+            "com.authy.desktop",
+            "com.yubico.yubioath",
+            "com.hicknhacksoftware.MacPass",
             "ch.proton.pass",
             "me.proton.pass.electron"
         ],
@@ -143,12 +221,15 @@ public struct SafetyPolicy: Sendable {
             "com.tinyspeck.slackmacgap",
             "com.hnc.Discord"
         ],
-        requireConfirmationForConsequential: Bool = true
+        requireConfirmationForConsequential: Bool = true,
+        mode: SafetyMode = .balanced
     ) {
         self.forbiddenBundleIDs = forbiddenBundleIDs
         self.forbiddenBundleIDsLowercased = Set(forbiddenBundleIDs.map { $0.lowercased() })
         self.consequentialBundleIDs = consequentialBundleIDs
+        self.consequentialBundleIDsLowercased = Set(consequentialBundleIDs.map { $0.lowercased() })
         self.requireConfirmationForConsequential = requireConfirmationForConsequential
+        self.mode = mode
     }
 
     public func assess(
@@ -158,17 +239,35 @@ public struct SafetyPolicy: Sendable {
         userInstruction: String = "",
         windowTitle: String = ""
     ) -> SafetyAssessment {
-        if (!bundleID.isEmpty && forbiddenBundleIDsLowercased.contains(bundleID.lowercased()))
+        let lowerBundleID = bundleID.lowercased()
+        if (!lowerBundleID.isEmpty && forbiddenBundleIDsLowercased.contains(lowerBundleID))
             || isForbiddenAppName(targetApp) {
             return SafetyAssessment(
                 tier: .forbidden,
                 reason: "Control of credential/security app (\(targetApp)) is blocked by safety policy."
             )
         }
+        if (action.kind == .openApp || action.kind == .focusApp),
+           let app = action.appName, isForbiddenAppName(app) {
+            return SafetyAssessment(tier: .forbidden, reason: "Opening credential manager (\(app.lowercased())) is blocked.")
+        }
+        if mode == .observeOnly && Self.isMutating(action.kind) {
+            return SafetyAssessment(
+                tier: .forbidden,
+                reason: "Observe-only mode is active; desktop input and app switching are disabled."
+            )
+        }
+
+        func strictTerminalRisk() -> SafetyAssessment? {
+            guard mode == .strict,
+                  Self.terminalBundleIDsLowercased.contains(lowerBundleID)
+                    || DesktopRequest.isTerminalApp(appName: targetApp, bundleID: bundleID) else { return nil }
+            return SafetyAssessment(tier: .consequential, reason: "Input in a terminal may execute commands.")
+        }
 
         // Only fold and inspect the instruction for actions that could qualify for this exception.
         func routineSendAuthorized() -> Bool {
-            Self.isExplicitRoutineSendAuthorized(
+            mode == .balanced && Self.isExplicitRoutineSendAuthorized(
                 userInstruction: userInstruction,
                 actionReason: action.reason,
                 targetApp: targetApp,
@@ -182,23 +281,30 @@ public struct SafetyPolicy: Sendable {
             return SafetyAssessment(tier: .safe, reason: "Non-mutating observation, notification, or visual action.")
 
         case .openApp, .focusApp:
-            if let app = action.appName, isForbiddenAppName(app) {
-                return SafetyAssessment(tier: .forbidden, reason: "Opening credential manager (\(app.lowercased())) is blocked.")
-            }
             return SafetyAssessment(tier: .reversible, reason: "Switching or opening an application.")
 
         case .pressKey:
-            let key = (action.key ?? "").lowercased()
-            let mods = Set((action.modifiers ?? []).map { $0.lowercased() })
-            if mods.contains("cmd") || mods.contains("command") {
-                if key == "backspace" || key == "delete" {
+            let (key, mods) = Self.keyChord(action)
+            if mods.contains("cmd") || mods.contains("command") || mods.contains("meta") || mods.contains("super") {
+                if (key == "esc" || key == "escape"),
+                   mods.contains("opt") || mods.contains("option") || mods.contains("alt") {
+                    return SafetyAssessment(tier: .consequential, reason: "Command+Option+Escape opens Force Quit.")
+                }
+                if key == "backspace" || key == "delete" || key == "back" || key == "del" {
+                    if mods.contains("shift") {
+                        return SafetyAssessment(tier: .consequential, reason: "Command+Shift+Delete can empty the Trash.")
+                    }
                     return SafetyAssessment(tier: .consequential, reason: "Command+Delete can move files to Trash.")
                 }
                 if key == "q" {
                     return SafetyAssessment(tier: .consequential, reason: "Command+Q quits an application.")
                 }
+                if mode == .strict && key == "w" {
+                    return SafetyAssessment(tier: .consequential, reason: "Command+W can close a tab or window.")
+                }
             }
-            if consequentialBundleIDs.contains(bundleID) && (key == "return" || key == "enter") {
+            if let risk = strictTerminalRisk() { return risk }
+            if (key == "return" || key == "enter" || key == "kpenter") && consequentialBundleIDsLowercased.contains(lowerBundleID) {
                 if routineSendAuthorized() {
                     return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
                 }
@@ -208,12 +314,14 @@ public struct SafetyPolicy: Sendable {
 
         case .typeText:
             let text = (action.text ?? "").lowercased()
-            let destructiveShellTokens = ["rm -rf", "sudo ", "mkfs", "dd if=", "shutdown", "reboot", "diskutil erase"]
-            for token in destructiveShellTokens where text.contains(token) {
-                return SafetyAssessment(tier: .consequential, reason: "Text contains potentially destructive command '\(token.trimmingCharacters(in: .whitespaces))'.")
+            let range = Self.destructiveCommand.rangeOfFirstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count))
+            if range.location != NSNotFound {
+                let token = (text as NSString).substring(with: range)
+                return SafetyAssessment(tier: .consequential, reason: "Text contains potentially destructive command '\(token)'.")
             }
+            if let risk = strictTerminalRisk() { return risk }
             // Swift treats CRLF as one Character. Both CRLF and LF dispatch Return when typed.
-            if consequentialBundleIDs.contains(bundleID) && text.utf8.contains(UInt8(ascii: "\n")) {
+            if consequentialBundleIDsLowercased.contains(lowerBundleID) && text.utf8.contains(UInt8(ascii: "\n")) {
                 if routineSendAuthorized() {
                     return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
                 }
@@ -232,7 +340,11 @@ public struct SafetyPolicy: Sendable {
                         : "Dropping \(sensitive.count) sensitive files (\(sensitive.map(\.0).joined(separator: ", ")))"
                     return SafetyAssessment(tier: .consequential, reason: "\(subject) could share private data: \(first.1).")
                 }
+                if mode == .strict {
+                    return SafetyAssessment(tier: .consequential, reason: "Dropping files may share their contents.")
+                }
             }
+            if let risk = strictTerminalRisk() { return risk }
             let lowerReason = action.reason.lowercased()
             if let word = Self.pointerWord(in: lowerReason) {
                 if (word == "send" || word == "enviar") && routineSendAuthorized() {
@@ -240,7 +352,7 @@ public struct SafetyPolicy: Sendable {
                 }
                 return SafetyAssessment(tier: .consequential, reason: "Action involves consequential intent ('\(word)').")
             }
-            if consequentialBundleIDs.contains(bundleID) {
+            if consequentialBundleIDsLowercased.contains(lowerBundleID) {
                 if (lowerReason.contains("send") || lowerReason.contains("submit") || lowerReason.contains("enviar")) && routineSendAuthorized() {
                     return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
                 }
@@ -262,7 +374,7 @@ public struct SafetyPolicy: Sendable {
     ) -> Bool {
         guard !userInstruction.isEmpty else { return false }
         // System Settings and Mail remain consequential even when sending/committing.
-        if alwaysConfirmBundles.contains(bundleID) { return false }
+        if alwaysConfirmBundles.contains(bundleID.lowercased()) { return false }
         // Require a clear active destination context.
         guard !targetApp.isEmpty || !windowTitle.isEmpty else { return false }
 
