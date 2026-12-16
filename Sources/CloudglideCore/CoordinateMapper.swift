@@ -14,44 +14,92 @@ public struct CoordinateMapper: Sendable {
         self.primaryDisplayHeight = primaryDisplayHeight
     }
 
-    /// Converts a point in captured image pixels to CoreGraphics global screen points, clamped to display bounds.
+    private static func clampedFinite(_ value: Double, lower: Double, upper: Double) -> Double {
+        guard !value.isNaN else { return lower }
+        if value <= lower { return lower }
+        if value >= upper { return upper }
+        return value
+    }
+
+    private static func hasValidBounds(_ display: DisplayDescriptor) -> Bool {
+        let b = display.cgBounds
+        return b.x.isFinite && b.y.isFinite && b.width.isFinite && b.height.isFinite && b.width > 0 && b.height > 0
+    }
+
+    /// Converts a point in captured image pixels to CoreGraphics global screen points,
+    /// strictly clamped to the display's half-open CG bounds `[minX, maxX) × [minY, maxY)`.
     public func imagePixelToCGScreenPoint(
         pixel: Point2D,
         imageWidth: Int,
         imageHeight: Int,
         display: DisplayDescriptor
     ) -> Point2D {
-        guard imageWidth > 0, imageHeight > 0 else {
-            return Point2D(x: display.cgBounds.x, y: display.cgBounds.y)
+        guard imageWidth > 0, imageHeight > 0, Self.hasValidBounds(display) else {
+            let safeX = display.cgBounds.x.isFinite ? display.cgBounds.x : 0.0
+            let safeY = display.cgBounds.y.isFinite ? display.cgBounds.y : 0.0
+            return Point2D(x: safeX, y: safeY)
         }
-        let clampedX = min(max(pixel.x, 0.0), Double(imageWidth - 1))
-        let clampedY = min(max(pixel.y, 0.0), Double(imageHeight - 1))
+        let clampedX = Self.clampedFinite(pixel.x, lower: 0.0, upper: Double(imageWidth - 1))
+        let clampedY = Self.clampedFinite(pixel.y, lower: 0.0, upper: Double(imageHeight - 1))
 
         let normX = clampedX / Double(imageWidth)
         let normY = clampedY / Double(imageHeight)
 
-        let screenX = display.cgBounds.x + normX * display.cgBounds.width
-        let screenY = display.cgBounds.y + normY * display.cgBounds.height
-        return Point2D(x: screenX, y: screenY)
+        let rawX = display.cgBounds.x + normX * display.cgBounds.width
+        let rawY = display.cgBounds.y + normY * display.cgBounds.height
+        let maxX = max(display.cgBounds.minX, display.cgBounds.maxX.nextDown)
+        let maxY = max(display.cgBounds.minY, display.cgBounds.maxY.nextDown)
+        return Point2D(
+            x: Self.clampedFinite(rawX, lower: display.cgBounds.minX, upper: maxX),
+            y: Self.clampedFinite(rawY, lower: display.cgBounds.minY, upper: maxY)
+        )
     }
 
-    /// Converts a rect in captured image pixels to CoreGraphics global screen points.
+    /// Converts a CoreGraphics global screen point back to clamped captured image pixel coordinates.
+    public func cgScreenPointToImagePixel(
+        point: Point2D,
+        imageWidth: Int,
+        imageHeight: Int,
+        display: DisplayDescriptor
+    ) -> Point2D {
+        guard imageWidth > 0, imageHeight > 0, Self.hasValidBounds(display) else {
+            return Point2D(x: 0, y: 0)
+        }
+        let normX = (point.x - display.cgBounds.minX) / display.cgBounds.width
+        let normY = (point.y - display.cgBounds.minY) / display.cgBounds.height
+        let px = Self.clampedFinite(normX * Double(imageWidth), lower: 0.0, upper: Double(imageWidth - 1))
+        let py = Self.clampedFinite(normY * Double(imageHeight), lower: 0.0, upper: Double(imageHeight - 1))
+        return Point2D(x: px, y: py)
+    }
+
+    /// Converts a rect in captured image pixels to CoreGraphics global screen points,
+    /// standardizing negative dimensions and clamping to display bounds.
     public func imageRectToCGScreenRect(
         rect: Rect2D,
         imageWidth: Int,
         imageHeight: Int,
         display: DisplayDescriptor
     ) -> Rect2D {
-        guard imageWidth > 0, imageHeight > 0 else {
-            return Rect2D(x: display.cgBounds.x, y: display.cgBounds.y, width: 0, height: 0)
+        guard imageWidth > 0, imageHeight > 0, Self.hasValidBounds(display),
+              rect.x.isFinite, rect.y.isFinite, rect.width.isFinite, rect.height.isFinite else {
+            let safeX = display.cgBounds.x.isFinite ? display.cgBounds.x : 0.0
+            let safeY = display.cgBounds.y.isFinite ? display.cgBounds.y : 0.0
+            return Rect2D(x: safeX, y: safeY, width: 0, height: 0)
         }
-        let sx = display.cgBounds.width / Double(imageWidth)
-        let sy = display.cgBounds.height / Double(imageHeight)
+        let maxW = Double(imageWidth)
+        let maxH = Double(imageHeight)
+        let x0 = Self.clampedFinite(min(rect.x, rect.x + rect.width), lower: 0.0, upper: maxW)
+        let x1 = Self.clampedFinite(max(rect.x, rect.x + rect.width), lower: 0.0, upper: maxW)
+        let y0 = Self.clampedFinite(min(rect.y, rect.y + rect.height), lower: 0.0, upper: maxH)
+        let y1 = Self.clampedFinite(max(rect.y, rect.y + rect.height), lower: 0.0, upper: maxH)
+
+        let sx = display.cgBounds.width / maxW
+        let sy = display.cgBounds.height / maxH
         return Rect2D(
-            x: display.cgBounds.x + rect.x * sx,
-            y: display.cgBounds.y + rect.y * sy,
-            width: rect.width * sx,
-            height: rect.height * sy
+            x: display.cgBounds.x + x0 * sx,
+            y: display.cgBounds.y + y0 * sy,
+            width: max(0.0, (x1 - x0) * sx),
+            height: max(0.0, (y1 - y0) * sy)
         )
     }
 
@@ -62,11 +110,13 @@ public struct CoordinateMapper: Sendable {
 
     /// Converts a CoreGraphics global rect (top-left origin) to AppKit screen rect (bottom-left origin).
     public func cgRectToAppKitRect(_ rect: Rect2D) -> Rect2D {
-        Rect2D(
-            x: rect.x,
-            y: primaryDisplayHeight - (rect.y + rect.height),
-            width: rect.width,
-            height: rect.height
+        let minX = min(rect.x, rect.x + rect.width)
+        let maxY = max(rect.y, rect.y + rect.height)
+        return Rect2D(
+            x: minX,
+            y: primaryDisplayHeight - maxY,
+            width: abs(rect.width),
+            height: abs(rect.height)
         )
     }
 
@@ -77,32 +127,41 @@ public struct CoordinateMapper: Sendable {
         imageHeight: Int,
         display: DisplayDescriptor
     ) -> Point2D {
-        guard imageWidth > 0, imageHeight > 0 else {
+        guard imageWidth > 0, imageHeight > 0, Self.hasValidBounds(display) else {
             return Point2D(x: 0, y: 0)
         }
-        let normX = min(max(pixel.x, 0.0), Double(imageWidth)) / Double(imageWidth)
-        let normY = min(max(pixel.y, 0.0), Double(imageHeight)) / Double(imageHeight)
+        let normX = Self.clampedFinite(pixel.x, lower: 0.0, upper: Double(imageWidth)) / Double(imageWidth)
+        let normY = Self.clampedFinite(pixel.y, lower: 0.0, upper: Double(imageHeight)) / Double(imageHeight)
         let localX = normX * display.cgBounds.width
         let localY = (1.0 - normY) * display.cgBounds.height
         return Point2D(x: localX, y: localY)
     }
 
-    /// Converts an image-pixel rect directly to display-local AppKit overlay coordinates (origin bottom-left of that display).
+    /// Converts an image-pixel rect directly to display-local AppKit overlay coordinates (origin bottom-left of that display),
+    /// standardizing negative dimensions and clamping to display bounds.
     public func imageRectToDisplayLocalAppKitRect(
         rect: Rect2D,
         imageWidth: Int,
         imageHeight: Int,
         display: DisplayDescriptor
     ) -> Rect2D {
-        guard imageWidth > 0, imageHeight > 0 else {
+        guard imageWidth > 0, imageHeight > 0, Self.hasValidBounds(display),
+              rect.x.isFinite, rect.y.isFinite, rect.width.isFinite, rect.height.isFinite else {
             return Rect2D(x: 0, y: 0, width: 0, height: 0)
         }
-        let sx = display.cgBounds.width / Double(imageWidth)
-        let sy = display.cgBounds.height / Double(imageHeight)
-        let localX = rect.x * sx
-        let localW = rect.width * sx
-        let localH = rect.height * sy
-        let localY = display.cgBounds.height - ((rect.y + rect.height) * sy)
+        let maxW = Double(imageWidth)
+        let maxH = Double(imageHeight)
+        let x0 = Self.clampedFinite(min(rect.x, rect.x + rect.width), lower: 0.0, upper: maxW)
+        let x1 = Self.clampedFinite(max(rect.x, rect.x + rect.width), lower: 0.0, upper: maxW)
+        let y0 = Self.clampedFinite(min(rect.y, rect.y + rect.height), lower: 0.0, upper: maxH)
+        let y1 = Self.clampedFinite(max(rect.y, rect.y + rect.height), lower: 0.0, upper: maxH)
+
+        let sx = display.cgBounds.width / maxW
+        let sy = display.cgBounds.height / maxH
+        let localX = x0 * sx
+        let localW = max(0.0, (x1 - x0) * sx)
+        let localH = max(0.0, (y1 - y0) * sy)
+        let localY = max(0.0, display.cgBounds.height - (y1 * sy))
         return Rect2D(x: localX, y: localY, width: localW, height: localH)
     }
 }

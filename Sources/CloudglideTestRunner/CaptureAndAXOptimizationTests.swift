@@ -4,6 +4,7 @@ import CloudglideMacOS
 import CoreGraphics
 import CoreVideo
 import Foundation
+import ImageIO
 import Metal
 
 public enum CaptureAndAXOptimizationTests {
@@ -22,12 +23,17 @@ public enum CaptureAndAXOptimizationTests {
         try testMetalContext()
         try testPixelBufferHashes()
         try testPixelFormatsAndStride()
+        try testDHashVisualMutationSensitivity()
         try benchmarkPixelBufferHash()
+        try testDirectMetalJPEGEncodingAndBenchmark()
         try testNormalizedKeys()
         try await testApplicationIndex()
         try testBatchedAXAttributes()
+        try testPriorityTieredAXSnapshot()
         try testSnapshotCache()
         try testWindowListCache()
+        try testAccessibleDesktopTargetingAndScoring()
+        try testCoordinateMapperPrecisionAndEdgeCases()
     }
 
     // MARK: - Screen capture
@@ -59,10 +65,11 @@ public enum CaptureAndAXOptimizationTests {
         }
     }
 
-    private static func makeBuffer(_ pattern: Pattern, width: Int, height: Int) throws -> CVPixelBuffer {
+    private static func makeBuffer(_ pattern: Pattern, width: Int, height: Int, ioSurface: Bool = false) throws -> CVPixelBuffer {
         var result: CVPixelBuffer?
+        let attrs: CFDictionary? = ioSurface ? ([kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary) : nil
         let status = CVPixelBufferCreate(
-            kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &result
+            kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs, &result
         )
         guard status == kCVReturnSuccess, let buffer = result,
               CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
@@ -180,6 +187,140 @@ public enum CaptureAndAXOptimizationTests {
         print(String(format: "dHash (%d frames, %d×%d), µs/frame: CGImage + hash %.2f, image hash only %.2f, direct %.2f",
                      iterations, width, height, full, imageOnly, direct))
         try check(direct < 50 && direct * 5 < full, "Expected direct dHash under 50 µs/frame and at least 5× faster")
+    }
+
+    public static func testDHashVisualMutationSensitivity() throws {
+        let width = 1440
+        let height = 900
+        let baselineBuffer = try makeBuffer(.interface, width: width, height: height)
+        guard let baseline = ScreenCaptureService.computeDHashAndSignature(from: baselineBuffer) else {
+            throw Failure("Could not hash baseline interface buffer")
+        }
+
+        // 1. Mutate a small 16x10 UI badge at a quarter-cell position (between 9x8 single-pixel cell centers).
+        let quarterBuffer = try makeBuffer(.interface, width: width, height: height)
+        do {
+            guard CVPixelBufferLockBaseAddress(quarterBuffer, []) == kCVReturnSuccess else { throw Failure("Lock") }
+            defer { CVPixelBufferUnlockBaseAddress(quarterBuffer, []) }
+            guard let base = CVPixelBufferGetBaseAddress(quarterBuffer) else { throw Failure("Missing base") }
+            let stride = CVPixelBufferGetBytesPerRow(quarterBuffer)
+            let qx = ((2 * 4 + 1) * width) / 36
+            let qy = ((2 * 4 + 1) * height) / 32
+            for dy in -4...4 {
+                let row = base.advanced(by: (qy + dy) * stride).assumingMemoryBound(to: UInt32.self)
+                for dx in -6...6 {
+                    row[qx + dx] = 0xff18_2430
+                }
+            }
+        }
+        guard let quarterHash = ScreenCaptureService.computeDHashAndSignature(from: quarterBuffer) else {
+            throw Failure("Could not hash quarter-mutated buffer")
+        }
+        try check(quarterHash.lumaSignature != baseline.lumaSignature,
+                  "Expected 2x2 cell sampling to catch UI mutation between cell centers")
+
+        // 2. Mutate a small 12x12 caret/badge at a 4x4 interior accent point (40%, 60%) away from all 9x8 centers.
+        let accentBuffer = try makeBuffer(.interface, width: width, height: height)
+        do {
+            guard CVPixelBufferLockBaseAddress(accentBuffer, []) == kCVReturnSuccess else { throw Failure("Lock") }
+            defer { CVPixelBufferUnlockBaseAddress(accentBuffer, []) }
+            guard let base = CVPixelBufferGetBaseAddress(accentBuffer) else { throw Failure("Missing base") }
+            let stride = CVPixelBufferGetBytesPerRow(accentBuffer)
+            let ax = (2 * width) / 5
+            let ay = (3 * height) / 5
+            for dy in -3...3 {
+                let row = base.advanced(by: (ay + dy) * stride).assumingMemoryBound(to: UInt32.self)
+                for dx in -3...3 {
+                    row[ax + dx] = 0xffef_3030
+                }
+            }
+        }
+        guard let accentHash = ScreenCaptureService.computeDHashAndSignature(from: accentBuffer) else {
+            throw Failure("Could not hash accent-mutated buffer")
+        }
+        try check(accentHash.lumaSignature != baseline.lumaSignature,
+                  "Expected 4x4 interior accent grid to catch small interior UI mutation")
+    }
+
+    public static func testDirectMetalJPEGEncodingAndBenchmark() throws {
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        func decodeAndSampleCenter(_ data: Data) throws -> (width: Int, height: Int, rgb: (Int, Int, Int)) {
+            try check(data.count > 4 && data[0] == 0xFF && data[1] == 0xD8 && data[data.count - 2] == 0xFF && data[data.count - 1] == 0xD9,
+                      "Encoded data is not a valid JPEG (size=\(data.count))")
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                throw Failure("Failed to decode encoded JPEG")
+            }
+            var rgba = [UInt8](repeating: 0, count: 4)
+            guard let ctx = CGContext(
+                data: &rgba, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                throw Failure("Failed to create color-verification CGContext")
+            }
+            ctx.draw(image, in: CGRect(x: -CGFloat(image.width / 2), y: -CGFloat(image.height / 2),
+                                       width: CGFloat(image.width), height: CGFloat(image.height)))
+            return (image.width, image.height, (Int(rgba[0]), Int(rgba[1]), Int(rgba[2])))
+        }
+
+        let quality = 0.60
+        let jpegIters = 30
+        for (width, height) in [(1440, 900), (1024, 640)] {
+            let buffer = try makeBuffer(.interface, width: width, height: height, ioSurface: true)
+            // Paint a colored accent block at center so channel order & color matching are verified end-to-end.
+            do {
+                guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { throw Failure("Lock") }
+                defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+                guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw Failure("Missing pixel data") }
+                let stride = CVPixelBufferGetBytesPerRow(buffer)
+                for y in (height / 2 - 40)..<(height / 2 + 40) {
+                    let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
+                    for x in (width / 2 - 40)..<(width / 2 + 40) {
+                        let off = x * 4
+                        row[off] = 210     // B
+                        row[off + 1] = 135 // G
+                        row[off + 2] = 55  // R
+                        row[off + 3] = 255 // A
+                    }
+                }
+            }
+
+            guard let cgRef = ScreenCaptureService.makeCGImage(from: buffer),
+                  let legacyJPEG = ScreenCaptureService.encodeJPEG(cgRef, quality: quality),
+                  let directJPEG = ScreenCaptureService.encodeJPEG(from: buffer, quality: quality) else {
+                throw Failure("JPEG encoding failed at \(width)×\(height)")
+            }
+
+            let legacyDecoded = try decodeAndSampleCenter(legacyJPEG)
+            let directDecoded = try decodeAndSampleCenter(directJPEG)
+            try check(directDecoded.width == width && directDecoded.height == height,
+                      "Direct Metal JPEG dimensions \(directDecoded.width)×\(directDecoded.height) != \(width)×\(height)")
+            try check(abs(directDecoded.rgb.0 - legacyDecoded.rgb.0) <= 12
+                      && abs(directDecoded.rgb.1 - legacyDecoded.rgb.1) <= 12
+                      && abs(directDecoded.rgb.2 - legacyDecoded.rgb.2) <= 12,
+                      "Direct Metal JPEG color mismatch: direct=\(directDecoded.rgb), legacy=\(legacyDecoded.rgb)")
+
+            func measureMs(_ op: () -> Data?) throws -> Double {
+                var totalBytes = 0
+                let start = DispatchTime.now().uptimeNanoseconds
+                for _ in 0..<jpegIters {
+                    let count = autoreleasepool { op()?.count ?? 0 }
+                    try check(count > 0, "Empty JPEG during benchmark")
+                    totalBytes &+= count
+                }
+                return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0 / Double(jpegIters)
+            }
+
+            let legacyMs = try measureMs {
+                guard let img = ScreenCaptureService.makeCGImage(from: buffer) else { return nil }
+                return ScreenCaptureService.encodeJPEG(img, quality: quality)
+            }
+            let directMs = try measureMs {
+                ScreenCaptureService.encodeJPEG(from: buffer, quality: quality)
+            }
+            print(String(format: "JPEG (%d frames, %d×%d IOSurface), ms/frame: makeCGImage+ImageIO %.2f (%d B), direct Metal CIContext %.2f (%d B)",
+                         jpegIters, width, height, legacyMs, legacyJPEG.count, directMs, directJPEG.count))
+        }
     }
 
     // MARK: - Installed applications
@@ -423,6 +564,103 @@ public enum CaptureAndAXOptimizationTests {
                 try check(decoded.isSecure && decoded.shortValue == "", "Secure AX field exposed its value")
             }
         }
+
+        // Verify explicit zero-size and AXHidden flags on 8-slot batches.
+        let hiddenDecoded = AccessibilityService.decodeBatchedElementAttributes(
+            rawValues: ["AXButton" as NSString, nil, "Secret" as NSString, nil, nil, position, dimensions, NSNumber(value: true)]
+        )
+        try check(hiddenDecoded.isHidden && !hiddenDecoded.hasZeroOrInvalidSize, "AXHidden flag not decoded")
+        let zeroDecoded = AccessibilityService.decodeBatchedElementAttributes(
+            rawValues: ["AXButton" as NSString, nil, "Ghost" as NSString, nil, nil, position, zeroSize, NSNumber(value: false)]
+        )
+        try check(!zeroDecoded.isHidden && zeroDecoded.hasZeroOrInvalidSize && zeroDecoded.frameSummary == nil,
+                  "Zero-size AX element not flagged")
+        let missingSizeDecoded = AccessibilityService.decodeBatchedElementAttributes(
+            rawValues: ["AXMenuItem" as NSString, nil, "Copy" as NSString, nil, nil, nil, nil, NSNumber(value: false)]
+        )
+        try check(!missingSizeDecoded.hasZeroOrInvalidSize, "Missing AXSize must not be misclassified as zero-size")
+    }
+
+    public static func testPriorityTieredAXSnapshot() throws {
+        var candidates: [AccessibilityService.SnapshotNodeCandidate] = []
+        // Simulate an Electron/Chrome tree overflowing with 75 shallow decorative static texts.
+        for i in 0..<75 {
+            candidates.append(.init(
+                attributes: .init(role: "AXStaticText", title: "Decorative line \(i)", frameSummary: "@(20,\(80 + i * 18) 400x16pt)"),
+                depth: 1
+            ))
+        }
+        // Zero-size, hidden, and secure controls that must be culled cleanly.
+        candidates.append(.init(
+            attributes: .init(role: "AXButton", title: "ZeroSizeButton", frameSummary: nil, hasZeroOrInvalidSize: true),
+            depth: 1
+        ))
+        candidates.append(.init(
+            attributes: .init(role: "AXButton", title: "HiddenButton", frameSummary: "@(10,10 80x24pt)", isHidden: true),
+            depth: 1
+        ))
+        candidates.append(.init(
+            attributes: .init(role: "AXTextField", subrole: kAXSecureTextFieldSubrole, isSecure: true,
+                              title: "Password", shortValue: "super-secret", frameSummary: "@(100,200 240x28pt)"),
+            depth: 2
+        ))
+        // Deep real toolbar buttons and inputs that naive DFS would starve.
+        candidates.append(.init(
+            attributes: .init(role: "AXButton", title: "Reload", frameSummary: "@(88,42 28x28pt)"),
+            depth: 3
+        ))
+        candidates.append(.init(
+            attributes: .init(role: "AXButton", description: "New Tab", frameSummary: "@(340,12 28x24pt)"),
+            depth: 3
+        ))
+        candidates.append(.init(
+            attributes: .init(role: "AXSearchField", title: "Search", frameSummary: "@(420,42 320x28pt)"),
+            depth: 4
+        ))
+        candidates.append(.init(
+            attributes: .init(role: "AXTextField", frameSummary: "@(420,90 320x28pt)"),
+            depth: 4
+        ))
+
+        let focusedInput = AccessibilityService.BatchedElementAttributes(
+            role: "AXSearchField", description: "Find in Workspace", frameSummary: "@(420,42 320x28pt)"
+        )
+        let result = AccessibilityService.selectPrioritizedSnapshotLines(
+            from: candidates,
+            focused: focusedInput,
+            budget: 8,
+            startingIndex: 0
+        )
+
+        try check(result.focusedLine == "[Focused] SearchField \"Find in Workspace\" @(420,42 320x28pt)",
+                  "Unexpected focused line: \(result.focusedLine ?? "nil")")
+        try check(result.lines.count == 8, "Expected full budget of 8 lines, got \(result.lines.count)")
+        // Inputs must come first, then interactive buttons, BEFORE any decorative static text.
+        try check(result.lines[0].contains("SearchField \"Search\""), "SearchField was not prioritized first: \(result.lines[0])")
+        try check(result.lines[1].contains("TextField @(420,90 320x28pt)"), "Empty visible TextField missing: \(result.lines[1])")
+        try check(result.lines[2].contains("Button \"Reload\""), "Reload button starved: \(result.lines[2])")
+        try check(result.lines[3].contains("Button \"New Tab\""), "New Tab button starved: \(result.lines[3])")
+        try check(result.lines[4].contains("StaticText \"Decorative line 0\""), "Remaining budget should backfill visible labels")
+        let joined = ([result.focusedLine ?? ""] + result.lines).joined(separator: "\n")
+        try check(!joined.contains("ZeroSizeButton"), "Zero-size element leaked into AX summary")
+        try check(!joined.contains("HiddenButton"), "Hidden element leaked into AX summary")
+        try check(!joined.contains("super-secret") && !joined.contains("Password"), "Secure field leaked into AX summary")
+
+        // Secure focused element must never emit a [Focused] line.
+        let secureFocus = AccessibilityService.BatchedElementAttributes(
+            role: "AXTextField", subrole: kAXSecureTextFieldSubrole, isSecure: true,
+            title: "Master Password", shortValue: "top-secret", frameSummary: "@(100,100 200x28pt)"
+        )
+        let redacted = AccessibilityService.selectPrioritizedSnapshotLines(from: [], focused: secureFocus, budget: 4)
+        try check(redacted.focusedLine == nil, "Secure focused element must be redacted")
+
+        // Empty focused input with valid frame must still be reported.
+        let emptyFocus = AccessibilityService.BatchedElementAttributes(
+            role: "AXTextField", frameSummary: "@(240,120 300x30pt)"
+        )
+        let emptyFocusResult = AccessibilityService.selectPrioritizedSnapshotLines(from: [], focused: emptyFocus, budget: 4)
+        try check(emptyFocusResult.focusedLine == "[Focused] TextField @(240,120 300x30pt)",
+                  "Empty focused TextField should still report role and frame")
     }
 
     public static func testSnapshotCache() throws {
@@ -498,5 +736,160 @@ public enum CaptureAndAXOptimizationTests {
         let cached = microsecondsPerIteration(since: warmed)
         print(String(format: "Window list (%d lookups, %d visible entries), µs/lookup: CGWindowListCopyWindowInfo %.2f, cached %.2f",
                      iterations, entries.count, uncached, cached))
+    }
+
+    // MARK: - AccessibleDesktop targeting & CoordinateMapper precision
+
+    public static func testAccessibleDesktopTargetingAndScoring() throws {
+        let primary = DisplayDescriptor(displayID: 1, cgBounds: Rect2D(x: 0, y: 0, width: 1512, height: 982), scaleFactor: 2.0, isPrimary: true)
+        let leftExternal = DisplayDescriptor(displayID: 2, cgBounds: Rect2D(x: -1920, y: -200, width: 1920, height: 1080), scaleFactor: 1.0, isPrimary: false)
+        let displays = [primary, leftExternal]
+        let activeWindow = Rect2D(x: 100, y: 80, width: 1000, height: 700)
+
+        // 1. Visible enabled control inside active window succeeds; hidden/disabled/zero-size/offscreen are rejected.
+        let visibleBtn = AccessibleDesktop.ControlCandidateSpec(
+            role: "AXButton", title: "Save", frame: Rect2D(x: 500, y: 400, width: 80, height: 32)
+        )
+        guard let visibleEval = AccessibleDesktop.evaluateControlCandidate(
+            visibleBtn, query: "Save", hint: .button, windowFrame: activeWindow, displays: displays
+        ) else {
+            throw Failure("Expected visible enabled button to match")
+        }
+        try check(visibleEval.score >= 100 && visibleEval.visibleRatio == 1.0, "Unexpected visible button score \(visibleEval.score)")
+        try check(abs(visibleEval.targetPoint.x - 540.0) < 0.01 && abs(visibleEval.targetPoint.y - 416.0) < 0.01,
+                  "Visible target point off-center")
+
+        let rejectedSpecs: [(String, AccessibleDesktop.ControlCandidateSpec)] = [
+            ("hidden", .init(role: "AXButton", isHidden: true, title: "Save", frame: Rect2D(x: 500, y: 400, width: 80, height: 32))),
+            ("disabled", .init(role: "AXButton", isEnabled: false, title: "Save", frame: Rect2D(x: 500, y: 400, width: 80, height: 32))),
+            ("zero-size", .init(role: "AXButton", title: "Save", frame: Rect2D(x: 500, y: 400, width: 0, height: 0))),
+            ("tiny-size", .init(role: "AXButton", title: "Save", frame: Rect2D(x: 500, y: 400, width: 2, height: 2))),
+            ("outside-window", .init(role: "AXButton", title: "Save", frame: Rect2D(x: 1200, y: 400, width: 80, height: 32))),
+            ("offscreen", .init(role: "AXButton", title: "Save", frame: Rect2D(x: 5000, y: 400, width: 80, height: 32)))
+        ]
+        for (label, spec) in rejectedSpecs {
+            let eval = AccessibleDesktop.evaluateControlCandidate(spec, query: "Save", hint: .button, windowFrame: activeWindow, displays: displays)
+            try check(eval == nil, "Expected \(label) control to be rejected, got \(String(describing: eval))")
+        }
+
+        // 2. Fully visible control cleanly outscores heavily clipped edge control (avoiding false ties).
+        let clippedBtn = AccessibleDesktop.ControlCandidateSpec(
+            role: "AXButton", title: "Save", frame: Rect2D(x: 1090, y: 400, width: 80, height: 32)
+        )
+        guard let clippedEval = AccessibleDesktop.evaluateControlCandidate(
+            clippedBtn, query: "Save", hint: .button, windowFrame: activeWindow, displays: displays
+        ) else {
+            throw Failure("Expected partially visible edge button to still evaluate")
+        }
+        try check(visibleEval.score - clippedEval.score >= 12,
+                  "Expected fully visible control (\(visibleEval.score)) to beat clipped edge control (\(clippedEval.score)) by >= 12")
+
+        // 3. Icon-only buttons with empty AXTitle match reliably via AXDescription and AXHelp (including shortcut suffixes).
+        let descShortcutIcon = AccessibleDesktop.ControlCandidateSpec(
+            role: "AXButton", title: "", description: "New Tab (⌘T)", frame: Rect2D(x: 240, y: 110, width: 28, height: 28)
+        )
+        guard let descEval = AccessibleDesktop.evaluateControlCandidate(
+            descShortcutIcon, query: "New Tab", hint: .button, windowFrame: activeWindow, displays: displays
+        ) else {
+            throw Failure("Icon button with shortcut-annotated AXDescription failed to match")
+        }
+        try check(descEval.score >= 106, "Expected high icon-button score for AXDescription shortcut match, got \(descEval.score)")
+
+        let helpOnlyIcon = AccessibleDesktop.ControlCandidateSpec(
+            role: "AXButton", title: "", description: "", help: "Reload this page (⌘R)", frame: Rect2D(x: 160, y: 110, width: 28, height: 28)
+        )
+        guard let helpEval = AccessibleDesktop.evaluateControlCandidate(
+            helpOnlyIcon, query: "Reload", hint: .button, windowFrame: activeWindow, displays: displays
+        ) else {
+            throw Failure("Icon button with empty AXTitle/AXDescription and AXHelp tooltip failed to match")
+        }
+        try check(helpEval.score >= 88, "Expected strong icon-button score via AXHelp, got \(helpEval.score)")
+
+        let explicitTitleBtn = AccessibleDesktop.ControlCandidateSpec(
+            role: "AXButton", title: "Reload", frame: Rect2D(x: 200, y: 110, width: 70, height: 28)
+        )
+        guard let titleEval = AccessibleDesktop.evaluateControlCandidate(
+            explicitTitleBtn, query: "Reload", hint: .button, windowFrame: activeWindow, displays: displays
+        ) else {
+            throw Failure("Explicit title button failed to match")
+        }
+        try check(titleEval.score > helpEval.score, "Explicit AXTitle (\(titleEval.score)) must outrank AXHelp (\(helpEval.score))")
+
+        // 4. Negative-offset secondary display targeting computes accurate global screen coordinates.
+        let leftWindow = Rect2D(x: -1800, y: -120, width: 1200, height: 800)
+        let leftBtn = AccessibleDesktop.ControlCandidateSpec(
+            role: "AXButton", title: "Share", frame: Rect2D(x: -1400, y: -40, width: 80, height: 30)
+        )
+        guard let leftEval = AccessibleDesktop.evaluateControlCandidate(
+            leftBtn, query: "Share", hint: .button, windowFrame: leftWindow, displays: displays
+        ) else {
+            throw Failure("Control on negative-offset secondary display failed to match")
+        }
+        try check(abs(leftEval.targetPoint.x - (-1360.0)) < 0.01 && abs(leftEval.targetPoint.y - (-25.0)) < 0.01,
+                  "Secondary display target point mismatch: \(leftEval.targetPoint)")
+    }
+
+    public static func testCoordinateMapperPrecisionAndEdgeCases() throws {
+        let primary = DisplayDescriptor(displayID: 1, cgBounds: Rect2D(x: 0, y: 0, width: 1512, height: 982), scaleFactor: 2.0, isPrimary: true)
+        let leftNegative = DisplayDescriptor(displayID: 2, cgBounds: Rect2D(x: -1920, y: -200, width: 1920, height: 1080), scaleFactor: 2.0, isPrimary: false)
+        let topNegative = DisplayDescriptor(displayID: 3, cgBounds: Rect2D(x: 0, y: -1080, width: 1920, height: 1080), scaleFactor: 1.0, isPrimary: false)
+        let mapper = CoordinateMapper(primaryDisplayHeight: primary.cgBounds.height)
+
+        // 1. Retina non-integer capture ratio round-trip precision (1512x982 @ 2x captured as 1024x665).
+        let samplePixel = Point2D(x: 513.25, y: 332.75)
+        let mappedCG = mapper.imagePixelToCGScreenPoint(pixel: samplePixel, imageWidth: 1024, imageHeight: 665, display: primary)
+        let roundTrip = mapper.cgScreenPointToImagePixel(point: mappedCG, imageWidth: 1024, imageHeight: 665, display: primary)
+        try check(abs(roundTrip.x - samplePixel.x) < 1e-9 && abs(roundTrip.y - samplePixel.y) < 1e-9,
+                  "Retina round-trip precision drift: \(roundTrip) vs \(samplePixel)")
+
+        // 2. Negative-offset secondary display round-trip & strict half-open clamping.
+        let leftPixel = Point2D(x: 1439, y: 809)
+        let leftCG = mapper.imagePixelToCGScreenPoint(pixel: leftPixel, imageWidth: 1440, imageHeight: 810, display: leftNegative)
+        try check(leftCG.x >= leftNegative.cgBounds.minX && leftCG.x < leftNegative.cgBounds.maxX
+                  && leftCG.y >= leftNegative.cgBounds.minY && leftCG.y < leftNegative.cgBounds.maxY,
+                  "Negative-offset display point escaped half-open bounds: \(leftCG)")
+        let leftRoundTrip = mapper.cgScreenPointToImagePixel(point: leftCG, imageWidth: 1440, imageHeight: 810, display: leftNegative)
+        try check(abs(leftRoundTrip.x - leftPixel.x) < 1e-9 && abs(leftRoundTrip.y - leftPixel.y) < 1e-9,
+                  "Negative-offset round-trip drift: \(leftRoundTrip)")
+
+        // 3. Non-finite (NaN, +Inf, -Inf) clamping never propagates NaN or escapes display bounds.
+        for badPixel in [
+            Point2D(x: .nan, y: .nan),
+            Point2D(x: .infinity, y: -.infinity),
+            Point2D(x: -.infinity, y: .infinity),
+            Point2D(x: 1e9, y: 1e9)
+        ] {
+            let pt = mapper.imagePixelToCGScreenPoint(pixel: badPixel, imageWidth: 1440, imageHeight: 900, display: leftNegative)
+            try check(pt.x.isFinite && pt.y.isFinite
+                      && pt.x >= leftNegative.cgBounds.minX && pt.x < leftNegative.cgBounds.maxX
+                      && pt.y >= leftNegative.cgBounds.minY && pt.y < leftNegative.cgBounds.maxY,
+                      "Non-finite pixel escaped CG bounds: \(pt)")
+            let localPt = mapper.imagePixelToDisplayLocalAppKitPoint(pixel: badPixel, imageWidth: 1440, imageHeight: 900, display: leftNegative)
+            try check(localPt.x.isFinite && localPt.y.isFinite
+                      && localPt.x >= 0 && localPt.x <= leftNegative.cgBounds.width
+                      && localPt.y >= 0 && localPt.y <= leftNegative.cgBounds.height,
+                      "Non-finite pixel escaped AppKit local bounds: \(localPt)")
+        }
+
+        // 4. Display stacked ABOVE primary (negative Y) maps accurately to AppKit Y > primaryDisplayHeight.
+        let topRectAppKit = mapper.cgRectToAppKitRect(topNegative.cgBounds)
+        try check(abs(topRectAppKit.y - primary.cgBounds.height) < 1e-9 && abs(topRectAppKit.height - 1080.0) < 1e-9,
+                  "Above-primary AppKit rect mismatch: \(topRectAppKit)")
+
+        // 5. Inverted and overflowing rects are standardized and clamped cleanly.
+        let inverted = Rect2D(x: 300, y: 200, width: -100, height: -50)
+        let cgRect = mapper.imageRectToCGScreenRect(rect: inverted, imageWidth: 1000, imageHeight: 500, display: leftNegative)
+        try check(cgRect.width > 0 && cgRect.height > 0 && cgRect.minX >= leftNegative.cgBounds.minX && cgRect.maxX <= leftNegative.cgBounds.maxX,
+                  "Inverted CG rect not standardized: \(cgRect)")
+        let localRect = mapper.imageRectToDisplayLocalAppKitRect(
+            rect: Rect2D(x: -50, y: 450, width: 200, height: 150), imageWidth: 1000, imageHeight: 500, display: primary
+        )
+        try check(localRect.x == 0 && localRect.y == 0 && localRect.width > 0 && localRect.height > 0
+                  && localRect.maxX <= primary.cgBounds.width && localRect.maxY <= primary.cgBounds.height,
+                  "Overflowing AppKit rect escaped display bounds: \(localRect)")
+        let nanRect = mapper.imageRectToDisplayLocalAppKitRect(
+            rect: Rect2D(x: .nan, y: 10, width: 50, height: 50), imageWidth: 1000, imageHeight: 500, display: primary
+        )
+        try check(nanRect == Rect2D(x: 0, y: 0, width: 0, height: 0), "NaN rect was not sanitized")
     }
 }
