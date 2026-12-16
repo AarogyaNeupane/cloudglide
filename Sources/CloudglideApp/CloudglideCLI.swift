@@ -123,12 +123,13 @@ struct CloudglideCLI {
         let preferredModel = nonEmpty(flagValue("--model", in: args) ?? UserDefaults.standard.string(forKey: "model"))
         let effort = resolvedCodexEffort(in: args)
         let provider: any ModelProvider
-        if let preferredProvider, preferredProvider != "codex-subscription" {
+        if let preferredProvider {
             let savedCustomACP = UserDefaults.standard.string(forKey: "customACPCommand") ?? ""
             provider = ProviderRegistry.makeProvider(
                 id: preferredProvider,
                 model: preferredModel,
-                customACPCommand: savedCustomACP
+                customACPCommand: savedCustomACP,
+                reasoningEffort: effort
             )
         } else {
             provider = CodexSubscriptionProvider(model: preferredModel ?? "gpt-6.2-sol", reasoningEffort: effort)
@@ -177,16 +178,11 @@ struct CloudglideCLI {
     }
 
     private static func vocabularySummary(_ raw: String) -> String {
-        var seen = Set<String>()
-        var preview: [String] = []
-        for part in raw.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isNewline }) {
-            let term = part.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !term.isEmpty, seen.insert(term.folding(options: .caseInsensitive, locale: nil)).inserted else { continue }
-            if preview.count < 6 { preview.append(term) }
-        }
-        guard !seen.isEmpty else { return "none (0 custom terms)" }
-        let suffix = seen.count > preview.count ? ", …" : ""
-        return "\(seen.count) custom \(seen.count == 1 ? "term" : "terms") (\(preview.joined(separator: ", "))\(suffix))"
+        let terms = CohereSTTProvider.parseCustomVocabulary(raw, maxTerms: .max)
+        guard !terms.isEmpty else { return "none (0 custom terms)" }
+        let preview = terms.prefix(6)
+        let suffix = terms.count > preview.count ? ", …" : ""
+        return "\(terms.count) custom \(terms.count == 1 ? "term" : "terms") (\(preview.joined(separator: ", "))\(suffix))"
     }
 
     private static func printHardwareAndRuntime() {
@@ -337,16 +333,11 @@ struct CloudglideCLI {
         let preferredProvider = nonEmpty(flagValue("--provider", in: args))
         let preferredModel = nonEmpty(flagValue("--model", in: args))
         let effort = resolvedCodexEffort(in: args)
-        let (selected, _) = await ProviderRegistry.selectBestProvider(preferredID: preferredProvider, preferredModel: preferredModel)
-        let provider: any ModelProvider
-        if selected.capabilities.providerID == "codex-subscription" {
-            provider = CodexSubscriptionProvider(
-                model: preferredModel ?? (selected as? CodexSubscriptionProvider)?.model ?? selected.capabilities.defaultModel,
-                reasoningEffort: effort
-            )
-        } else {
-            provider = selected
-        }
+        let (provider, _) = await ProviderRegistry.selectBestProvider(
+            preferredID: preferredProvider,
+            preferredModel: preferredModel,
+            reasoningEffort: effort
+        )
         guard let mem = try? MemoryStore() else { exit(1) }
 
         let screen = ScreenCaptureService()
@@ -448,7 +439,11 @@ struct CloudglideCLI {
         }
 
         let preferredModel = flagValue("--model", in: args) ?? "gpt-6.2-sol"
-        let (provider, _) = await ProviderRegistry.selectBestProvider(preferredID: "codex-subscription", preferredModel: preferredModel)
+        let (provider, _) = await ProviderRegistry.selectBestProvider(
+            preferredID: "codex-subscription",
+            preferredModel: preferredModel,
+            reasoningEffort: resolvedCodexEffort(in: args)
+        )
         let stt = CohereSTTProvider()
 
         let demoToken = String(UUID().uuidString.prefix(8))
@@ -703,16 +698,11 @@ struct CloudglideCLI {
     }
 
     private static func normalizedCodexEffort(_ raw: String?) -> String {
-        let effort = nonEmpty(raw)?.lowercased() ?? "low"
-        switch effort {
-        case "low", "medium", "high", "ultra": return effort
-        default: return "low"
-        }
+        ProviderRegistry.normalizedCodexReasoningEffort(raw)
     }
 
     private static func resolvedCodexEffort(in args: [String]) -> String {
-        normalizedCodexEffort(nonEmpty(flagValue("--effort", in: args))
-            ?? UserDefaults.standard.string(forKey: "codexReasoningEffort"))
+        ProviderRegistry.resolvedCodexReasoningEffort(nonEmpty(flagValue("--effort", in: args)))
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

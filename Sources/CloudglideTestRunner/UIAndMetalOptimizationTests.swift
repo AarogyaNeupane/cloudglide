@@ -396,8 +396,17 @@ enum UIAndMetalOptimizationTests {
             ("new tab", .keyboard(.shortcut(.newTab))),
             ("look for Metal on this page", .keyboard(.findInPage(query: "Metal"))),
             ("pause Spotify", .music(.pause)), ("resume Spotify", .music(.resume)),
-            ("close this window", .window(.close)), ("minimize window", .window(.minimize))
+            ("close this window", .window(.close)), ("minimize window", .window(.minimize)),
+            ("tile window left", .window(.tileLeft)), ("tile window right", .window(.tileRight)),
+            ("maximize this window", .window(.maximize)), ("center window", .window(.center))
         ]
+        try check(
+            CloudglideViewModel.windowStatus(.tileLeft) == "Tiling window left"
+                && CloudglideViewModel.windowStatus(.tileRight) == "Tiling window right"
+                && CloudglideViewModel.windowStatus(.maximize) == "Maximizing window"
+                && CloudglideViewModel.windowStatus(.center) == "Centering window",
+            "Window status labels must cover all tiling and sizing requests"
+        )
         try await withIsolatedPreferences { _ in
             try await withModel { vm in
                 for (text, action) in independent {
@@ -931,6 +940,7 @@ private actor TestVoiceTranscriber: VoiceTranscriber {
     private var paused: Set<Event>
     private var waiters: [Event: [CheckedContinuation<Void, Never>]] = [:]
     private var cleanTranscript: Bool?
+    private var userVocabulary: [String] = []
     private var vocabulary: [String] = []
     private(set) var events: [Event] = []
     private(set) var fed: [Float] = []
@@ -964,8 +974,10 @@ private actor TestVoiceTranscriber: VoiceTranscriber {
     func close() { events.append(.close) }
     func setCleanTranscript(_ enabled: Bool) { cleanTranscript = enabled }
     func setVocabularyHint(_ terms: [String]) { vocabulary = terms }
+    func setUserVocabularyTerms(_ terms: [String]) { userVocabulary = terms }
     func configured(clean: Bool, terms: [String]) -> Bool {
-        cleanTranscript == clean && vocabulary.starts(with: terms)
+        let combined = CohereSTTProvider.normalizeVocabularyTerms(userVocabulary + vocabulary)
+        return cleanTranscript == clean && combined.starts(with: terms)
     }
 
     func supportsNativeStreaming() async -> Bool {

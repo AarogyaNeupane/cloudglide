@@ -13,6 +13,7 @@ package protocol VoiceTranscriber: Actor {
     func setModel(_ model: LocalVoiceModelOption)
     func setCleanTranscript(_ enabled: Bool)
     func setVocabularyHint(_ terms: [String])
+    func setUserVocabularyTerms(_ terms: [String])
     func supportsNativeStreaming() async -> Bool
     func beginStream(languageHint: String?) async throws
     func feedStream(_ samples: [Float]) async throws -> STTStreamSnapshot
@@ -1397,13 +1398,13 @@ public final class CloudglideViewModel: ObservableObject {
             onPreview: { [weak self] samples in self?.preview(samples) },
             onEndpointCandidate: { [weak self] samples in self?.startEndpointCandidate(samples) },
             onEndpointCandidateRevoked: { [weak self] in self?.discardEndpointCandidate() },
-            onUtteranceAudioReady: { [weak self] samples, end in self?.receiveUtterance(samples, end: end) }
+            onUtteranceAudioReady: { [weak self] samples, end in self?.receiveUtterance(samples, end: end) },
+            onStreamingAudioChunk: { [weak self] samples in self?.handleStreamingAudioChunk(samples) }
         )
     }
 
     package static func parseCustomVocabulary(_ raw: String) -> [String] {
-        let terms = raw.split { $0 == "," || $0.isNewline }.map(String.init)
-        return CohereSTTProvider.normalizeVocabularyTerms(terms, maxTerms: terms.count)
+        CohereSTTProvider.parseCustomVocabulary(raw)
     }
 
     package func effectiveSTTVocabularyHints(runningApps: [String]? = nil) -> [String] {
@@ -1419,9 +1420,18 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     private func refreshSTTVocabularyHints() {
-        let terms = effectiveSTTVocabularyHints()
+        let userTerms = Self.parseCustomVocabulary(customVoiceVocabulary)
+        let runningApps = NSWorkspace.shared.runningApplications
+            .filter { running in
+                running.activationPolicy == .regular
+                    && !running.isTerminated
+                    && !AccessibilityService.isForbiddenBundleID(running.bundleIdentifier ?? "")
+            }
+            .compactMap(\.localizedName)
+        let dynamicTerms = ["Cloudglide"] + runningApps
         configureSTT { sttProvider in
-            await sttProvider.setVocabularyHint(terms)
+            await sttProvider.setUserVocabularyTerms(userTerms)
+            await sttProvider.setVocabularyHint(dynamicTerms)
         }
     }
 
@@ -2185,7 +2195,7 @@ public final class CloudglideViewModel: ObservableObject {
                     text, input: inputController, onMove: onMove, onClick: onClick
                 )
             case .window(let windowReq):
-                state = .acting(label: windowReq == .close ? "Closing window" : "Minimizing window")
+                state = .acting(label: Self.windowStatus(windowReq))
                 reply = try await WindowControl.perform(
                     windowReq, input: inputController, onMove: onMove, onClick: onClick
                 )
@@ -2463,6 +2473,17 @@ public final class CloudglideViewModel: ObservableObject {
             let running = try await inputController.launchSnapshot(application, fallbackName: app)
             try Task.checkCancellation()
             return "\(running.displayName) is active"
+        }
+    }
+
+    package static func windowStatus(_ request: WindowRequest) -> String {
+        switch request {
+        case .close: return "Closing window"
+        case .minimize: return "Minimizing window"
+        case .tileLeft: return "Tiling window left"
+        case .tileRight: return "Tiling window right"
+        case .maximize: return "Maximizing window"
+        case .center: return "Centering window"
         }
     }
 
@@ -2750,7 +2771,8 @@ public final class CloudglideViewModel: ObservableObject {
         let epoch = providerEpoch
         let (best, healths) = await ProviderRegistry.selectBestProvider(
             preferredID: selectedProviderID,
-            preferredModel: selectedModel
+            preferredModel: selectedModel,
+            reasoningEffort: codexReasoningEffort
         )
         guard epoch == providerEpoch else { return }
         self.providerHealths = healths
@@ -2792,13 +2814,13 @@ public final class CloudglideViewModel: ObservableObject {
         }
         selectedProviderID = id
         selectedModel = model
-        if id == "codex-subscription" {
-            replaceProvider(CodexSubscriptionProvider(model: model, reasoningEffort: codexReasoningEffort))
-        } else {
-            replaceProvider(ProviderRegistry.makeProvider(
-                id: id, model: model, customACPCommand: customACPCommand, customACPName: customACPName
-            ))
-        }
+        replaceProvider(ProviderRegistry.makeProvider(
+            id: id,
+            model: model,
+            customACPCommand: customACPCommand,
+            customACPName: customACPName,
+            reasoningEffort: codexReasoningEffort
+        ))
     }
 
     private func replaceProvider(_ newProvider: any ModelProvider) {
