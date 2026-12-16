@@ -27,6 +27,8 @@ public enum WindowControlError: Error, LocalizedError, Sendable, Equatable {
                 return "There is no focused window to close."
             case .minimize:
                 return "There is no focused window to minimize."
+            case .tileLeft, .tileRight, .maximize, .center:
+                return "There is no focused window to arrange."
             }
         case .blockedByPolicy(let reason):
             return reason
@@ -104,6 +106,25 @@ public enum WindowControlDialogKind: Sendable, Equatable {
     case confirmationDialog
 }
 
+public enum WindowLayoutResult: Sendable {
+    case completed
+    case unsupportedControl
+}
+
+public struct WindowLayoutTarget: Sendable {
+    public let frame: Rect2D
+    public let isFullScreen: Bool
+    public let positionSettable: Bool
+    public let sizeSettable: Bool
+
+    public init(frame: Rect2D, isFullScreen: Bool, positionSettable: Bool, sizeSettable: Bool) {
+        self.frame = frame
+        self.isFullScreen = isFullScreen
+        self.positionSettable = positionSettable
+        self.sizeSettable = sizeSettable
+    }
+}
+
 public protocol WindowControlEnvironment: Sendable {
     var selfPID: pid_t { get }
     var selfBundleID: String? { get }
@@ -112,6 +133,14 @@ public protocol WindowControlEnvironment: Sendable {
     func isSecureEventInputEnabled() -> Bool
     @MainActor func frontmostApp() -> WindowControlAppInfo?
     func enumerateDisplays() -> [DisplayDescriptor]
+    @MainActor func visibleFrames() -> [CGDirectDisplayID: Rect2D]
+
+    /// Resolve the frame for the inspected window, then apply it only to that same window.
+    func layoutFocusedWindow(
+        for request: WindowRequest,
+        app: WindowControlAppInfo,
+        resolveFrame: @escaping @MainActor @Sendable (WindowLayoutTarget) throws -> Rect2D?
+    ) async throws -> WindowLayoutResult
 
     func inspectInitialTarget(
         for request: WindowRequest,
@@ -133,12 +162,20 @@ public protocol WindowControlEnvironment: Sendable {
     ) async throws -> WindowControlPostClickState
 }
 
-/// Cross-app macOS window controller using generic focused-window Accessibility controls
-/// (`AXCloseButton` / `AXMinimizeButton`) and one real CoreGraphics click via `MacOSInputController`.
+public extension WindowControlEnvironment {
+    @MainActor func visibleFrames() -> [CGDirectDisplayID: Rect2D] { [:] }
+
+    func layoutFocusedWindow(
+        for request: WindowRequest,
+        app: WindowControlAppInfo,
+        resolveFrame: @escaping @MainActor @Sendable (WindowLayoutTarget) throws -> Rect2D?
+    ) async throws -> WindowLayoutResult { .unsupportedControl }
+}
+
+/// Close and minimize use one verified click. Layout requests set AX size and position directly.
 ///
 /// Guarantees:
-/// - Returns `nil` only before dispatching input when the focused window does not expose a usable
-///   generic `AXCloseButton` or `AXMinimizeButton`.
+/// - Returns `nil` for an unsupported control or a rejected frame change.
 /// - Throws explicit errors for privacy, policy, sheet, focus, occlusion, or cancellation protections.
 /// - Never returns `nil` after dispatching a click and never double-clicks or falls back to shortcuts.
 /// - All Accessibility IPC runs off the main thread with bounded messaging timeouts.
@@ -238,6 +275,32 @@ public enum WindowControl {
         let displays = environment.enumerateDisplays()
         guard !displays.isEmpty else {
             throw WindowControlError.displayUnavailable
+        }
+
+        switch request {
+        case .tileLeft, .tileRight, .maximize, .center:
+            let result = try await environment.layoutFocusedWindow(for: request, app: app) { target in
+                try Task.checkCancellation()
+                guard environment.isAccessibilityTrusted() else { throw WindowControlError.accessibilityDenied }
+                guard let current = environment.frontmostApp(), current.pid == app.pid else {
+                    throw WindowControlError.targetChanged("Frontmost application changed before arranging the window.")
+                }
+                try validateAppPolicyAndPrivacy(app: current, request: request, environment: environment, safety: safety)
+                guard !target.isFullScreen, target.positionSettable, target.sizeSettable else { return nil }
+                let display = layoutDisplay(for: target.frame, displays: displays)
+                let bounds = display.cgBounds
+                let visible = environment.visibleFrames()[display.displayID] ?? Rect2D(
+                    x: bounds.x, y: bounds.y + 24, width: bounds.width, height: bounds.height - 24
+                )
+                return targetFrame(for: request, visibleFrame: visible)
+            }
+            try Task.checkCancellation()
+            switch result {
+            case .completed: return completionReply(for: request, appName: app.appName)
+            case .unsupportedControl: return nil
+            }
+        case .close, .minimize:
+            break
         }
 
         let initialInspection = try await environment.inspectInitialTarget(
@@ -456,7 +519,11 @@ public enum WindowControl {
             throw WindowControlError.blockedByPolicy("Control of sensitive or security app (\(app.appName)) is blocked by safety policy.")
         }
 
-        let probeReason = request == .close ? "Close frontmost window" : "Minimize frontmost window"
+        let probeReason = switch request {
+        case .close: "Close frontmost window"
+        case .minimize: "Minimize frontmost window"
+        case .tileLeft, .tileRight, .maximize, .center: "Arrange frontmost window"
+        }
         let probeAction = DesktopAction(kind: .click, x: 0, y: 0, reason: probeReason)
         let assessment = safety.assess(action: probeAction, targetApp: app.appName, bundleID: app.bundleID)
         if assessment.tier == .forbidden || assessment.tier == .consequential {
@@ -466,15 +533,65 @@ public enum WindowControl {
 
     private static func completionReply(for request: WindowRequest, appName: String) -> String {
         let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let window = trimmed.isEmpty ? "window" : "\(trimmed) window"
         switch request {
         case .close:
-            return trimmed.isEmpty ? "Closed window." : "Closed \(trimmed) window."
+            return "Closed \(window)."
         case .minimize:
-            return trimmed.isEmpty ? "Minimized window." : "Minimized \(trimmed) window."
+            return "Minimized \(window)."
+        case .tileLeft: return "Tiled \(window) to the left."
+        case .tileRight: return "Tiled \(window) to the right."
+        case .maximize: return "Maximized \(window)."
+        case .center: return "Centered \(window)."
         }
     }
 
     // MARK: - Pure Helpers (Shared with Tests)
+
+    private static func layoutDisplay(for window: Rect2D, displays: [DisplayDescriptor]) -> DisplayDescriptor {
+        var best = displays.first(where: \.isPrimary) ?? displays[0]
+        var bestArea = 0.0
+        for display in displays {
+            let bounds = display.cgBounds
+            let width = min(window.maxX, bounds.maxX) - max(window.minX, bounds.minX)
+            let height = min(window.maxY, bounds.maxY) - max(window.minY, bounds.minY)
+            guard width > 0, height > 0 else { continue }
+            let area = width * height
+            if area > bestArea || (area == bestArea && display.isPrimary) {
+                best = display
+                bestArea = area
+            }
+        }
+        return best
+    }
+
+    /// All coordinates are in global CoreGraphics points, independent of backing scale.
+    public static func targetFrame(for request: WindowRequest, visibleFrame: Rect2D) -> Rect2D? {
+        let frame = visibleFrame
+        guard frame.x.isFinite, frame.y.isFinite, frame.width.isFinite, frame.height.isFinite,
+              frame.maxX.isFinite, frame.maxY.isFinite, frame.maxX > frame.x, frame.maxY > frame.y else {
+            return nil
+        }
+        switch request {
+        case .close, .minimize:
+            return nil
+        case .tileLeft, .tileRight:
+            let leftWidth = (frame.width * 0.5).rounded()
+            guard leftWidth > 0, leftWidth < frame.width else { return nil }
+            if request == .tileLeft {
+                return Rect2D(x: frame.x, y: frame.y, width: leftWidth, height: frame.height)
+            }
+            return Rect2D(x: frame.x + leftWidth, y: frame.y, width: frame.width - leftWidth, height: frame.height)
+        case .maximize:
+            return frame
+        case .center:
+            let width = min(frame.width, max(1, (frame.width * 0.72).rounded()))
+            let height = min(frame.height, max(1, (frame.height * 0.78).rounded()))
+            let dx = min(frame.width - width, ((frame.width - width) * 0.5).rounded())
+            let dy = min(frame.height - height, ((frame.height - height) * 0.5).rounded())
+            return Rect2D(x: frame.x + dx, y: frame.y + dy, width: width, height: height)
+        }
+    }
 
     public struct SyntheticClickContext: Sendable {
         public let frame: ScreenFrame
@@ -687,6 +804,152 @@ private final class LiveWindowControlEnvironment: WindowControlEnvironment, @unc
         ScreenCaptureService.enumerateDisplays()
     }
 
+    @MainActor
+    func visibleFrames() -> [CGDirectDisplayID: Rect2D] {
+        let screens = NSScreen.screens
+        guard let primaryHeight = (screens.first(where: { $0.frame.origin == .zero }) ?? screens.first)?.frame.height else {
+            return [:]
+        }
+        var frames: [CGDirectDisplayID: Rect2D] = [:]
+        let number = NSDeviceDescriptionKey("NSScreenNumber")
+        for screen in screens {
+            guard let id = screen.deviceDescription[number] as? NSNumber else { continue }
+            let visible = screen.visibleFrame
+            frames[id.uint32Value] = Rect2D(
+                x: visible.minX, y: primaryHeight - visible.maxY,
+                width: visible.width, height: visible.height
+            )
+        }
+        return frames
+    }
+
+    func layoutFocusedWindow(
+        for request: WindowRequest,
+        app: WindowControlAppInfo,
+        resolveFrame: @escaping @MainActor @Sendable (WindowLayoutTarget) throws -> Rect2D?
+    ) async throws -> WindowLayoutResult {
+        try await runOffMain {
+            try Task.checkCancellation()
+            let axApp = AXUIElementCreateApplication(app.pid)
+            let systemWide = AXUIElementCreateSystemWide()
+            guard AXUIElementSetMessagingTimeout(axApp, Self.axMessagingTimeoutSeconds) == .success,
+                  AXUIElementSetMessagingTimeout(systemWide, Self.axMessagingTimeoutSeconds) == .success else {
+                return .unsupportedControl
+            }
+            if let reason = Self.checkPrivacyProtections(axApp: axApp, systemWide: systemWide, pid: app.pid) {
+                throw WindowControlError.blockedByPrivacy(reason)
+            }
+
+            guard let window = Self.activeWindow(of: axApp, expectedPID: app.pid) else {
+                throw WindowControlError.noFocusedWindow(request)
+            }
+            var pid: pid_t = 0
+            guard AXUIElementSetMessagingTimeout(window, Self.axMessagingTimeoutSeconds) == .success,
+                  AXUIElementGetPid(window, &pid) == .success, pid == app.pid else {
+                return .unsupportedControl
+            }
+            if let block = Self.checkWindowProtections(window: window) {
+                switch block {
+                case .blockedByPrivacy(let reason): throw WindowControlError.blockedByPrivacy(reason)
+                case .blockedBySheet(let reason): throw WindowControlError.blockedBySheet(reason)
+                default: throw WindowControlError.targetChanged("Cannot verify the focused window.")
+                }
+            }
+            guard Self.copyString(window, kAXRoleAttribute) == kAXWindowRole,
+                  Self.copyBool(window, kAXMinimizedAttribute) != true,
+                  Self.copyBool(window, "AXHidden") != true,
+                  let original = Self.copyFrame(window) else {
+                return .unsupportedControl
+            }
+            let target = WindowLayoutTarget(
+                frame: original,
+                isFullScreen: Self.copyBool(window, "AXFullScreen") == true,
+                positionSettable: Self.isSettable(window, kAXPositionAttribute),
+                sizeSettable: Self.isSettable(window, kAXSizeAttribute)
+            )
+
+            // Verify the exact AX window, then recheck the frontmost app on the MainActor.
+            try Task.checkCancellation()
+            guard let focusedBefore = Self.activeWindow(of: axApp, expectedPID: app.pid), CFEqual(window, focusedBefore) else {
+                throw WindowControlError.targetChanged("Focused window changed before arranging it.")
+            }
+            guard let frame = try await resolveFrame(target) else { return .unsupportedControl }
+            guard !IsSecureEventInputEnabled() else {
+                throw WindowControlError.blockedByPrivacy("Cannot control windows while macOS secure input is active.")
+            }
+            try Task.checkCancellation()
+            guard let focusedAfter = Self.activeWindow(of: axApp, expectedPID: app.pid), CFEqual(window, focusedAfter) else {
+                throw WindowControlError.targetChanged("Focused window changed before arranging it.")
+            }
+            return try Self.applyFrame(frame, to: window, original: original)
+        }
+    }
+
+    private static func isSettable(_ window: AXUIElement, _ attribute: String) -> Bool {
+        var settable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(window, attribute as CFString, &settable) == .success && settable.boolValue
+    }
+
+    private static func setPosition(_ point: CGPoint, on window: AXUIElement) -> Bool {
+        var mutablePoint = point
+        guard let value = AXValueCreate(.cgPoint, &mutablePoint) else { return false }
+        return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value) == .success
+    }
+
+    private static func setSize(_ size: CGSize, on window: AXUIElement) -> Bool {
+        var mutableSize = size
+        guard let value = AXValueCreate(.cgSize, &mutableSize) else { return false }
+        return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) == .success
+    }
+
+    private static func framesWithinTolerance(_ a: Rect2D, _ b: Rect2D, tolerance: Double) -> Bool {
+        abs(a.x - b.x) <= tolerance &&
+        abs(a.y - b.y) <= tolerance &&
+        abs(a.width - b.width) <= tolerance &&
+        abs(a.height - b.height) <= tolerance
+    }
+
+    private static func applyFrame(_ frame: Rect2D, to window: AXUIElement, original: Rect2D) throws -> WindowLayoutResult {
+        let targetPoint = CGPoint(x: frame.x, y: frame.y)
+        let targetSize = CGSize(width: frame.width, height: frame.height)
+        let originalPoint = CGPoint(x: original.x, y: original.y)
+
+        // Pass 1: move then resize so enlarging from near an edge isn't clamped by the old origin.
+        guard setPosition(targetPoint, on: window) else {
+            return .unsupportedControl
+        }
+        guard !Task.isCancelled, setSize(targetSize, on: window) else {
+            // AX has no atomic frame setter. Attempt to restore the original position if resize failed.
+            _ = setPosition(originalPoint, on: window)
+            try Task.checkCancellation()
+            return .unsupportedControl
+        }
+
+        if let actual = copyFrame(window), framesWithinTolerance(actual, frame, tolerance: 2.0) {
+            return .completed
+        }
+
+        // Pass 2: if the window's old size clamped its origin on pass 1 (e.g. maximized -> tileRight),
+        // re-apply position and size now that the window has been resized.
+        try Task.checkCancellation()
+        guard setPosition(targetPoint, on: window), setSize(targetSize, on: window) else {
+            return .unsupportedControl
+        }
+
+        guard let actual = copyFrame(window) else {
+            return .unsupportedControl
+        }
+        if framesWithinTolerance(actual, frame, tolerance: 24.0) {
+            return .completed
+        }
+        // If the app silently ignored AX writes and stayed at its original frame, hand off gracefully.
+        if framesWithinTolerance(actual, original, tolerance: 2.0) &&
+            !framesWithinTolerance(original, frame, tolerance: 24.0) {
+            return .unsupportedControl
+        }
+        return .completed
+    }
+
     func inspectInitialTarget(
         for request: WindowRequest,
         app: WindowControlAppInfo,
@@ -710,10 +973,8 @@ private final class LiveWindowControlEnvironment: WindowControlEnvironment, @unc
                 return windowBlock
             }
 
-            let buttonAttr = Self.buttonAttribute(for: request)
-            let expectedSubrole = Self.expectedButtonSubrole(for: request)
-
-            guard let button = Self.copyElement(window, buttonAttr) else {
+            guard let (buttonAttr, expectedSubrole) = Self.buttonAttributes(for: request),
+                  let button = Self.copyElement(window, buttonAttr) else {
                 return .unsupportedControl
             }
             guard let (buttonFrame, point) = Self.validateControlButton(
@@ -800,8 +1061,8 @@ private final class LiveWindowControlEnvironment: WindowControlEnvironment, @unc
                 return windowBlock
             }
 
-            let buttonAttr = Self.buttonAttribute(for: request)
-            guard let freshButton = Self.copyElement(currentWindow, buttonAttr) else {
+            guard let (buttonAttr, _) = Self.buttonAttributes(for: request),
+                  let freshButton = Self.copyElement(currentWindow, buttonAttr) else {
                 return .targetChanged("Window control disappeared before clicking.")
             }
             guard CFEqual(freshButton, record.button.raw) else {
@@ -936,6 +1197,8 @@ private final class LiveWindowControlEnvironment: WindowControlEnvironment, @unc
                 }
 
                 return .unchanged
+            case .tileLeft, .tileRight, .maximize, .center:
+                return .unchanged
             }
         }
     }
@@ -983,17 +1246,11 @@ private final class LiveWindowControlEnvironment: WindowControlEnvironment, @unc
         return el
     }
 
-    private static func buttonAttribute(for request: WindowRequest) -> String {
+    private static func buttonAttributes(for request: WindowRequest) -> (String, String)? {
         switch request {
-        case .close: return kAXCloseButtonAttribute
-        case .minimize: return kAXMinimizeButtonAttribute
-        }
-    }
-
-    private static func expectedButtonSubrole(for request: WindowRequest) -> String {
-        switch request {
-        case .close: return kAXCloseButtonSubrole
-        case .minimize: return kAXMinimizeButtonSubrole
+        case .close: return (kAXCloseButtonAttribute, kAXCloseButtonSubrole)
+        case .minimize: return (kAXMinimizeButtonAttribute, kAXMinimizeButtonSubrole)
+        case .tileLeft, .tileRight, .maximize, .center: return nil
         }
     }
 

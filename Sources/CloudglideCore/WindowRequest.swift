@@ -1,47 +1,40 @@
 import Foundation
 
-/// Parser for unambiguous single-window close and minimize requests in English and Spanish.
+/// Parser for unambiguous single-window requests in English and Spanish.
 /// Only matches direct requests targeting the current/frontmost window; returns `nil` for
 /// app-named requests, quit/hide commands, sheet/dialog dismissals, destructive confirmations,
 /// multi-window commands, negated/deferred clauses, or compound instructions.
 public enum WindowRequest: Sendable, Equatable {
     case close
     case minimize
+    case tileLeft
+    case tileRight
+    case maximize
+    case center
 
     private static let outerTrimSet = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: ".!?¿¡,"))
 
-    private static let politePrefixPattern = #"(?i)^(?:(?:hey|ey|oye|eh|mira|hola|buenas|hi|hello|cloudglide|please|por\s+favor|porfa|disculpa|perdona|excuse\s+me|sorry|a\s+ver|bueno|vale|ok|okay|alright)[,¿¡!?\s]+)+"#
-    private static let trailingPolitePattern = #"(?i)(?:[,\s]+(?:por\s+favor|porfa|please))+$"#
+    private static let whitespaceRegex: NSRegularExpression = IntentRegex.compile(#"\s+"#)
+    private static let politePrefixRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:(?:hey|ey|oye|eh|mira|hola|buenas|hi|hello|cloudglide|please|por\s+favor|porfa|disculpa|perdona|excuse\s+me|sorry|a\s+ver|bueno|vale|ok|okay|alright)[,¿¡!?\s]+)+"#)
+    private static let trailingPoliteRegex: NSRegularExpression = IntentRegex.compile(#"(?i)(?:[,\s]+(?:por\s+favor|porfa|please))+$"#)
 
-    private static let negatedOrDeferredPattern = #"(?i)^(?:no|not|don['’]?t|dont|do\s+not|never|nunca|jam[aá]s|if|when|later|after|before|si|cuando|luego|despu[eé]s|despues|m[aá]s\s+tarde|mas\s+tarde|antes)\s+"#
-    private static let postModalNegationPattern = #"(?i)^(?:no|not|never|nunca|jam[aá]s)\s+"#
+    private static let negatedOrDeferredRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:no|not|don['’]?t|dont|do\s+not|never|nunca|jam[aá]s|if|when|later|after|before|si|cuando|luego|despu[eé]s|despues|m[aá]s\s+tarde|mas\s+tarde|antes)\s+"#)
+    private static let postModalNegationRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:no|not|never|nunca|jam[aá]s)\s+"#)
 
-    private static let politeModalPattern = #"(?i)^(?:(?:me\s+)?(?:puedes|podr[ií]as|podrias|pod[eé]s|podes)\s+|(?:quiero|quisiera|necesito|me\s+gustar[ií]a|me\s+gustaria)\s+(?:que\s+(?:me\s+)?)?|(?:hazme\s+el\s+favor\s+de|te\s+importa)\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?|i(?:\s+would|['’]d)\s+like\s+(?:you\s+)?to\s+|i\s+(?:want|need)\s+(?:you\s+)?to\s+|please\s+|por\s+favor\s+)"#
+    private static let politeModalRegex: NSRegularExpression = IntentRegex.compile(#"(?i)^(?:(?:me\s+)?(?:puedes|podr[ií]as|podrias|pod[eé]s|podes)\s+|(?:quiero|quisiera|necesito|me\s+gustar[ií]a|me\s+gustaria)\s+(?:que\s+(?:me\s+)?)?|(?:hazme\s+el\s+favor\s+de|te\s+importa)\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?|i(?:\s+would|['’]d)\s+like\s+(?:you\s+)?to\s+|i\s+(?:want|need)\s+(?:you\s+)?to\s+|please\s+|por\s+favor\s+)"#)
 
-    private static let forbiddenPunctuationPattern = #"(?:;|&&|\|\||\||`|\$|<|>|/|\\|\(|\)|\[|\]|\{|\}|:)"#
+    private static let forbiddenPunctuationRegex: NSRegularExpression = IntentRegex.compile(#"(?:;|&&|\|\||\||`|\$|<|>|/|\\|\(|\)|\[|\]|\{|\}|:)"#)
 
-    private static let englishClosePhrases: Set<String> = makeCombinations(
-        verbs: ["close"],
-        targets: englishWindowTargets
+    private static let englishTileSuffixRegex: NSRegularExpression = IntentRegex.compile(
+        #" (?:(?:to|on) (?:the )?)?(?:left|right)(?: (?:half|side)(?: of the screen)?)?$"#
     )
 
-    private static let englishMinimizePhrases: Set<String> = makeCombinations(
-        verbs: ["minimize", "minimise"],
-        targets: englishWindowTargets
+    private static let spanishTileSuffixRegex: NSRegularExpression = IntentRegex.compile(
+        #" (?:a|en) la (?:mitad )?(?:izquierda|derecha)(?: de la pantalla)?$"#
     )
 
-    private static let spanishClosePhrases: Set<String> = makeCombinations(
-        verbs: ["cierra", "cerrar", "cierre", "cierres", "cierrame", "cerrarme", "me cierras", "me cerrarias"],
-        targets: spanishWindowTargets
-    )
-
-    private static let spanishMinimizePhrases: Set<String> = makeCombinations(
-        verbs: ["minimiza", "minimizar", "minimice", "minimices", "minimizame", "minimizarme", "me minimizas", "me minimizarias"],
-        targets: spanishWindowTargets
-    )
-
-    private static let englishWindowTargets: [String] = [
+    private static let englishWindowTargets: Set<Substring> = [
         "window",
         "this window",
         "the window",
@@ -60,7 +53,7 @@ public enum WindowRequest: Sendable, Equatable {
         "the focussed window"
     ]
 
-    private static let spanishWindowTargets: [String] = [
+    private static let spanishWindowTargets: Set<Substring> = [
         "ventana",
         "esta ventana",
         "la ventana",
@@ -87,7 +80,7 @@ public enum WindowRequest: Sendable, Equatable {
         guard !text.contains(where: { $0.isNewline || ($0.isASCII && ($0.asciiValue ?? 32) < 32) }) else {
             return nil
         }
-        if text.range(of: forbiddenPunctuationPattern, options: .regularExpression) != nil {
+        if IntentRegex.matches(forbiddenPunctuationRegex, in: text) {
             return nil
         }
 
@@ -99,14 +92,14 @@ public enum WindowRequest: Sendable, Equatable {
             return nil
         }
 
-        if cleaned.range(of: negatedOrDeferredPattern, options: .regularExpression) != nil {
+        if IntentRegex.matches(negatedOrDeferredRegex, in: cleaned) {
             return nil
         }
 
         let unwrapped = stripPoliteModal(cleaned)
         guard !unwrapped.isEmpty else { return nil }
 
-        if unwrapped.range(of: postModalNegationPattern, options: .regularExpression) != nil {
+        if IntentRegex.matches(postModalNegationRegex, in: unwrapped) {
             return nil
         }
 
@@ -117,41 +110,83 @@ public enum WindowRequest: Sendable, Equatable {
 
         let folded = unwrapped
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "es_ES"))
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if englishClosePhrases.contains(folded) || spanishClosePhrases.contains(folded) {
-            return .close
+        return parseCommand(folded)
+    }
+
+    private static func parseCommand(_ text: String) -> Self? {
+        if text == "fill screen" || text == "fill the screen" { return .maximize }
+
+        // Treat "me cierras" and similar Spanish requests as one verb. Match the
+        // entire target separately to avoid generating every verb/target pairing.
+        let verbStart = text.hasPrefix("me ") ? text.dropFirst(3) : text[...]
+        guard let separator = verbStart.firstIndex(of: " ") else { return nil }
+        let verb = text[..<separator]
+        let target = text[text.index(after: separator)...]
+
+        if englishWindowTargets.contains(target) {
+            switch verb {
+            case "close": return .close
+            case "minimize", "minimise": return .minimize
+            case "maximize", "maximise", "expand": return .maximize
+            case "center", "centre": return .center
+            default: return nil
+            }
         }
-        if englishMinimizePhrases.contains(folded) || spanishMinimizePhrases.contains(folded) {
-            return .minimize
+        if spanishWindowTargets.contains(target) {
+            switch verb {
+            case "cierra", "cerrar", "cierre", "cierres", "cierrame", "cerrarme", "me cierras", "me cerrarias":
+                return .close
+            case "minimiza", "minimizar", "minimice", "minimices", "minimizame", "minimizarme", "me minimizas", "me minimizarias":
+                return .minimize
+            case "maximiza", "maximizar", "maximice", "maximices", "maximizame", "maximizarme", "me maximizas", "me maximizarias",
+                 "agranda", "agrandar", "agrande", "agrandes", "agrandame", "agrandarme", "me agrandas", "me agrandarias":
+                return .maximize
+            case "centra", "centrar", "centre", "centres", "centrame", "centrarme", "me centras", "me centrarias":
+                return .center
+            default: return nil
+            }
         }
-        return nil
+
+        switch verb {
+        case "tile", "snap", "move", "put":
+            guard let suffix = IntentRegex.firstRange(englishTileSuffixRegex, in: text),
+                  suffix.lowerBound > separator,
+                  englishWindowTargets.contains(text[target.startIndex..<suffix.lowerBound]) else { return nil }
+            return text[suffix].contains("left") ? .tileLeft : .tileRight
+        case "pon", "poner", "ponga", "pongas", "ponme", "ponerme", "me pones", "me pondrias",
+             "mueve", "mover", "mueva", "muevas", "mueveme", "moverme", "me mueves", "me moverias",
+             "coloca", "colocar", "divide", "dividir":
+            if verb == "divide" || verb == "dividir" {
+                if target == "a la izquierda" { return .tileLeft }
+                if target == "a la derecha" { return .tileRight }
+            }
+            return parseSpanishTile(String(target))
+        case "ventana", "esta", "la":
+            // Spanish also permits "ventana a la izquierda" without a verb.
+            return parseSpanishTile(text)
+        default:
+            return nil
+        }
+    }
+
+    private static func parseSpanishTile(_ text: String) -> Self? {
+        guard let suffix = IntentRegex.firstRange(spanishTileSuffixRegex, in: text),
+              spanishWindowTargets.contains(text[..<suffix.lowerBound]) else { return nil }
+        return text[suffix].contains("izquierda") ? .tileLeft : .tileRight
     }
 
     private static func normalizeUtterance(_ input: String) -> String {
         var text = input.trimmingCharacters(in: outerTrimSet)
-        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        text = text.replacingOccurrences(of: politePrefixPattern, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: trailingPolitePattern, with: "", options: .regularExpression)
-        text = text.trimmingCharacters(in: outerTrimSet)
-        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        return text
+        // Prefix, suffix and modal removal only trim the edges, so collapse whitespace once.
+        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        text = IntentRegex.replacing(politePrefixRegex, in: text, with: "")
+        text = IntentRegex.replacing(trailingPoliteRegex, in: text, with: "")
+        return text.trimmingCharacters(in: outerTrimSet)
     }
 
     private static func stripPoliteModal(_ text: String) -> String {
-        let stripped = text.replacingOccurrences(of: politeModalPattern, with: "", options: .regularExpression)
+        let stripped = IntentRegex.replacing(politeModalRegex, in: text, with: "")
         return stripped.trimmingCharacters(in: .whitespaces)
-    }
-
-    private static func makeCombinations(verbs: [String], targets: [String]) -> Set<String> {
-        var result: Set<String> = []
-        result.reserveCapacity(verbs.count * targets.count)
-        for verb in verbs {
-            for target in targets {
-                result.insert("\(verb) \(target)")
-            }
-        }
-        return result
     }
 }

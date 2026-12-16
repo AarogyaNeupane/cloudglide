@@ -147,6 +147,15 @@ public enum WindowRequestTests {
         private(set) var inspectCalls: Int = 0
         private(set) var revalidateCalls: Int = 0
         private(set) var postClickCalls: Int = 0
+        var workAreas: [UInt32: Rect2D] = [1: Rect2D(x: 0, y: 32, width: 1512, height: 900)]
+        var currentFrame = Rect2D(x: 20, y: 50, width: 900, height: 680)
+        var layoutBlock: WindowControlError?
+        var isFullScreen = false
+        var positionSettable = true
+        var sizeSettable = true
+        var rejectWrite = false
+        private(set) var layoutRequests: [WindowRequest] = []
+        private(set) var frameWrites: [Rect2D] = []
 
         func isAccessibilityTrusted() -> Bool {
             accessibilityTrusted
@@ -166,6 +175,25 @@ public enum WindowRequestTests {
 
         func enumerateDisplays() -> [DisplayDescriptor] {
             displays
+        }
+
+        @MainActor
+        func visibleFrames() -> [UInt32: Rect2D] { workAreas }
+
+        func layoutFocusedWindow(
+            for request: WindowRequest,
+            app: WindowControlAppInfo,
+            resolveFrame: @escaping @MainActor @Sendable (WindowLayoutTarget) throws -> Rect2D?
+        ) async throws -> WindowLayoutResult {
+            layoutRequests.append(request)
+            if let layoutBlock { throw layoutBlock }
+            let target = WindowLayoutTarget(
+                frame: currentFrame, isFullScreen: isFullScreen,
+                positionSettable: positionSettable, sizeSettable: sizeSettable
+            )
+            guard let frame = try await resolveFrame(target) else { return .unsupportedControl }
+            frameWrites.append(frame)
+            return rejectWrite ? .unsupportedControl : .completed
         }
 
         func inspectInitialTarget(
@@ -209,7 +237,15 @@ public enum WindowRequestTests {
     public static func runAll() async throws {
         try testWindowRequestParsePositiveEnglish()
         try testWindowRequestParsePositiveSpanish()
+        try testLayoutParsing()
         try testWindowRequestParseNegativeAndAmbiguous()
+        try testLayoutGeometry()
+        try await testLayoutExecution()
+        try await testLayoutProtections()
+        try testTypingChunks()
+        try testSafetyPolicy()
+        try testCredentialManagers()
+        try testReplyClassifiers()
         try await testWindowControlCloseAndMinimizeSuccess()
         try await testWindowControlSecondaryDisplayCoordinates()
         try await testWindowControlUnsupportedControlReturnsNilBeforeDispatch()
@@ -368,6 +404,39 @@ public enum WindowRequestTests {
         }
     }
 
+    private static func testLayoutParsing() throws {
+        let cases: [(WindowRequest, [String])] = [
+            (.tileLeft, [
+                "tile window left", "snap window left", "move window to the left half",
+                "put this window on the left", "Could you please tile the focused window left?",
+                "pon esta ventana a la izquierda", "ventana a la izquierda", "divide a la izquierda",
+                "¿Podrías mover la ventana actual a la izquierda, por favor?"
+            ]),
+            (.tileRight, [
+                "tile window right", "snap window right", "move window to the right half",
+                "put this window on the right", "Hey Cloudglide, snap the frontmost window to the right!",
+                "pon esta ventana a la derecha", "ventana a la derecha", "divide a la derecha",
+                "¿Puedes poner la ventana en foco a la derecha?", "la ventana activa a la derecha"
+            ]),
+            (.maximize, [
+                "maximize window", "maximize this window", "maximise this window", "fill screen",
+                "expand this window", "Please maximise the active window!", "Can you fill the screen?",
+                "maximiza esta ventana", "maximizar ventana", "agranda esta ventana",
+                "¿Me puedes maximizar la ventana enfocada?", "Por favor, agranda la ventana del frente."
+            ]),
+            (.center, [
+                "center window", "centre this window", "I’d like you to centre the current window",
+                "  CENTER   the  focussed   window, please! ", "centra esta ventana", "centrar ventana",
+                "¿Podrías centrar la ventana actual?", "Oye, céntrame la ventana activa porfa."
+            ])
+        ]
+        for (request, phrases) in cases {
+            for phrase in phrases {
+                try checkEqual(WindowRequest.parse(phrase), request, phrase)
+            }
+        }
+    }
+
     public static func testWindowRequestParseNegativeAndAmbiguous() throws {
         let rejectedCases = [
             "",
@@ -494,9 +563,24 @@ public enum WindowRequestTests {
             "close this window; echo hi",
             "close this window && ls",
             "close this window\nplease",
+            // Layout must target exactly one current window and one immediate action.
+            "tile Safari left", "snap the Chrome window right", "maximize Chrome", "center Notes",
+            "pon Safari a la izquierda", "maximiza la ventana de Safari", "centra la ventana de Notas",
+            "tile both windows left", "center all windows", "maximiza todas las ventanas",
+            "move that window to the left half", "centre the other window", "maximise that window",
+            "pon esa ventana a la derecha", "la otra ventana a la izquierda", "centra esa ventana",
+            "tile", "snap right", "put left", "move window", "maximize", "maximise", "expand",
+            "center", "centre", "fill", "maximiza", "centrar", "divide", "a la derecha",
+            "don't tile this window left", "could you please not center this window",
+            "never maximize window", "no pongas esta ventana a la izquierda", "¿Puedes no maximizar ventana?",
+            "if ready snap window right", "move window left later", "after lunch maximize this window",
+            "luego centra esta ventana", "cuando puedas divide a la derecha", "si puedes maximiza esta ventana",
+            "maximize window and center window", "tile window left and right", "snap window right, then close it",
+            "centra esta ventana y maximiza esta ventana", "ventana a la izquierda, por favor, y cierra",
+            "center window; close window", "tile window left && quit", "maximize window | echo",
+            "fill screen\nplease", "center\twindow", "tile (window) left", "snap window: right",
+            "move window to the right of Safari", "maximize the screen", "center the dialog",
             // Other window commands and meta questions
-            "maximize this window",
-            "maximiza esta ventana",
             "fullscreen this window",
             "restore this window",
             "how do I close this window",
@@ -508,6 +592,323 @@ public enum WindowRequestTests {
 
         for phrase in rejectedCases {
             try checkEqual(WindowRequest.parse(phrase), nil, "Must reject: \(phrase)")
+        }
+    }
+
+    // MARK: - Unicode Input
+
+    private static func testTypingChunks() throws {
+        typealias Chunk = MacOSInputController.TypingChunk
+        func units(_ string: String) -> Chunk { .utf16(Array(string.utf16)) }
+        func chunks(_ string: String, _ limit: Int) -> [Chunk] {
+            MacOSInputController.chunkUnicodeUTF16Runs(string, maxUnitsPerChunk: limit)
+        }
+        try checkEqual(MacOSInputController.chunkUnicodeUTF16Runs(""), [])
+        try checkEqual(chunks("abcdefgh", 3), [units("abc"), units("def"), units("gh")])
+        try checkEqual(chunks("ab", 0), [units("a"), units("b")])
+        try checkEqual(chunks("ab", Int.min), [units("a"), units("b")])
+        try checkEqual(chunks("12345678901234567890!", Int.max), [units("12345678901234567890"), units("!")])
+        let batched = MacOSInputController.chunkUnicodeUTF16Runs(String(repeating: "a", count: 200))
+        try checkEqual(batched.count, 13)
+        try checkEqual(batched, Array(repeating: units(String(repeating: "a", count: 16)), count: 12) + [units("aaaaaaaa")])
+        try checkEqual(chunks("ñá ¡año!", 4), [units("ñá ¡"), units("año!")])
+        try checkEqual(chunks("a\u{301}b", 1), [units("a\u{301}"), units("b")])
+        try checkEqual(chunks("😀🚀", 1), [units("😀"), units("🚀")])
+        try checkEqual(chunks("a😀🚀b", 2), [units("a"), units("😀"), units("🚀"), units("b")])
+        try checkEqual(chunks("a😀🚀b", 3), [units("a😀"), units("🚀b")])
+        try checkEqual(chunks("123456789012345🚀", 16), [units("123456789012345"), units("🚀")])
+        try checkEqual(chunks("12345678901234🚀b", 16), [units("12345678901234🚀"), units("b")])
+        let family = "👨‍👩‍👧‍👦"
+        try checkEqual(chunks("a\(family)b", 3), [units("a"), units(family), units("b")])
+        try checkEqual(chunks("123456\(family)!", 16), [units("123456"), units(family + "!")])
+        try checkEqual(chunks("\nA\tB\r\n\t\nC", 16), [.newline, units("A"), .tab, units("B"), .newline, .tab, .newline, units("C")])
+        try checkEqual(chunks("a\rb", 16), [units("a\rb")])
+
+        // A single grapheme longer than the CGEvent limit still has to round-trip as valid UTF-16.
+        let oversized = String(repeating: "👩‍", count: 9) + "🚀"
+        try checkEqual(oversized.count, 1)
+        for limit in [1, 2, 3, 16, 20] {
+            var rebuilt: [UInt16] = []
+            for chunk in chunks(oversized, limit) {
+                guard case .utf16(let run) = chunk else { throw AssertionFailure(message: "Unexpected control") }
+                try check((1...20).contains(run.count))
+                try checkEqual(Array(String(decoding: run, as: UTF16.self).utf16), run, "Split surrogate pair")
+                rebuilt += run
+            }
+            try checkEqual(rebuilt, Array(oversized.utf16))
+        }
+    }
+
+    // MARK: - Safety and Reply Classification
+
+    private static func testSafetyPolicy() throws {
+        let policy = SafetyPolicy()
+        func click(_ reason: String, instruction: String = "") -> SafetyAssessment {
+            policy.assess(action: DesktopAction(kind: .click, reason: reason), targetApp: "Notes",
+                          bundleID: "com.apple.Notes", userInstruction: instruction)
+        }
+        for word in [
+            "delete", "remove", "erase", "empty trash", "purchase", "pay", "checkout",
+            "confirm payment", "uninstall", "format disk", "eliminar", "borrar", "pagar", "comprar",
+            "send", "enviar"
+        ] {
+            let assessment = click("🚀 → \(word.uppercased())!")
+            try checkEqual(assessment.tier, .consequential, word)
+            try check(assessment.reason.contains("'\(word)'"), assessment.reason)
+        }
+        try check(click("pay, send and delete", instruction: "send hello").reason.contains("'delete'"))
+        for safe in ["Formatting", "deleted", "remover", "repayment", "payroll", "sender", "reenviar", "eliminaría", "delete_item"] {
+            try checkEqual(click(safe).tier, .reversible, safe)
+        }
+        func allowed(_ instruction: String, reason: String = "Click Send", bundleID: String = "com.tinyspeck.slackmacgap") -> Bool {
+            SafetyPolicy.isExplicitRoutineSendAuthorized(
+                userInstruction: instruction, actionReason: reason, targetApp: "Slack",
+                bundleID: bundleID, windowTitle: "Team"
+            )
+        }
+        for instruction in ["Send hello", "press   return", "submit this reply", "envía un saludo", "MÁNDALO", "dale a enviar"] {
+            try check(allowed(instruction), instruction)
+            try checkEqual(click("Enviar", instruction: instruction).tier, .reversible, instruction)
+        }
+        for instruction in [
+            "draft and send", "just type send", "do not send", "send to anyone", "send @everyone hello",
+            "send my API key", "send a payment", "send this for review", "please resend",
+            "no lo envíes, enviar", "solo escribe enviar", "enviar a alguien", "quizás enviar",
+            "envía mi contraseña", "enviar a todos", "envía una factura", "enviar para revisar"
+        ] {
+            try check(!allowed(instruction), instruction)
+            try checkEqual(click("Send", instruction: instruction).tier, .consequential, instruction)
+        }
+        try check(!allowed("send hi", reason: "Transfer funds"))
+        try check(!allowed("send hello", bundleID: "com.apple.mail"))
+        try check(!allowed("envía hola", bundleID: "com.apple.systempreferences"))
+        for newline in ["\n", "\r\n"] {
+            let action = DesktopAction(kind: .typeText, text: "draft" + newline)
+            let assessment = policy.assess(action: action, targetApp: "Slack", bundleID: "com.tinyspeck.slackmacgap")
+            try checkEqual(assessment.tier, .consequential, "Typing Return requires send authorization")
+        }
+    }
+
+    private static func testCredentialManagers() throws {
+        let policy = SafetyPolicy()
+        let click = DesktopAction(kind: .click, reason: "Select row")
+        let ids = [
+            "com.bitwarden.desktop", "com.dashlane.Dashlane", "ch.proton.pass", "me.proton.pass.electron",
+            "com.1password.1password", "com.agilebits.onepassword7", "org.keepassxc.keepassxc",
+            "com.apple.Passwords", "com.apple.keychainaccess", "com.apple.SecurityAgent"
+        ]
+        for id in ids {
+            try check(policy.forbiddenBundleIDs.contains(id), id)
+            for spelling in [id, id.lowercased(), id.uppercased()] {
+                try checkEqual(policy.assess(action: click, targetApp: "Other", bundleID: spelling).tier, .forbidden, spelling)
+            }
+        }
+        let custom = SafetyPolicy(forbiddenBundleIDs: ["Example.Private"])
+        try checkEqual(custom.assess(action: click, targetApp: "Other", bundleID: "example.PRIVATE").tier, .forbidden)
+        let names = [
+            "Bitwarden", "DASHLANE", "Proton Pass", "ProtonPass", "1Password", "1Password 7", "KeePass",
+            "KeePassXC", "Apple Passwords", "Passwords", "Keychain", "Keychain Access", "SecurityAgent",
+            "  Proton Pass.app ", "/Applications/Bitwarden.app"
+        ]
+        let unrelated = ["Proton Mail", "Proton VPN", "Passage", "Passwordsmith", "Bitwardenish", "KeychainArt", "Dashboard"]
+        for name in names + unrelated {
+            let expected: ActionRiskTier = names.contains(name) ? .forbidden : .reversible
+            try checkEqual(policy.assess(action: click, targetApp: name, bundleID: "").tier, expected, name)
+            for kind in [DesktopActionKind.openApp, .focusApp] {
+                let action = DesktopAction(kind: kind, appName: name)
+                try checkEqual(policy.assess(action: action, targetApp: "Finder", bundleID: "com.apple.finder").tier,
+                               expected, "\(kind) \(name)")
+            }
+        }
+    }
+
+    private static func testReplyClassifiers() throws {
+        let replies: [(String, ConfirmationReplyIntent)] = [
+            ("  NO\tproblem! ", .approve), ("no hay   problema", .approve), ("sí, hazlo", .approve),
+            ("let’s do it", .approve), ("go-ahead", .approve), ("no worries, don't send", .deny),
+            ("sí, mejor no", .deny), ("yes, wait a second", .deny), ("no problems", .deny),
+            ("not   sure", .ambiguous), ("¡No sé!", .ambiguous), ("tal vez", .ambiguous),
+            ("yes open Spotify", .newInstruction), ("go ahead and open Notes", .newInstruction),
+            ("maybes", .newInstruction), ("", .newInstruction)
+        ]
+        for (text, intent) in replies {
+            try checkEqual(ConfirmationIntentClassifier.classify(text), intent, text)
+        }
+        for text in ["¿Listo?", "MAÑANA", "pingüino", "CAFÉ", "por favor abre esto"] {
+            try check(ConfirmationIntentClassifier.looksSpanish(text), text)
+        }
+        try check(!ConfirmationIntentClassifier.looksSpanish("Please open this window"))
+        for text in ["STOP\t listening!", "Go-to-sleep", "¡Apágate!", "deja   de escuchar", "quita el modo de voz"] {
+            try check(VoiceSleepClassifier.shouldStopVoiceSession(text), text)
+        }
+        for text in ["", "mute", "stop", "turn off the Mac", "mute YouTube", "apaga la luz", "cierra esta ventana"] {
+            try check(!VoiceSleepClassifier.shouldStopVoiceSession(text), text)
+        }
+    }
+
+    // MARK: - Window Layout
+
+    private static let layouts: [WindowRequest] = [.tileLeft, .tileRight, .maximize, .center]
+
+    private static func testLayoutGeometry() throws {
+        let primary = Rect2D(x: 0, y: 32, width: 1512, height: 900)
+        let odd = Rect2D(x: 31, y: 24, width: 1441, height: 861)
+        let left = Rect2D(x: -1920, y: 24, width: 1920, height: 1032)
+        let above = Rect2D(x: 0, y: -1056, width: 1919, height: 1056)
+        for frame in [primary, odd, left, above] {
+            let split = (frame.width / 2).rounded()
+            try checkEqual(WindowControl.targetFrame(for: .tileLeft, visibleFrame: frame),
+                           Rect2D(x: frame.x, y: frame.y, width: split, height: frame.height))
+            try checkEqual(WindowControl.targetFrame(for: .tileRight, visibleFrame: frame),
+                           Rect2D(x: frame.x + split, y: frame.y, width: frame.width - split, height: frame.height))
+            try checkEqual(WindowControl.targetFrame(for: .maximize, visibleFrame: frame), frame)
+            guard let center = WindowControl.targetFrame(for: .center, visibleFrame: frame) else {
+                throw AssertionFailure(message: "Missing centered frame for \(frame)")
+            }
+            try check(center.minX >= frame.minX && center.maxX <= frame.maxX)
+            try check(center.minY >= frame.minY && center.maxY <= frame.maxY)
+            try checkApprox(center.width, frame.width * 0.72, accuracy: 0.5)
+            try checkApprox(center.height, frame.height * 0.78, accuracy: 0.5)
+            try checkApprox(center.minX - frame.minX, frame.maxX - center.maxX, accuracy: 1)
+            try checkApprox(center.minY - frame.minY, frame.maxY - center.maxY, accuracy: 1)
+        }
+        try checkEqual(WindowControl.targetFrame(for: .tileRight, visibleFrame: odd),
+                       Rect2D(x: 752, y: 24, width: 720, height: 861))
+        try checkEqual(WindowControl.targetFrame(for: .center, visibleFrame: primary),
+                       Rect2D(x: 212, y: 131, width: 1089, height: 702))
+        try checkEqual(WindowControl.targetFrame(for: .close, visibleFrame: primary), nil)
+        try checkEqual(WindowControl.targetFrame(for: .minimize, visibleFrame: primary), nil)
+        for invalid in [
+            Rect2D(x: 0, y: 0, width: 0, height: 200),
+            Rect2D(x: 0, y: 0, width: 100, height: -1),
+            Rect2D(x: .nan, y: 0, width: 200, height: 200),
+            Rect2D(x: 0, y: -.infinity, width: 200, height: 200),
+            Rect2D(x: 0, y: 0, width: .infinity, height: 200),
+            Rect2D(x: 0, y: 0, width: 100, height: .nan),
+            Rect2D(x: .greatestFiniteMagnitude, y: 0, width: .greatestFiniteMagnitude, height: 10)
+        ] {
+            for request in layouts {
+                try checkEqual(WindowControl.targetFrame(for: request, visibleFrame: invalid), nil)
+            }
+        }
+    }
+
+    @MainActor
+    private static func runLayout(_ request: WindowRequest, _ env: MockWindowEnvironment) async throws -> String? {
+        let executor = MockDesktopExecutor()
+        var pointerEvents = 0
+        let result: Result<String?, Error>
+        do {
+            result = .success(try await WindowControl.perform(
+                request, executor: executor, environment: env, dwellMs: 0, verificationDelaysMs: [0],
+                onMove: { _, _ in pointerEvents += 1 }, onClick: { pointerEvents += 1 }
+            ))
+        } catch {
+            result = .failure(error)
+        }
+        try checkEqual(pointerEvents, 0, "Layout must not animate or click")
+        try check(await executor.executedActions.isEmpty, "Layout must not emit desktop input")
+        try checkEqual(env.inspectCalls + env.revalidateCalls + env.postClickCalls, 0)
+        return try result.get()
+    }
+
+    @MainActor
+    private static func testLayoutExecution() async throws {
+        let expected: [(WindowRequest, Rect2D, String)] = [
+            (.tileLeft, Rect2D(x: 0, y: 32, width: 756, height: 900), "Tiled TextEdit window to the left."),
+            (.tileRight, Rect2D(x: 756, y: 32, width: 756, height: 900), "Tiled TextEdit window to the right."),
+            (.maximize, Rect2D(x: 0, y: 32, width: 1512, height: 900), "Maximized TextEdit window."),
+            (.center, Rect2D(x: 212, y: 131, width: 1089, height: 702), "Centered TextEdit window.")
+        ]
+        for (request, frame, reply) in expected {
+            let env = MockWindowEnvironment()
+            try checkEqual(try await runLayout(request, env), reply)
+            try checkEqual(env.layoutRequests, [request])
+            try checkEqual(env.frameWrites, [frame])
+
+            for (fullScreen, position, size) in [(true, true, true), (false, false, true), (false, true, false)] {
+                let unsupported = MockWindowEnvironment()
+                unsupported.isFullScreen = fullScreen
+                unsupported.positionSettable = position
+                unsupported.sizeSettable = size
+                try checkEqual(try await runLayout(request, unsupported), nil)
+                try checkEqual(unsupported.layoutRequests, [request])
+                try check(unsupported.frameWrites.isEmpty)
+            }
+
+            let failed = MockWindowEnvironment()
+            failed.rejectWrite = true
+            try checkEqual(try await runLayout(request, failed), nil)
+            try checkEqual(failed.frameWrites, [frame], "Do not retry a rejected frame")
+        }
+
+        let env = MockWindowEnvironment()
+        env.displays.insert(DisplayDescriptor(
+            displayID: 2, cgBounds: Rect2D(x: -1920, y: 0, width: 1920, height: 1080),
+            scaleFactor: 1, isPrimary: false
+        ), at: 0)
+        env.workAreas[2] = Rect2D(x: -1880, y: 30, width: 1880, height: 1050)
+        env.currentFrame = Rect2D(x: -550, y: 50, width: 800, height: 400)
+        _ = try await runLayout(.tileRight, env)
+        try checkEqual(env.frameWrites.last, Rect2D(x: -940, y: 30, width: 940, height: 1050))
+        env.workAreas[2] = nil
+        _ = try await runLayout(.maximize, env)
+        try checkEqual(env.frameWrites.last, Rect2D(x: -1920, y: 24, width: 1920, height: 1056))
+        env.currentFrame = Rect2D(x: -100, y: 60, width: 900, height: 600)
+        _ = try await runLayout(.maximize, env)
+        try checkEqual(env.frameWrites.last, env.workAreas[1], "Use greatest overlap even if the origin is elsewhere")
+        env.currentFrame = Rect2D(x: 4000, y: 3000, width: 600, height: 300)
+        _ = try await runLayout(.maximize, env)
+        try checkEqual(env.frameWrites.last, env.workAreas[1], "Use primary display if entirely off screen")
+    }
+
+    @MainActor
+    private static func testLayoutProtections() async throws {
+        func expectBlock(
+            _ request: WindowRequest, _ env: MockWindowEnvironment, inspected: Bool = false,
+            matches: (WindowControlError) -> Bool
+        ) async throws {
+            do {
+                _ = try await runLayout(request, env)
+                throw AssertionFailure(message: "Expected \(request) to be blocked")
+            } catch let error as WindowControlError {
+                try check(matches(error), "Unexpected layout failure \(error)")
+            }
+            try checkEqual(env.layoutRequests.count, inspected ? 1 : 0)
+            try check(env.frameWrites.isEmpty, "Blocked window must never be changed")
+        }
+        for request in layouts {
+            let denied = MockWindowEnvironment()
+            denied.accessibilityTrusted = false
+            try await expectBlock(request, denied) { $0 == .accessibilityDenied }
+            let secure = MockWindowEnvironment()
+            secure.secureEventInputEnabled = true
+            try await expectBlock(request, secure) { if case .blockedByPrivacy = $0 { true } else { false } }
+            for app in [
+                WindowControlAppInfo(pid: 9999, appName: "Other", bundleID: ""),
+                WindowControlAppInfo(pid: 510, appName: "Other", bundleID: "com.CLOUDGLIDE.app"),
+                WindowControlAppInfo(pid: 511, appName: "Mail", bundleID: "com.apple.mail"),
+                WindowControlAppInfo(pid: 512, appName: "Other", bundleID: "ME.PROTON.PASS.ELECTRON"),
+                WindowControlAppInfo(pid: 513, appName: "Dashlane", bundleID: "")
+            ] {
+                let env = MockWindowEnvironment()
+                env.frontmostApps = [app]
+                try await expectBlock(request, env) { if case .blockedByPolicy = $0 { true } else { false } }
+            }
+            for block in [
+                WindowControlError.blockedBySheet("Modal sheet"),
+                .blockedByPrivacy("Focused credential field"),
+                .noFocusedWindow(request)
+            ] {
+                let env = MockWindowEnvironment()
+                env.layoutBlock = block
+                try await expectBlock(request, env, inspected: true) { $0 == block }
+            }
+            let changed = MockWindowEnvironment()
+            changed.frontmostApps.append(WindowControlAppInfo(pid: 22, appName: "Notes", bundleID: "com.apple.Notes"))
+            try await expectBlock(request, changed, inspected: true) {
+                if case .targetChanged = $0 { true } else { false }
+            }
         }
     }
 

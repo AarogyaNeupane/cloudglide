@@ -713,28 +713,76 @@ public actor MacOSInputController: DesktopToolExecutor {
         ev.post(tap: .cghidEventTap)
     }
 
+    package enum TypingChunk: Sendable, Equatable {
+        case newline
+        case tab
+        case utf16([UniChar])
+    }
+
+    /// Keep each grapheme intact unless it exceeds the 20-unit event capacity.
+    package static func chunkUnicodeUTF16Runs(_ text: String, maxUnitsPerChunk: Int = 16) -> [TypingChunk] {
+        let eventLimit = 20
+        let limit = max(1, min(maxUnitsPerChunk, eventLimit))
+        var chunks: [TypingChunk] = []
+        var run: [UniChar] = []
+
+        func flush() {
+            guard !run.isEmpty else { return }
+            chunks.append(.utf16(run))
+            run = []
+        }
+
+        func append(_ units: some Collection<UniChar>) {
+            if run.count + units.count > limit { flush() }
+            run.append(contentsOf: units)
+        }
+
+        for character in text {
+            switch character {
+            case "\n", "\r\n":
+                flush()
+                chunks.append(.newline)
+            case "\t":
+                flush()
+                chunks.append(.tab)
+            default:
+                if character.utf16.count <= eventLimit {
+                    append(character.utf16)
+                } else {
+                    // Split only between scalars so a surrogate pair always travels together.
+                    flush()
+                    for scalar in character.unicodeScalars { append(scalar.utf16) }
+                }
+            }
+        }
+        flush()
+        return chunks
+    }
+
     /// Post Unicode directly so ñ, URLs and punctuation survive non-US input sources.
     private func typeUnicodeString(_ text: String) async throws {
-        let target = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        for ch in text {
+        guard let target = NSWorkspace.shared.frontmostApplication?.processIdentifier else { throw CancellationError() }
+        for chunk in Self.chunkUnicodeUTF16Runs(text) {
             try Task.checkCancellation()
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target else { throw CancellationError() }
-            if ch == "\n" || ch == "\t" {
-                try await pressKeyChord(key: ch == "\n" ? "return" : "tab", modifiers: [])
-                continue
+            switch chunk {
+            case .newline:
+                try await pressKeyChord(key: "return", modifiers: [])
+            case .tab:
+                try await pressKeyChord(key: "tab", modifiers: [])
+            case .utf16(let units):
+                guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) else {
+                    throw InputControlError.invalidParameters("Could not type text.")
+                }
+                for event in [down, up] {
+                    event.flags = []
+                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                    event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+                    event.post(tap: .cghidEventTap)
+                }
+                try await Task.sleep(for: .milliseconds(3))
             }
-            let units = Array(String(ch).utf16)
-            guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) else {
-                throw InputControlError.invalidParameters("Could not type text.")
-            }
-            for event in [down, up] {
-                event.flags = []
-                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
-                event.post(tap: .cghidEventTap)
-            }
-            try await Task.sleep(for: .milliseconds(6))
         }
     }
 
@@ -801,30 +849,64 @@ public actor MacOSInputController: DesktopToolExecutor {
         }
     }
 
-    /// Opens an application directly via NSWorkspace and verifies its bundle identifier.
+    private static func hasVisibleWindow(for pid: pid_t) -> Bool {
+        guard pid > 0,
+              let windows = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+              ) as? [[String: Any]] else { return false }
+        return windows.contains { window in
+            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0 > 0.01 else {
+                return false
+            }
+            if let boundsDict = window[kCGWindowBounds as String] as? NSDictionary,
+               let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
+                return bounds.width >= 30 && bounds.height >= 30
+            }
+            return true
+        }
+    }
+
+    /// Focuses a verified running app or asks NSWorkspace to open it if it needs a window.
     public func launchVerifiedApplication(_ application: InstalledApplicationIndex.Application) async throws -> NSRunningApplication {
         try Task.checkCancellation()
         let name = application.url.lastPathComponent
         guard InstalledApplicationIndex.isCurrent(application) else {
             throw InputControlError.appLaunchFailed(name)
         }
-        // If already running, explicitly activate all its windows too so macOS switches Spaces reliably.
-        if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: application.bundleID).first,
-           !existing.isTerminated {
-            _ = await MainActor.run {
-                existing.unhide()
-                existing.activate(options: [.activateAllWindows])
+        // Only the PID crosses actors because NSRunningApplication isn't Sendable in the macOS 14 SDK.
+        let existingPID = try await MainActor.run { () throws -> pid_t? in
+            try Task.checkCancellation()
+            guard let existing = NSRunningApplication.runningApplications(withBundleIdentifier: application.bundleID).first,
+                  !existing.isTerminated, existing.bundleIdentifier == application.bundleID else { return nil }
+            _ = existing.unhide()
+            _ = existing.activate(options: [.activateAllWindows])
+            return existing.processIdentifier
+        }
+        if let existingPID, let existing = NSRunningApplication(processIdentifier: existingPID),
+           existing.bundleIdentifier == application.bundleID {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .milliseconds(120))
+            while !existing.isTerminated {
+                try Task.checkCancellation()
+                if existing.isActive && Self.hasVisibleWindow(for: existing.processIdentifier) { return existing }
+                let now = clock.now
+                guard now < deadline else { break }
+                try await clock.sleep(until: min(now.advanced(by: .milliseconds(15)), deadline))
             }
         }
+        try Task.checkCancellation()
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         let app = try await NSWorkspace.shared.openApplication(at: application.url, configuration: config)
         try Task.checkCancellation()
         guard app.bundleIdentifier == application.bundleID else { throw InputControlError.appLaunchFailed(name) }
-        for _ in 0..<30 {
+        if app.isActive { return app }
+        for _ in 0..<120 {
+            try await Task.sleep(for: .milliseconds(20))
             try Task.checkCancellation()
             if app.isActive { return app }
-            try await Task.sleep(for: .milliseconds(80))
         }
         throw InputControlError.appLaunchFailed(name)
     }
