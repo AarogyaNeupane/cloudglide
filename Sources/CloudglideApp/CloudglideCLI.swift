@@ -735,6 +735,9 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             },
             onVoiceHoldEnd: { [weak self] in
                 self?.vm.endPushToTalk()
+            },
+            onVoiceKeyDown: { [weak self] in
+                self?.vm.prearmVoiceCapture()
             }
         )
 
