@@ -108,6 +108,42 @@ Measured on an Apple M4 with Cohere Transcribe 2 Nano Q8 on Metal, using `swift 
 
 `say` speech has no hesitations, and real users will revoke more candidates. Each revocation costs at most one extra local decode (about 40 ms of GPU time). A revoked candidate that has not started yet is cancelled. The final decode can only queue behind one that is already running if the utterance ends within one decode time of the revocation. That requires a manual finish or the 25 s cap, since the silence endpoint is at least 420 ms away. Preview decodes on the same recognizer already have this bound. Two scenarios with a 300–350 ms pause were split into two utterances by the existing 420 ms endpoint. That is existing behavior. This measurement does not cover microphone capture or model inference.
 
+## Apple Silicon (M2 / 16 GB) Performance & Low-Latency Architecture
+
+### Voice capture and recognition
+
+On the Core Audio tap, `TapScratchBuffers` reuses preallocated `AVAudioPCMBuffer` instances and allocates only when they need to grow. A lock-protected `AudioRingBuffer` holds the latest 32,000 mono samples (2 s at 16 kHz). `VADPipelineWorker` drains it in 10 ms frames on a serial `.userInteractive` queue off `@MainActor`, throttling UI level updates to once every 33 ms (≈30 Hz).
+
+`SpeechVADEngine` keeps 300 ms of pre-roll (4,800 samples) in a circular `FloatRingBuffer`, filters the speech band (≈220–3,400 Hz) and uses Accelerate’s `vDSP_dotpr` for lag autocorrelation. `conditionForSTT` removes DC offset, applies impulse-resistant automatic gain control (AGC), soft-limits peaks and optionally trims silence.
+
+`GlobalHotkeyManager` handles Carbon press and release events. In `.hybrid`, a tap toggles listening and a 240 ms timer starts a hold. `.pushToTalk` starts a hold on press and `.toggle` toggles listening on press. Between `beginPushToTalk` and `endPushToTalk`, pauses cannot end the utterance. Release finalizes the clip with 0 ms of additional silence required. The clip is capped at 25 seconds.
+
+`CohereSTTProvider` uses `CTranscribe` to load GGUF models in `transcribe.cpp` with memory mapping enabled (`no_mmap = false`), preferring `TRANSCRIBE_BACKEND_METAL` with automatic fallback. Sessions use an F16 KV cache (`TRANSCRIBE_KV_TYPE_F16`). `optimalCPUThreadCount()` requests `min(4, max(2, activeProcessorCount / 2))` threads. On an eight-core M2 this matches the four P-cores without pinning threads to them. The provider filters hallucinations and uses native vocabulary biasing when supported, with post-correction as a fallback.
+
+For compatible models the provider supports incremental decoding via `transcribe_stream_begin`, `transcribe_stream_feed`, `transcribe_stream_finalize` and `transcribe_stream_reset`. The UI decodes whole clips and reuses a speculative offline `endpointCandidate` only when the utterance ID and final PCM samples match.
+
+### Screen and Accessibility
+
+`ScreenCaptureService` encodes live `CVPixelBuffer` frames directly to JPEG through a shared Metal `CIContext`. Only the fallback needs CPU `CGImage` readback and ImageIO. On full-size BGRA frames, `computeDHashAndSignature(from:)` reads pixels in place without heap scratch buffers. The 9×8 dHash grid averages 2×2 quarter-cell luma samples per cell. A 64-bit FNV-1a signature mixes cell sums and 4×4 interior accent samples. JPEG reuse checks both hashes, pixel age, focus, display geometry, window title and AX summary.
+
+`AccessibilityService` batches attributes through `AXBatch` and `AXUIElementCopyMultipleAttributeValues` with a 180 ms per-element messaging timeout. It strips secure field values at the AX boundary and excludes secure elements from summaries. Snapshot selection preserves breadth-first order within four priority tiers, `input` → `control` → `structural` → `label`.
+
+### Decisions, memory and transports
+
+`DecisionPrompt.parseDecision` uses the pure Swift `UTF8JSONParser` directly on UTF-8 bytes without `JSONSerialization` or `NSString` bridging. As token deltas arrive, `StreamingDecisionParser` uses the same decoders to emit complete `actions` and `annotations` entries plus the first nonempty `statusLabel`.
+
+The `MemoryStore` actor confines SQLite access, caches `sqlite3_prepare_v2` statements and searches notes with FTS5. Its on-disk settings are `journal_mode = WAL`, `synchronous = NORMAL`, `temp_store = MEMORY`, `cache_size = -4000`, `mmap_size = 16777216`, `foreign_keys = ON` and `busy_timeout = 2000`. Lock-protected `notesRevision` and `historyRevision` counters let `TurnEngine` reuse unchanged prompt context and history independently across steps of a turn.
+
+OpenRouter, Anthropic, Gemini, OpenAI-compatible and OpenCode Go providers default to the process-wide ephemeral `DirectAPIHTTP.sharedSession`. It allows reuse of negotiated HTTP/2 or HTTP/3 connections, sets `httpMaximumConnectionsPerHost = 6`, requires TLS 1.2+ for HTTPS, disables cookies and URL caching, and refuses redirects to protect credentials. `CodexAppServerSession`, `ClaudePersistentSession` and `ACPPersistentSession` keep subprocesses warm over stdio.
+
+### Metal pacing and local execution
+
+The 64×64-point `ListeningForm` Metal renderer pauses its `MTKView` when hidden, occluded or miniaturized. For visible views, `targetFrameRate(...)` returns 0 FPS (on-demand draws) with Reduce Motion or when idle in Low Power Mode, and 8 FPS otherwise at idle. Active animation requests `max(60, displayMaxFPS)` during listening, execution or visual emphasis such as hover.
+
+`LocalIntent`, `DesktopRequest` and `WindowRequest` recognize narrow command patterns. `WindowRequest` accepts only single-window close or minimize requests and rejects negated, deferred, compound or app-named commands. `InstalledApplicationIndex` rejects ambiguous matches. `DirectedDesktopExecutor` verifies the launched app and foreground PID. `AccessibleDesktop` hit-tests before local clicks and checks for AX changes afterwards. The GUI’s `send` path currently tries only Find in Page and keyboard shortcuts locally. Without a local result, it requires permissions and screen-sharing consent before calling the visual model.
+
+`SafetyPolicy.assess(...)` classifies actions as `.safe`, `.reversible`, `.consequential` or `.forbidden`. The default policy blocks control of Keychain Access, Apple Passwords, SecurityAgent, KeePassXC and 1Password by bundle ID. It gates destructive shortcuts, recognized destructive command text and sensitive file drops on confirmation. Routine chat sends need explicit send intent and active destination context to bypass confirmation. Drafts do not qualify. Return, newline entry and clicks in System Settings and Mail still require confirmation.
+
 ## Design references and limits
 
 [OpenAI's public Skydive description](https://openai.com/index/meet-skydive/) describes continuous model-side video and audio. Cloudglide currently overlaps local capture, speech segmentation and desktop input. Its subscription adapters make discrete model calls. A paused speaker may still be interpreted as finishing an instruction. Some applications expose little AX data. A remote step can take several seconds. The next useful benchmarks are real microphone-to-action timing, multi-display intervention tests and a provider with declared native continuous input.
