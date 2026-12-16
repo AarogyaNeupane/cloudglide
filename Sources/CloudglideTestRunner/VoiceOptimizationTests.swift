@@ -31,6 +31,12 @@ enum VoiceOptimizationTests {
             results.append((name, passed, ms, detail))
         }
         await run("testRingBufferVADCorrectness", testRingBufferVADCorrectness)
+        await run("testCurrentSpeechBuffer", testCurrentSpeechBuffer)
+        await run("testStreamingOnsetAndManualFinish", testStreamingOnsetAndManualFinish)
+        await run("testStreamingExactChunkBoundary", testStreamingExactChunkBoundary)
+        await run("testStreamingPushToTalkAndReset", testStreamingPushToTalkAndReset)
+        await run("testStreamingConsecutiveUtterances", testStreamingConsecutiveUtterances)
+        await run("testStreamingCaptureCallbacks", testStreamingCaptureCallbacks)
         await run("testPitchPeriodicityParityAndBenchmark", testPitchPeriodicityParityAndBenchmark)
         await run("testPushToTalkImmediateEndpointing", testPushToTalkImmediateEndpointing)
         await run("testPushToTalkMidHoldPauseImmunity", testPushToTalkMidHoldPauseImmunity)
@@ -132,6 +138,229 @@ enum VoiceOptimizationTests {
         stream.vad.resetAll()
         _ = stream.vad.beginPushToTalk(timestampMs: 0)
         try check(stream.vad.endPushToTalk() == nil, "Pre-roll survived resetAll")
+    }
+
+    static func testCurrentSpeechBuffer() async throws {
+        var stream = Stream()
+        func verify(_ expected: [Float], line: Int = #line) throws {
+            let vad = stream.vad
+            try check(vad.currentSpeechSampleCount == expected.count, "Wrong buffered sample count", line: line)
+            try check(vad.currentSpeechBufferSnapshot() == expected, "Wrong speech snapshot", line: line)
+            try check(vad.takeRecentSpeechSamples(since: -1) == expected, "Negative offset lost samples", line: line)
+            try check(vad.takeRecentSpeechSamples(since: expected.count).isEmpty &&
+                      vad.takeRecentSpeechSamples(since: .max).isEmpty, "Past-end offset returned audio", line: line)
+        }
+        let idle = (0..<(40 * frameSize)).map { Float($0) * 1e-7 }
+        stream.feed(idle)
+        try verify([])
+        let onset = tone(200, frames: 2)
+        stream.feed(onset)
+        let tentative = Array(idle.suffix(4_800 - frameSize)) + onset
+        try check(!stream.vad.triggered && stream.vad.inSpeech, "Expected tentative speech")
+        try verify(tentative)
+        let snapshot = stream.vad.currentSpeechBufferSnapshot()
+        let more = tone(240, frames: 20)
+        stream.feed(more)
+        try check(stream.vad.triggered && stream.vad.takeRecentSpeechSamples(since: snapshot.count) == more,
+                  "Incremental read lost or repeated frames")
+        try verify(tentative + more)
+        stream.vad.resetUtterance()
+        try verify([])
+        try check(snapshot == tentative, "Later frames or reset mutated an earlier snapshot")
+    }
+
+    private struct Pipeline {
+        let ring = AudioRingBuffer()
+        let worker = VADPipelineWorker(maxQueuedSamples: 32_000)
+        private var token = 0
+
+        init() { reset() }
+
+        mutating func reset() {
+            token += 1
+            ring.reset(token: token)
+            worker.reset(token: token, assistantBusy: false)
+        }
+
+        @discardableResult
+        func feed(_ samples: [Float]) -> Bool {
+            _ = ring.enqueue(samples: samples, count: samples.count, token: token)
+            return worker.drain(ring, token: token)
+        }
+
+        func flush(_ command: VADPipelineWorker.Command) -> VADPipelineWorker.Output {
+            worker.flush(command, ring: ring, token: token)
+        }
+    }
+
+    private static func verifyStart(_ output: VADPipelineWorker.Output, expected: [Float]) throws {
+        guard output.items.count == 2, case .event(.speechStarted)? = output.items.first else {
+            throw Failure(description: "Expected speech start immediately followed by a full chunk")
+        }
+        try check(output.streamingChunks == [Array(expected.prefix(3_840))], "Wrong initial streaming chunk")
+    }
+
+    private static func verifyFinish(_ output: VADPipelineWorker.Output, after chunks: [[Float]], expected: [Float]) throws {
+        guard output.items.count == 2, case .streamingChunk(let tail)? = output.items.first,
+              case .event(.utteranceCompleted(let clip, _))? = output.items.last else {
+            throw Failure(description: "Expected streaming tail immediately before completion")
+        }
+        try check(tail.count == expected.count % 3_840, "Wrong final chunk length \(tail.count)")
+        let streamed = chunks.flatMap { $0 } + tail
+        try check(clip == expected && streamed.map(\.bitPattern) == clip.map(\.bitPattern),
+                  "Chunk concatenation did not reproduce the completed PCM")
+    }
+
+    static func testStreamingOnsetAndManualFinish() async throws {
+        try check(VADPipelineWorker.streamingChunkSamples == 3_840, "Expected 240 ms streaming chunks")
+        let pipe = Pipeline()
+        let idle = (0..<(73 * frameSize)).map { Float($0) * 1e-7 }
+        let history = idle + tone(310, frames: 2) + Array(idle.prefix(22 * frameSize))
+        pipe.feed(history)
+        try check(pipe.worker.takeOutput().items.isEmpty, "False start leaked streaming audio or events")
+
+        let onset = tone(200, frames: 12)
+        pipe.feed(onset)
+        let start = pipe.worker.takeOutput()
+        let initial = Array(history.suffix(4_800 - frameSize)) + onset
+        try verifyStart(start, expected: initial)
+
+        let rest = tone(235, frames: 38) + [0.012, -0.0, -0.034]
+        let expected = initial + rest
+        try check(pipe.feed(rest), "Chunk-only drain did not request delivery")
+        let live = pipe.worker.takeOutput()
+        try check(live.events.isEmpty && live.streamingChunks.map(\.count) == [3_840, 3_840],
+                  "Full chunks waited for another VAD event")
+        try verifyFinish(pipe.flush(.finishUtterance), after: start.streamingChunks + live.streamingChunks, expected: expected)
+        try check(pipe.flush(.finishUtterance).items.isEmpty, "Repeated finish replayed audio")
+    }
+
+    static func testStreamingPushToTalkAndReset() async throws {
+        var pipe = Pipeline()
+        pipe.feed(tone(200, frames: 26) + [0.9])
+        pipe.reset()
+        let cleared = pipe.worker.takeOutput()
+        try check(cleared.items.isEmpty && cleared.level == nil, "Reset retained queued output")
+        let empty = pipe.flush(.beginPushToTalk)
+        try check(empty.events.count == 1 && empty.streamingChunks.isEmpty, "Old audio survived reset")
+        try check(pipe.flush(.endPushToTalk).items.isEmpty, "Empty hold produced audio")
+        try check(!pipe.worker.vad.pushToTalkActive && !pipe.worker.vad.inSpeech, "Empty hold left VAD active")
+
+        let idle = (0..<(40 * frameSize)).map { Float($0) * 1e-7 }
+        pipe.feed(idle)
+        try check(pipe.worker.takeOutput().items.isEmpty, "Empty release left streaming active")
+        let start = pipe.flush(.beginPushToTalk)
+        let lead = Array(idle.suffix(4_800))
+        try verifyStart(start, expected: lead)
+        let short = tone(220, frames: 1) + [-0.01, 0.02, 0.03]
+        pipe.feed(short)
+        try verifyFinish(pipe.flush(.endPushToTalk), after: start.streamingChunks, expected: lead + short)
+        try check(pipe.flush(.endPushToTalk).items.isEmpty, "Repeated key-up replayed audio")
+    }
+
+    static func testStreamingExactChunkBoundary() async throws {
+        let pipe = Pipeline()
+        let utterance = tone(200, frames: 24)
+        pipe.feed(Array(utterance.dropLast(frameSize)))
+        let start = pipe.worker.takeOutput()
+        guard start.items.count == 1, case .event(.speechStarted)? = start.items.first else {
+            throw Failure(description: "Emitted a partial chunk before 240 ms")
+        }
+        pipe.feed(Array(utterance.suffix(frameSize)))
+        try check(pipe.worker.takeOutput().streamingChunks == [utterance], "Did not emit at exactly 240 ms")
+        let end = pipe.flush(.finishUtterance)
+        guard end.items.count == 1, case .event(.utteranceCompleted(let clip, _))? = end.items.first else {
+            throw Failure(description: "Exact chunk boundary produced an extra tail")
+        }
+        try check(utterance == clip, "Completed audio changed at an exact chunk boundary")
+    }
+
+    static func testStreamingConsecutiveUtterances() async throws {
+        let pipe = Pipeline()
+        // 29 voiced frames plus the retained 20-frame tail leave a short final chunk.
+        let first = tone(200, frames: 29)
+        let second = tone(220, frames: 40)
+        let gap = (0..<(55 * frameSize)).map { Float($0) * 1e-7 }
+        let commands = [first, Array(gap.suffix(4_800 - frameSize)) + second]
+        pipe.feed(first + gap + second + gap)
+
+        var active = false
+        var completed = 0
+        var streamed: [Float] = []
+        for item in pipe.worker.takeOutput().items {
+            switch item {
+            case .event(.speechStarted):
+                try check(!active && completed < commands.count, "Unexpected start between utterances")
+                active = true
+                streamed.removeAll()
+            case .streamingChunk(let chunk):
+                try check(active && (1...3_840).contains(chunk.count), "Empty, oversized or out-of-turn chunk")
+                streamed += chunk
+            case .event(.utteranceCompleted(let clip, _)):
+                try check(active, "Completion without a start")
+                let command = commands[completed]
+                if completed == 0 {
+                    try check(streamed == clip && clip.count % 3_840 != 0, "Automatic endpoint lost its final tail")
+                }
+                // Live audio can include silence beyond the trimmed endpoint.
+                try check(clip.starts(with: command) && streamed.starts(with: clip) &&
+                          (command + gap).starts(with: streamed), "Stream mismatch for command \(completed + 1)")
+                completed += 1
+                active = false
+            default: break
+            }
+        }
+        try check(!active && completed == 2, "Expected two complete streams in one drain")
+    }
+
+    @MainActor
+    static func testStreamingCaptureCallbacks() async throws {
+        let pipe = Pipeline()
+        let first = tone(200, frames: 25)
+        let second = tone(220, frames: 49)
+        try check(pipe.feed(first) && !pipe.feed(second), "Expected a single scheduled delivery across drains")
+        let output = pipe.flush(.finishUtterance)
+        try check(pipe.worker.takeOutput().items.isEmpty, "Flush duplicated pending delivery")
+        try check(output.streamingChunks.flatMap { $0 } == first + second, "Coalesced flush changed PCM")
+
+        for stopEarly in [false, true] {
+            let service = AudioCaptureService()
+            var calls: [String] = []
+            var streamed: [Float] = []
+            var completed: [Float] = []
+            service.testDeliver(using: first + second, callbacks: .init(
+                onAudioLevel: { _ in calls.append("level") },
+                onSpeechStart: { calls.append("start") },
+                onPreview: { _ in calls.append("preview") },
+                onUtteranceAudioReady: { clip, _ in
+                    calls.append("end")
+                    completed = clip
+                },
+                onStreamingAudioChunk: { chunk in
+                    calls.append("chunk")
+                    streamed += chunk
+                    // Force synchronous re-entry with more chunks still in the batch.
+                    if stopEarly { service.stop() }
+                    else if streamed.count == 3_840 { service.finishUtterance() }
+                }
+            ))
+            if stopEarly {
+                try check(calls == ["start", "chunk"], "Callbacks continued after stop: \(calls)")
+            } else {
+                try check(calls == ["start", "chunk", "chunk", "preview", "chunk", "chunk", "end", "level"],
+                          "Callbacks arrived out of order: \(calls)")
+                try check(streamed == completed && completed == first + second, "Reentrant finish changed PCM")
+            }
+        }
+
+        let short = tone(210, frames: 3) + [0.01, -0.02]
+        var calls: [String] = []
+        AudioCaptureService().testDeliver(using: short, callbacks: .init(
+            onSpeechStart: { calls.append("start") },
+            onUtteranceAudioReady: { samples, _ in calls.append(samples == short ? "end" : "wrong clip") },
+            onStreamingAudioChunk: { calls.append($0 == short ? "tail" : "wrong chunk") }
+        ), pushToTalk: true)
+        try check(calls == ["start", "tail", "end"], "Short hold callback order: \(calls)")
     }
 
     // Independent scalar oracle using the original filter, window, lag grid and normalization.

@@ -215,6 +215,7 @@ public actor CohereSTTProvider: STTProvider {
     private var url: URL
     private var runtime: Runtime?
     private var vocabularyTerms: [String] = []
+    private var userVocabularyTerms: [String] = []
     private var cleanTranscriptEnabled = false
     private var streamStartedAt: Double?
     private var streamActive: Bool { streamStartedAt != nil }
@@ -352,12 +353,12 @@ public actor CohereSTTProvider: STTProvider {
         }
     }
 
-    private func options(for runtime: Runtime, languageHint: String?) -> RunOptions {
+    private func options(for runtime: Runtime, languageHint: String?, vocabulary: [String]) -> RunOptions {
         RunOptions(
             language: languageHint == "auto" ? nil : languageHint,
-            vocabulary: runtime.supportsVocabulary ? vocabularyTerms : [],
+            vocabulary: runtime.supportsVocabulary ? vocabulary : [],
             prompt: !runtime.supportsVocabulary && runtime.supportsContextPrompt
-                ? Self.formatVocabularyPrompt(vocabularyTerms) : nil,
+                ? Self.formatVocabularyPrompt(vocabulary) : nil,
             clean: cleanTranscriptEnabled && runtime.supportsTranscriptStyle
         )
     }
@@ -387,7 +388,17 @@ public actor CohereSTTProvider: STTProvider {
         vocabularyTerms = Self.normalizeVocabularyTerms(terms)
     }
 
+    public func setUserVocabularyTerms(_ terms: [String]) {
+        userVocabularyTerms = Self.normalizeVocabularyTerms(terms)
+    }
+
+    public func effectiveVocabularyTerms() -> [String] {
+        Self.normalizeVocabularyTerms(userVocabularyTerms + vocabularyTerms)
+    }
+
     public func setCleanTranscript(_ enabled: Bool) { cleanTranscriptEnabled = enabled }
+
+    public func currentCleanTranscriptEnabled() -> Bool { cleanTranscriptEnabled }
 
     public func isAvailable() async -> Bool { FileManager.default.isReadableFile(atPath: url.path) }
 
@@ -506,8 +517,9 @@ public actor CohereSTTProvider: STTProvider {
         try Task.checkCancellation()
         let loaded = try ensureRuntime()
         let modelID = activeOption.id
-        let options = options(for: loaded, languageHint: languageHint)
-        let postVocabulary = (!loaded.supportsVocabulary && !vocabularyTerms.isEmpty) ? vocabularyTerms : []
+        let effectiveTerms = effectiveVocabularyTerms()
+        let options = options(for: loaded, languageHint: languageHint, vocabulary: effectiveTerms)
+        let postVocabulary = loaded.supportsVocabulary ? [] : effectiveTerms
         if streamActive { await resetSession(loaded) }
         let (text, timings) = try await compute(loaded) { runtime, flag in
             let pcm = Self.preconditionPCM(samples)
@@ -519,10 +531,7 @@ public actor CohereSTTProvider: STTProvider {
             guard let raw = transcribe_full_text(runtime.session) else {
                 throw ProviderError.invalidResponse("Missing transcription result.")
             }
-            let filtered = Self.filterHallucinations(String(cString: raw))
-            let corrected = postVocabulary.isEmpty
-                ? filtered
-                : Self.correctVocabularyTerms(filtered, vocabulary: postVocabulary)
+            let corrected = Self.postProcessTranscript(String(cString: raw), vocabulary: postVocabulary)
             return (corrected, runtime.timings())
         }
         lastTimings = timings
@@ -550,7 +559,7 @@ public actor CohereSTTProvider: STTProvider {
         guard loaded.supportsStreaming else {
             throw ProviderError.invalidResponse("\(activeOption.shortName) does not support native streaming.")
         }
-        let options = options(for: loaded, languageHint: languageHint)
+        let options = options(for: loaded, languageHint: languageHint, vocabulary: effectiveVocabularyTerms())
         if streamActive { await resetSession(loaded) }
         do {
             try await compute(loaded) { runtime, flag in
@@ -576,6 +585,7 @@ public actor CohereSTTProvider: STTProvider {
         guard !samples.isEmpty, let count = Int32(exactly: samples.count) else {
             throw ProviderError.invalidResponse("Invalid streaming audio chunk.")
         }
+        let postVocabulary = loaded.supportsVocabulary ? [] : effectiveVocabularyTerms()
         do {
             return try await compute(loaded) { runtime, flag in
                 // Never trim individual chunks. That would lose pauses and move the audio cursors.
@@ -585,7 +595,8 @@ public actor CohereSTTProvider: STTProvider {
                 transcribe_stream_update_init(&update)
                 let status = transcribe_stream_feed(runtime.session, pcm, count, &update)
                 try runtime.check(status, flag)
-                return try runtime.snapshot(update)
+                let rawSnapshot = try runtime.snapshot(update)
+                return Self.postProcessStreamSnapshot(rawSnapshot, vocabulary: postVocabulary)
             }
         } catch {
             await resetSession(loaded)
@@ -601,7 +612,7 @@ public actor CohereSTTProvider: STTProvider {
             throw ProviderError.invalidResponse("No active speech stream.")
         }
         let modelID = activeOption.id
-        let postVocabulary = (!loaded.supportsVocabulary && !vocabularyTerms.isEmpty) ? vocabularyTerms : []
+        let postVocabulary = loaded.supportsVocabulary ? [] : effectiveVocabularyTerms()
         do {
             let (text, timings) = try await compute(loaded) { runtime, flag in
                 var update = transcribe_stream_update()
@@ -609,10 +620,7 @@ public actor CohereSTTProvider: STTProvider {
                 let status = transcribe_stream_finalize(runtime.session, &update)
                 try runtime.check(status, flag)
                 let snapshot = try runtime.snapshot(update)
-                let filtered = Self.filterHallucinations(snapshot.fullText)
-                let corrected = postVocabulary.isEmpty
-                    ? filtered
-                    : Self.correctVocabularyTerms(filtered, vocabulary: postVocabulary)
+                let corrected = Self.postProcessTranscript(snapshot.fullText, vocabulary: postVocabulary)
                 return (corrected, runtime.timings())
             }
             streamStartedAt = nil
@@ -877,6 +885,11 @@ extension CohereSTTProvider {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    public static func parseCustomVocabulary(_ raw: String, maxTerms: Int = 24) -> [String] {
+        let terms = raw.split { $0 == "," || $0 == ";" || $0.isNewline }
+        return normalizeVocabularyTerms(terms.map(String.init), maxTerms: maxTerms)
+    }
+
     public static func normalizeVocabularyTerms(_ terms: [String], maxTerms: Int = 24) -> [String] {
         guard maxTerms > 0 else { return [] }
         var seen: Set<String> = []
@@ -946,6 +959,47 @@ extension CohereSTTProvider {
         if words.count >= 6, words.indices.allSatisfy({ words[$0] == words[$0 % 2] }) { return "" }
         if words.count >= 9, words.indices.allSatisfy({ words[$0] == words[$0 % 3] }) { return "" }
         return clean
+    }
+
+    private static func postProcessTranscript(_ text: String, vocabulary: [String]) -> String {
+        let filtered = filterHallucinations(text)
+        return vocabulary.isEmpty ? filtered : correctVocabularyTerms(filtered, vocabulary: vocabulary)
+    }
+
+    public static func postProcessStreamSnapshot(
+        _ snapshot: STTStreamSnapshot, vocabulary: [String] = []
+    ) -> STTStreamSnapshot {
+        let filtered = filterHallucinations(snapshot.fullText)
+        var committedCount: Int
+        if filtered == snapshot.fullText && filtered == snapshot.committedText + snapshot.tentativeText {
+            if vocabulary.isEmpty { return snapshot }
+            committedCount = snapshot.committedText.count
+        } else {
+            // Filtering collapses whitespace and can remove a tag straddling the split.
+            var prefix = filterHallucinations(snapshot.committedText)
+            if snapshot.committedText.last?.isWhitespace == true { prefix.append(" ") }
+            committedCount = 0
+            for (a, b) in zip(filtered, prefix) {
+                guard a == b else { break }
+                committedCount += 1
+            }
+        }
+
+        // Correct once in context. A replacement that uses any tentative words
+        // must remain entirely tentative, even if its prefix was also a fuzzy match.
+        let split = filtered.prefix(committedCount).endIndex
+        let full = correctVocabularyTerms(filtered, vocabulary: vocabulary) { range, replacement in
+            guard range.lowerBound < split else { return }
+            committedCount -= filtered[range.lowerBound..<min(range.upperBound, split)].count
+            if range.upperBound <= split { committedCount += replacement.count }
+        }
+        let boundary = full.prefix(max(0, committedCount)).endIndex
+        return STTStreamSnapshot(
+            fullText: full, committedText: String(full[..<boundary]), tentativeText: String(full[boundary...]),
+            revision: snapshot.revision, isFinal: snapshot.isFinal, resultChanged: snapshot.resultChanged,
+            inputReceivedMs: snapshot.inputReceivedMs, audioCommittedMs: snapshot.audioCommittedMs,
+            bufferedMs: snapshot.bufferedMs
+        )
     }
 
     // MARK: - Context-aware vocabulary correction
@@ -1149,6 +1203,12 @@ extension CohereSTTProvider {
     /// command verbs, strictly rejects ambiguous matches (tied or within 1 edit), and never
     /// mutates unrelated or common dictionary phrases.
     public static func correctVocabularyTerms(_ text: String, vocabulary: [String]) -> String {
+        correctVocabularyTerms(text, vocabulary: vocabulary) { _, _ in }
+    }
+
+    private static func correctVocabularyTerms(
+        _ text: String, vocabulary: [String], onReplacement: (Range<String.Index>, String) -> Void
+    ) -> String {
         guard !text.isEmpty, !vocabulary.isEmpty else { return text }
 
         let tokens = tokenizeTranscript(text)
@@ -1277,6 +1337,7 @@ extension CohereSTTProvider {
         output.reserveCapacity(text.count + 16)
         var cursor = text.startIndex
         for item in replacements {
+            onReplacement(item.range, item.replacement)
             output.append(contentsOf: text[cursor..<item.range.lowerBound])
             output.append(item.replacement)
             cursor = item.range.upperBound
@@ -1288,6 +1349,22 @@ extension CohereSTTProvider {
 
 /// Discovers and instantiates available ModelProviders without assuming subscriptions include paid APIs.
 public enum ProviderRegistry {
+    public static let codexReasoningEffortKey = "codexReasoningEffort"
+
+    public static func normalizedCodexReasoningEffort(_ raw: String?) -> String {
+        let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch value {
+        case "low", "medium", "high", "ultra": return value
+        default: return "low"
+        }
+    }
+
+    public static func resolvedCodexReasoningEffort(
+        _ reasoningEffort: String?, userDefaults: UserDefaults = .standard
+    ) -> String {
+        normalizedCodexReasoningEffort(reasoningEffort ?? userDefaults.string(forKey: codexReasoningEffortKey))
+    }
+
     public static func makeDirectAPIProvider(
         _ api: DirectAPI,
         model: String? = nil,
@@ -1328,7 +1405,8 @@ public enum ProviderRegistry {
         id: String,
         model: String? = nil,
         customACPCommand: String = "",
-        customACPName: String = "ACP Agent"
+        customACPName: String = "ACP Agent",
+        reasoningEffort: String? = nil
     ) -> any ModelProvider {
         let nonEmptyModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedModel = (nonEmptyModel?.isEmpty == false) ? nonEmptyModel : nil
@@ -1337,7 +1415,8 @@ public enum ProviderRegistry {
         }
         switch id {
         case "codex-subscription":
-            return CodexSubscriptionProvider(model: resolvedModel ?? "gpt-6.2-sol", reasoningEffort: "low")
+            let resolvedEffort = resolvedCodexReasoningEffort(reasoningEffort)
+            return CodexSubscriptionProvider(model: resolvedModel ?? "gpt-6.2-sol", reasoningEffort: resolvedEffort)
         case "claude-subscription":
             return ClaudeSubscriptionProvider(model: resolvedModel ?? "sonnet")
         case "acp-opencode":
@@ -1373,9 +1452,10 @@ public enum ProviderRegistry {
         }
     }
 
-    public static func defaultProviders() -> [any ModelProvider] {
+    public static func defaultProviders(reasoningEffort: String? = nil) -> [any ModelProvider] {
+        let resolvedEffort = resolvedCodexReasoningEffort(reasoningEffort)
         var list: [any ModelProvider] = [
-            CodexSubscriptionProvider(model: "gpt-6.2-sol", reasoningEffort: "low"),
+            CodexSubscriptionProvider(model: "gpt-6.2-sol", reasoningEffort: resolvedEffort),
             ClaudeSubscriptionProvider(model: "sonnet"),
             ACPProvider.openCode(model: "opencode/nemotron-3.5-super-vl-free"),
             ACPProvider.antigravity(model: "gemini-4-neon-low"),
@@ -1425,26 +1505,39 @@ public enum ProviderRegistry {
         return list
     }
 
-    public static func selectBestProvider(preferredID: String? = nil, preferredModel: String? = nil) async -> (provider: any ModelProvider, healths: [ProviderHealth]) {
-        var providers = defaultProviders()
+    public static func selectBestProvider(
+        preferredID: String? = nil, preferredModel: String? = nil, reasoningEffort: String? = nil
+    ) async -> (provider: any ModelProvider, healths: [ProviderHealth]) {
+        let providers = selectionCandidates(
+            preferredID: preferredID, preferredModel: preferredModel, reasoningEffort: reasoningEffort
+        )
+        return await selectBestProvider(preferredID: preferredID, from: providers, reasoningEffort: reasoningEffort)
+    }
+
+    /// Build the preferred model list independently of CLI availability and login state.
+    package static func selectionCandidates(
+        preferredID: String?, preferredModel: String?, reasoningEffort: String?
+    ) -> [any ModelProvider] {
+        let resolvedEffort = resolvedCodexReasoningEffort(reasoningEffort)
+        var providers = defaultProviders(reasoningEffort: resolvedEffort)
         if let preferredID, !preferredID.isEmpty, let preferredModel, !preferredModel.isEmpty {
-            let custom = makeProvider(id: preferredID, model: preferredModel)
+            let custom = makeProvider(id: preferredID, model: preferredModel, reasoningEffort: resolvedEffort)
             if let idx = providers.firstIndex(where: { $0.capabilities.providerID == preferredID }) {
                 providers[idx] = custom
             } else {
                 providers.insert(custom, at: 0)
             }
         } else if let preferredModel, !preferredModel.isEmpty {
-            providers.insert(CodexSubscriptionProvider(model: preferredModel, reasoningEffort: "low"), at: 0)
+            providers.insert(CodexSubscriptionProvider(model: preferredModel, reasoningEffort: resolvedEffort), at: 0)
         }
-
-        return await selectBestProvider(preferredID: preferredID, from: providers)
+        return providers
     }
 
     /// Selects the best available provider from an explicit list without silently choosing metered API-key providers.
     public static func selectBestProvider(
         preferredID: String? = nil,
-        from providers: [any ModelProvider]
+        from providers: [any ModelProvider],
+        reasoningEffort: String? = nil
     ) async -> (provider: any ModelProvider, healths: [ProviderHealth]) {
         let healths: [ProviderHealth] = await withTaskGroup(of: (Int, ProviderHealth).self) { group in
             for (idx, p) in providers.enumerated() {
@@ -1472,6 +1565,7 @@ public enum ProviderRegistry {
         }
 
         // An empty or API-only candidate list cannot authorize metered requests.
-        return (CodexSubscriptionProvider(), healths)
+        let resolvedEffort = resolvedCodexReasoningEffort(reasoningEffort)
+        return (CodexSubscriptionProvider(reasoningEffort: resolvedEffort), healths)
     }
 }
