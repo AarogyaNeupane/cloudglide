@@ -17,6 +17,8 @@ extension CoreLatencyOptimizationTests {
         try checkStreamingParity()
         try checkStreamingBoundaries()
         try checkStreamingLatency()
+        try checkDecisionQuirks()
+        try checkStreamingMemoryCompaction()
     }
 
     private static func deltas(_ text: String, width: Int) -> [String] {
@@ -162,6 +164,148 @@ extension CoreLatencyOptimizationTests {
         }
         try expectEqual(proseChunks.count, 2, "Streaming parser must recover after prose braces before JSON root")
     }
+
+    private static func checkDecisionQuirks() throws {
+        // 1. Prose containing braces (and even an unclosed brace or unrelated JSON snippet) before the real decision
+        let proseWithBraces = #"""
+        Clicking {Settings} (press { to open) and saw {"debug": true} first:
+        ```json
+        {
+          "status_label": "Scrolling & clicking",
+          "actions": [
+            {"kind": "double_click", "x": "420", "y": "310.5", "reason": "Double click, } inside string",},
+            {"kind": "SCROLL", "dx": "-120", "dy": " 360.5 ", "reason": "Scroll view",},
+            {"kind": "type_text", "text": "Hello \uD83D\uDC4B",},
+            {"kind": "press_key", "key": "return", "modifiers": ["cmd",],},
+            {"kind": "open_app", "app_name": "Codex",},
+            {"kind": "right-click", "x": "12", "y": "34",},
+            {"kind": "draw_path", "points": [["10", "20"], {"x": "30.5", "y": "40.5",},],},
+            {"kind": "WAIT", "duration_ms": "2000",},
+          ],
+          "annotations": [
+            {"kind": "target_ring", "point": ["420", "310.5"], "color_hex": "#38BDF8", "ttl_seconds": "4.5",},
+            {"kind": "HIGHLIGHT_BOX", "rect": {"x": "10", "y": "20", "width": "100", "height": "40",},},
+          ],
+          "spoken_reply": "",
+          "task_title": "Quirk Recovery",
+          "needs_verification": "true",
+          "done": "false",
+        }
+        ```
+        """#
+        let decision = try DecisionPrompt.parseDecision(from: proseWithBraces)
+        try expectEqual(decision.statusLabel, "Scrolling & clicking")
+        try expectEqual(decision.taskTitle, "Quirk Recovery")
+        try expectEqual(decision.needsVerification, true)
+        try expectEqual(decision.done, false)
+        try expectEqual(decision.actions.count, 8)
+        try expectEqual(decision.actions[0].kind, .doubleClick)
+        try expectEqual(decision.actions[0].x, 420)
+        try expectEqual(decision.actions[0].y, 310.5)
+        try expectEqual(decision.actions[0].reason, "Double click, } inside string")
+        try expectEqual(decision.actions[1].kind, .scroll)
+        try expectEqual(decision.actions[1].deltaX, -120)
+        try expectEqual(decision.actions[1].deltaY, 360.5)
+        try expectEqual(decision.actions[2].kind, .typeText)
+        try expectEqual(decision.actions[2].text, "Hello 👋")
+        try expectEqual(decision.actions[3].kind, .pressKey)
+        try expectEqual(decision.actions[3].modifiers, ["cmd"])
+        try expectEqual(decision.actions[4].kind, .openApp)
+        try expectEqual(decision.actions[4].appName, "Codex")
+        try expectEqual(decision.actions[5].kind, .rightClick)
+        try expectEqual(decision.actions[6].kind, .drawPath)
+        try expectEqual(decision.actions[6].points, [Point2D(x: 10, y: 20), Point2D(x: 30.5, y: 40.5)])
+        try expectEqual(decision.actions[7].kind, .wait)
+        try expectEqual(decision.actions[7].durationMs, 2000)
+        try expectEqual(decision.annotations.count, 2)
+        try expectEqual(decision.annotations[0].kind, .targetRing)
+        try expectEqual(decision.annotations[0].point, Point2D(x: 420, y: 310.5))
+        try expectEqual(decision.annotations[0].colorHex, "#38BDF8")
+        try expectEqual(decision.annotations[0].ttlSeconds, 4.5)
+        try expectEqual(decision.annotations[1].kind, .highlightBox)
+        try expectEqual(decision.annotations[1].rect, Rect2D(x: 10, y: 20, width: 100, height: 40))
+
+        // 2. StreamingDecisionParser parity on unclosed prose brace + trailing commas + snake_case + quoted coordinates
+        let streamQuirk = "Note: press { to open {Settings}\n```json\n{\"status_label\":\"Acting\",\"actions\":[{\"kind\":\"open_app\",\"app_name\":\"Codex\",},{\"kind\":\"scroll\",\"dx\":\"-120\",\"dy\":\"240\",},],\"annotations\":[{\"kind\":\"target_ring\",\"point\":[\"15\",\"25\"],},],\"done\":true,}\n```"
+        var parser = StreamingDecisionParser()
+        var streamedActions: [DesktopAction] = []
+        var streamedAnnotations: [ScreenAnnotation] = []
+        var streamedLabel: String?
+        for delta in deltas(streamQuirk, width: 5) {
+            for chunk in parser.feed(delta) {
+                switch chunk {
+                case .action(let a, _): streamedActions.append(a)
+                case .annotation(let ann, _): streamedAnnotations.append(ann)
+                case .statusLabel(let l): streamedLabel = l
+                }
+            }
+        }
+        try expectEqual(streamedLabel, "Acting")
+        try expectEqual(streamedActions.count, 2)
+        try expectEqual(streamedActions[0].kind, .openApp)
+        try expectEqual(streamedActions[0].appName, "Codex")
+        try expectEqual(streamedActions[1].kind, .scroll)
+        try expectEqual(streamedActions[1].deltaX, -120)
+        try expectEqual(streamedActions[1].deltaY, 240)
+        try expectEqual(streamedAnnotations.count, 1)
+        try expectEqual(streamedAnnotations[0].kind, .targetRing)
+        try expectEqual(streamedAnnotations[0].point, Point2D(x: 15, y: 25))
+
+        // 3. Dictionary overloads (parseAction/parseAnnotation) match quirk normalization & reject booleans/NaN
+        let dictAction = DecisionPrompt.parseAction([
+            "kind": "open_app",
+            "app_name": "Ghostty",
+            "x": "100",
+            "y": true,
+            "dx": "-50",
+            "duration_ms": "1500"
+        ])
+        try expectEqual(dictAction?.kind, .openApp)
+        try expectEqual(dictAction?.appName, "Ghostty")
+        try expectEqual(dictAction?.x, 100)
+        try expectEqual(dictAction?.y, nil, "Boolean must never coerce to numeric coordinate")
+        try expectEqual(dictAction?.deltaX, -50)
+        try expectEqual(dictAction?.durationMs, 1500)
+        try expect(DecisionPrompt.parseAction(["kind": "clickButton"]) == nil, "Unknown action kinds must remain rejected")
+
+        let dictAnn = DecisionPrompt.parseAnnotation([
+            "kind": "target_ring",
+            "point": ["12", "34.5"],
+            "color_hex": "#34D399",
+            "ttl_seconds": "7.5"
+        ])
+        try expectEqual(dictAnn?.kind, .targetRing)
+        try expectEqual(dictAnn?.point, Point2D(x: 12, y: 34.5))
+        try expectEqual(dictAnn?.colorHex, "#34D399")
+        try expectEqual(dictAnn?.ttlSeconds, 7.5)
+    }
+
+    private static func checkStreamingMemoryCompaction() throws {
+        // Stream 20 sequential multi-point drawPath objects (> 40 KB total) and assert
+        // consumed bytes are compacted after each object rather than growing unboundedly.
+        let oneStroke = (0..<120).map { i in #"{"x":\#(100 + i * 5),"y":\#(200 + (i % 7) * 4)}"# }.joined(separator: ",")
+        let oneAction = #"{"kind":"drawPath","strokes":[[\#(oneStroke)]],"reason":"Stroke"}"#
+        let actionCount = 20
+        let raw = #"{"actions":["# + Array(repeating: oneAction, count: actionCount).joined(separator: ",")
+            + #"],"annotations":[],"statusLabel":"Drawing","spokenReply":"","done":true}"#
+        try expect(raw.utf8.count > 40_000, "Expected >40KB stream, got \(raw.utf8.count) B")
+
+        var parser = StreamingDecisionParser()
+        var emittedActions = 0
+        var maxRetained = 0
+        for delta in deltas(raw, width: 64) {
+            let chunks = parser.feed(delta)
+            for chunk in chunks {
+                if case .action = chunk { emittedActions += 1 }
+            }
+            maxRetained = max(maxRetained, parser.bufferedByteCount)
+        }
+        try expectEqual(emittedActions, actionCount, "All streamed actions must emit")
+        try expect(maxRetained < oneAction.utf8.count * 2 + 256,
+                   "Streaming buffer grew to \(maxRetained) B instead of compacting per action (single action = \(oneAction.utf8.count) B)")
+        try expectEqual(parser.bufferedByteCount, 0, "Finished parser must release buffered bytes")
+        try expectEqual(parser.bufferedCapacity, 0, "Finished parser must release buffer capacity")
+    }
 }
 
 extension CoreLatencyOptimizationTests {
@@ -291,19 +435,29 @@ extension CoreLatencyOptimizationTests {
         let predictor = SpeculativeIntentPredictor()
         for app in ["Ghostty", "Terminal", "iTerm", "Cursor", "Visual Studio Code", "Xcode", "Antigravity",
                     "Arc", "Safari", "Google Chrome", "Finder", "Notes", "Mail", "Slack", "Discord",
-                    "ChatGPT", "Claude", "Figma", "Spotify"] {
+                    "Codex", "ChatGPT", "Claude", "Figma", "Spotify", "Messages", "Calendar"] {
             let prediction = predictor.predict("Open \(app)")
             try expectEqual(prediction?.target, .application(name: app), app)
             try expectEqual(prediction?.targetMayGrow, false, app)
             try expectEqual(prediction?.confidence, 0.62, app)
         }
         for (alias, app) in [
-            ("ghosty", "Ghostty"), ("consola", "Terminal"), ("iterm2", "iTerm"), ("i term", "iTerm"),
-            ("iterm 2", "iTerm"), ("vs code", "Visual Studio Code"), ("vscode", "Visual Studio Code"),
-            ("anti gravity", "Antigravity"), ("arc browser", "Arc"), ("chat gpt", "ChatGPT"),
-            ("claude desktop", "Claude"), ("Chrome", "Google Chrome")
+            ("ghosty", "Ghostty"), ("consola", "Terminal"), ("linea de comandos", "Terminal"),
+            ("iterm2", "iTerm"), ("i term", "iTerm"), ("iterm 2", "iTerm"),
+            ("vs code", "Visual Studio Code"), ("vscode", "Visual Studio Code"),
+            ("anti gravity", "Antigravity"), ("agy", "Antigravity"), ("arc browser", "Arc"),
+            ("openai codex", "Codex"), ("codex app", "Codex"),
+            ("chat gpt", "ChatGPT"), ("chat g p t", "ChatGPT"),
+            ("claude desktop", "Claude"), ("claude app", "Claude"),
+            ("figma desktop", "Figma"), ("archivos", "Finder"),
+            ("imessage", "Messages"), ("ical", "Calendar"), ("Chrome", "Google Chrome")
         ] {
             try expectEqual(predictor.predict("Abre \(alias)")?.target, .application(name: app), alias)
+        }
+        for (alias, host) in [
+            ("git hab", "github.com"), ("linear app", "linear.app"), ("noción", "www.notion.so")
+        ] {
+            try expectEqual(predictor.predict("Abre \(alias)")?.target.host, host, alias)
         }
         for (name, host) in [
             ("GitHub", "github.com"), ("Linear", "linear.app"), ("Notion", "www.notion.so"),
@@ -316,10 +470,26 @@ extension CoreLatencyOptimizationTests {
             try expectEqual(prediction?.target, .website(name: name, host: host), name)
             try expectEqual(prediction?.targetMayGrow, name == "YouTube" || name == "Google", name)
         }
-        for command in ["No abras Spotify", "Don't open Figma", "¿Qué es YouTube?", "What is Linear?",
-                        "When ready open Finder", "Luego abre Chrome", "Open Arc, never mind", "Abre Notion, olvídalo"] {
+        // Conversational questions and read-only status checks must NEVER trigger bogus speculation.
+        for command in [
+            "No abras Spotify", "Don't open Figma", "¿Qué es YouTube?", "What is Linear?",
+            "is Spotify open?", "Is Slack running?", "are Chrome and Safari open?",
+            "what's on Chrome?", "whats on Chrome?", "What does Slack say?",
+            "check if Slack is open", "Can you check if Slack is open?", "check whether Chrome is running",
+            "see if Spotify is open", "check Slack status",
+            "¿está abierto Safari?", "¿Está Chrome abierto?", "¿Están abiertos Slack y Chrome?",
+            "qué hay en YouTube?", "¿Qué hay en YouTube?", "¿Qué me sale en YouTube?",
+            "¿Por qué no abre Chrome?", "comprueba si Slack está abierto",
+            "¿Puedes revisar si Spotify está abierto?", "dime qué hay en YouTube",
+            "Slack está abierto?", "Spotify is running", "Spotify is open in Chrome",
+            "When ready open Finder", "Luego abre Chrome", "Open Arc, never mind", "Abre Notion, olvídalo"
+        ] {
             try expectEqual(predictor.predict(command), nil, command)
         }
+        // Polite requests framed as questions must still predict accurately.
+        try expectEqual(predictor.predict("Can you open Spotify?")?.target.key, "app:spotify")
+        try expectEqual(predictor.predict("Por favor abre Chrome")?.target.key, "app:google chrome")
+        try expectEqual(predictor.predict("Quiero que me abras Slack")?.target.key, "app:slack")
         try expectEqual(predictor.predict("Abre Safari, no, mejor abre Slack")?.target.key, "app:slack")
         try expectEqual(predictor.predict("Open Claude, actually open Arc instead")?.target.key, "app:arc")
         try expectEqual(predictor.predict("Open Slack and Safari")?.target.key, "app:slack")
@@ -373,6 +543,7 @@ extension CoreLatencyOptimizationTests {
         try await checkTurnCache()
         try await checkVerification()
         try await checkMetricWindows()
+        try await checkOscillationProtection()
     }
 
     // Hold the first frame until both memory reads finish. The test holds the
@@ -557,5 +728,118 @@ extension CoreLatencyOptimizationTests {
         try expectEqual(snapshot.intentToFirstAction.count, 256)
         try expectEqual(snapshot.actionToVerification.count, 256)
         try expectEqual(snapshot.cancellation.count, 256)
+    }
+
+    private static func checkOscillationProtection() async throws {
+        // Case A: A -> B -> A' (3px coordinate jitter) on unchanged screen catches oscillation early
+        // and lets the model replan cleanly instead of wasting steps.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let log = ContextLog()
+            let desktop = FakeDesktopExecutor()
+            let provider = ScriptedModelProvider(decisions: [
+                ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .click, x: 300, y: 300, reason: "Click A")], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .click, x: 520, y: 420, reason: "Click B")], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .click, x: 303, y: 298, reason: "Click A again")], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "Recovered", actions: [DesktopAction(kind: .typeText, text: "done", reason: "Type fallback")], needsVerification: false, done: true)
+            ]) { context in
+                await log.append(context)
+            }
+            let engine = TurnEngine(
+                provider: provider,
+                screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 8, verificationSettleMs: 0)
+            )
+            let result = await engine.submitInstruction("Complete task without ping-pong")
+            try expect(result.succeeded, "Model should recover after oscillation guard blocks A->B->A'")
+            try expectEqual(result.stepsExecuted, 4)
+            try expectEqual(await desktop.executedActions.map(\.kind), [.click, .click, .typeText],
+                            "Oscillating third click must never execute")
+            let steps = await log.steps
+            try expect(steps.last?.previousOutcomes.contains(where: { !$0.succeeded && $0.detail.contains("oscillating") }) == true,
+                       "Model must receive explicit oscillation feedback before replanning")
+        }
+
+        // Case B: Scroll down -> Scroll up -> Scroll down ping-pong stops bounded instead of burning maxStepsPerTurn.
+        do {
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = FakeDesktopExecutor()
+            let down = DesktopAction(kind: .scroll, x: 400, y: 400, deltaY: -420, reason: "Scroll down")
+            let up = DesktopAction(kind: .scroll, x: 400, y: 400, deltaY: 420, reason: "Scroll up")
+            let downSlightlyDifferent = DesktopAction(kind: .scroll, x: 405, y: 398, deltaY: -400, reason: "Scroll down again")
+            let provider = ScriptedModelProvider(decisions: [
+                ModelDecision(spokenReply: "", actions: [down], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [up], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [downSlightlyDifferent], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [downSlightlyDifferent], needsVerification: true, done: false)
+            ])
+            let engine = TurnEngine(
+                provider: provider,
+                screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 10, verificationSettleMs: 0)
+            )
+            let result = await engine.submitInstruction("Find item by scrolling")
+            try expect(!result.succeeded, "Stubborn scroll oscillation must fail bounded")
+            try expectEqual(result.stepsExecuted, 4, "Must stop after 2 executions + 2 oscillation blocks, not burn 10 steps")
+            try expectEqual(await desktop.executedActions.count, 2, "Only first down and first up may execute")
+        }
+
+        // Case C: Streaming dispatch must also skip oscillating action 0 instead of executing it speculatively.
+        do {
+            actor StreamingOscillatingProvider: ModelProvider {
+                private let decisions: [ModelDecision]
+                private var callIndex = 0
+                nonisolated let capabilities = ProviderCapabilities(
+                    providerID: "stream-osc-double", displayName: "Stream Osc", authMode: .testDouble,
+                    streamingAudioInput: false, streamingAudioOutput: false, streamingVideoInput: false,
+                    supportsImages: true, supportsTools: true, supportsStructuredOutput: true,
+                    supportsCancellation: true, recommendedPipeline: .hybridProgressiveCascaded,
+                    defaultModel: "stream-osc", availableModels: ["stream-osc"], notes: ""
+                )
+                init(decisions: [ModelDecision]) { self.decisions = decisions }
+                func healthCheck() async -> ProviderHealth {
+                    ProviderHealth(providerID: capabilities.providerID, available: true, reason: "ok", capabilities: capabilities)
+                }
+                func decide(context: TurnContext) async throws -> ModelDecision {
+                    let idx = min(callIndex, decisions.count - 1)
+                    callIndex += 1
+                    return decisions[idx]
+                }
+                func decideStreaming(
+                    context: TurnContext,
+                    onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void
+                ) async throws -> ModelDecision {
+                    let d = try await decide(context: context)
+                    for (i, a) in d.actions.enumerated() {
+                        await onChunk(.action(a, index: i))
+                    }
+                    try await Task.sleep(for: .milliseconds(15))
+                    return d
+                }
+            }
+
+            let store = try MemoryStore(databasePath: ":memory:")
+            let desktop = FakeDesktopExecutor()
+            let provider = StreamingOscillatingProvider(decisions: [
+                ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .scroll, deltaY: -300)], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .scroll, deltaY: 300)], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .scroll, deltaY: -320)], needsVerification: true, done: false),
+                ModelDecision(spokenReply: "Done", actions: [], needsVerification: false, done: true)
+            ])
+            let engine = TurnEngine(
+                provider: provider,
+                screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+                desktop: desktop,
+                memory: store,
+                config: TurnEngineConfig(maxStepsPerTurn: 6, verificationSettleMs: 0)
+            )
+            let result = await engine.submitInstruction("Stream scroll without oscillation")
+            try expect(result.succeeded, "Turn should succeed after streaming oscillation guard blocks step 2")
+            try expectEqual(await desktop.executedActions.count, 2, "Streamed oscillating third scroll must not run speculatively")
+        }
     }
 }

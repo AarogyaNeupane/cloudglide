@@ -422,10 +422,11 @@ private enum Microbench {
     static func run(texts: [String], scratch: URL) async throws {
         let commands = texts + [
             "Open Ghostty", "Abre la consola", "Open iTerm 2", "Open Cursor", "Open VS Code",
-            "Launch Antigravity", "Open Arc", "Abre Chat GPT", "Open Claude", "Abre Figma",
+            "Launch Antigravity", "Open Arc", "Open Codex", "Abre Chat GPT", "Open Claude", "Abre Figma",
             "Open Linear", "Open Notion", "Open Xcode", "Abre Google Docs", "Open Google Drive",
             "No abras Safari", "Don't open Mail", "When ready open Notes", "Open Slack, forget it",
             "Open Arc, actually open Chrome", "Where is my cursor?", "Check permissions",
+            "Is Spotify open?", "What's on Chrome?", "Check if Slack is open", "¿Está abierto Safari?", "Qué hay en YouTube?",
             "Pulsa el botón 7", "Click the Save button", "Copy", "Type Hello and send it"
         ]
         let predictor = SpeculativeIntentPredictor()
@@ -433,10 +434,13 @@ private enum Microbench {
         calls("SpeculativeIntentPredictor.predict", commands) { predictor.predict($0) != nil }
         calls("LocalIntent.parse", commands) { LocalIntent.parse($0) != nil }
         calls("DesktopRequest.parse", commands) { DesktopRequest.parse($0) != nil }
+        let drawJSON = drawing()
         let short = #"{"statusLabel":"Opening Notes","actions":[{"kind":"openApp","appName":"Notes","reason":"Open the notes window"}],"spokenReply":"","needsVerification":true,"done":false}"#
-        for json in [drawing(), short] {
+        for json in [drawJSON, short] {
             for width in [8, 32] { try stream(json, width: width) }
         }
+        try parseBench(drawJSON, label: "12.4 KB drawPath")
+        try parseBench(short, label: "168 B short")
         try await database(path: scratch.appendingPathComponent("latency.sqlite3").path)
         calls("MemoryStore.containsLikelySecret (benign)", commands) { MemoryStore.containsLikelySecret($0) != nil }
         try await turns()
@@ -511,6 +515,20 @@ private enum Microbench {
         print("StreamingDecisionParser.feed  \(bytes.count) B / \(width) B (\(deltas.count) deltas)  "
             + "\(number(ms)) ms/stream  \(number(ms * 1_000 / Double(deltas.count))) µs/delta  "
             + "\(number(Double(bytes.count) / (ms * 1_000))) MB/s  parity OK")
+    }
+
+    private static func parseBench(_ json: String, label: String) throws {
+        let rounds = json.utf8.count > 1_000 ? 200 : 5_000
+        _ = try DecisionPrompt.parseDecision(from: json)
+        var actionCount = 0
+        let start = MonotonicClock.nowMs()
+        for _ in 0..<rounds {
+            actionCount += try DecisionPrompt.parseDecision(from: json).actions.count
+        }
+        let ms = (MonotonicClock.nowMs() - start) / Double(rounds)
+        guard actionCount >= rounds else { throw mismatch("parseBench \(label)") }
+        print("DecisionPrompt.parseDecision  \(label) (\(json.utf8.count) B)  "
+            + "\(number(ms)) ms/parse  \(number(Double(json.utf8.count) / (ms * 1_000))) MB/s")
     }
 
     // Parsing generates a different UUID for each action and annotation.
