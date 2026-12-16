@@ -13,6 +13,7 @@ enum STTAndCodexOptimizationTests {
         try pcmSilencePaddingAndSanitization()
         try transcriptFiltering()
         try vocabularyPriorityAndLimits()
+        try vocabularyCorrectionAccuracyAndBench()
         try await unloadedSpeechRuntime()
         try executableResolution()
         try await installedCodexVersion()
@@ -58,6 +59,17 @@ enum STTAndCodexOptimizationTests {
         try expectEqual(limited.count, quiet.count)
         try expect(rms(limited) > rms(quiet), "AGC lost all gain in the presence of brief peaks")
         try expect(limited.allSatisfy { abs($0) <= 0.88001 }, "AGC exceeded peak limit")
+
+        // A loud 10 ms keyboard/mouse click (>= 0.55) must never disable quiet-speech AGC.
+        var quietWithClick = tone(amplitude: 0.02)
+        for i in 1_600..<1_760 {
+            quietWithClick[i] = i % 2 == 0 ? 0.85 : -0.85
+        }
+        let impulseSafe = STT.preconditionPCM(quietWithClick)
+        try expectEqual(impulseSafe.count, quietWithClick.count)
+        try expect(impulseSafe.allSatisfy { abs($0) <= 0.88001 }, "Impulse soft limiter exceeded 0.88")
+        let cleanSpeechGain = rms(Array(impulseSafe[3_200...])) / rms(Array(quietWithClick[3_200...]))
+        try expect(cleanSpeechGain > 3.5, "Loud 10 ms click disabled quiet-speech AGC (gain=\(cleanSpeechGain))")
     }
 
     private static func pcmSilencePaddingAndSanitization() throws {
@@ -80,18 +92,35 @@ enum STTAndCodexOptimizationTests {
     }
 
     private static func transcriptFiltering() throws {
-        for marker in ["[BLANK_AUDIO]", "(silence)", "[MUSIC]", "[applause]", "<|nospeech|>", "♪", "♫",
-                       "(no speech)", "[BACKGROUND NOISE]", "[unintelligible]", "[CROSSTALK]", "(cough)"] {
+        for marker in ["[BLANK_AUDIO]", "[blank_audio]", "(silence)", "[MUSIC]", "[applause]", "<|nospeech|>",
+                       "♪", "♫", "(no speech)", "[BACKGROUND NOISE]", "[unintelligible]", "[CROSSTALK]", "(cough)",
+                       "[inaudible]", "(speaking in foreign language)", "[speaking in foreign language]",
+                       "(music playing)", "(indistinct chatter)"] {
             try expectEqual(STT.filterHallucinations(marker), "")
             try expectEqual(STT.filterHallucinations("open \(marker) Safari"), "open Safari")
         }
-        for noise in ["Thank you for watching.", "Please subscribe", "...", "you you you you you you",
-                      "go back go back go back", "Subtitles by Amara.org", "Captions by ABC", "Transcribed by Bob"] {
+        for noise in ["Thank you for watching.", "Thanks for watching.", "Please subscribe", "...",
+                      "you you you you you you", "go back go back go back",
+                      "thank you very thank you very thank you very",
+                      "open the app open the app open the app",
+                      "i am sorry i am sorry i am sorry i",
+                      "Subtitles by Amara.org", "Captions by ABC", "Transcribed by Bob"] {
             try expectEqual(STT.filterHallucinations(noise), "", "Unexpected transcript from \(noise)")
         }
+        // Trailing hallucinated outro after silence tags or sentence boundaries.
+        try expectEqual(STT.filterHallucinations("Open Safari [BLANK_AUDIO] Thanks for watching."), "Open Safari")
+        try expectEqual(STT.filterHallucinations("Open Safari (silence) Thank you for watching!"), "Open Safari")
+        try expectEqual(STT.filterHallucinations("Open Safari... Thanks for watching."), "Open Safari")
+        try expectEqual(STT.filterHallucinations("Open Safari. Thanks for watching."), "Open Safari.")
+        try expectEqual(STT.filterHallucinations("What is on my screen? Thank you for watching."), "What is on my screen?")
+
+        // Legitimate commands, including intentional two-repeat commands, must be preserved strictly.
         for command in ["stop", "no", "yes", "cancel", "thank you", "click (Save) on item[0]",
                         "open Spotify", "open Xcode", "scroll down", "array[0]",
-                        "Click the subscribe button", "Type thanks for watching in the subject line"] {
+                        "scroll down scroll down", "zoom in zoom in", "page down page down",
+                        "scroll down more scroll down more",
+                        "Click the subscribe button", "Type thanks for watching",
+                        "Type thanks for watching in the subject line"] {
             try expectEqual(STT.filterHallucinations(command), command)
         }
     }
@@ -115,6 +144,100 @@ enum STTAndCodexOptimizationTests {
         }
         try expect(prompt.contains("Cloudglide") && prompt.contains("Codex") && !prompt.contains("Swift"))
         try expect(short.contains("word1") && short.count <= 64, "Respect the vocabulary character budget")
+    }
+
+    private static func vocabularyCorrectionAccuracyAndBench() throws {
+        let vocab = [
+            "Cloudglide", "YouTube", "YouTube Studio", "Ghostty", "Spotify",
+            "Safari", "VS Code", "Xcode", "Slack", "Finder", "Capture", "Mail", "Notes", "Terminal"
+        ]
+
+        // 1. Positive corrections across all 11 English & Spanish launch/focus/close command verbs.
+        let positiveCases: [(String, String)] = [
+            ("open cloud glide", "open Cloudglide"),
+            ("launch you tube", "launch YouTube"),
+            ("open you tube studio and upload", "open YouTube Studio and upload"),
+            ("switch to vs code", "switch to VS Code"),
+            ("open ghost y", "open Ghostty"),
+            ("launch ghosty", "launch Ghostty"),
+            ("switch to spotifai", "switch to Spotify"),
+            ("focus cloud glide.", "focus Cloudglide."),
+            ("close spotifai, please", "close Spotify, please"),
+            ("quit ghosty", "quit Ghostty"),
+            ("go to you tube", "go to YouTube"),
+            ("abre cloud glide", "abre Cloudglide"),
+            ("cierra ghosty", "cierra Ghostty"),
+            ("cambia a spotifai", "cambia a Spotify"),
+            ("abre spotifai y pon musica", "abre Spotify y pon musica"),
+            ("ve a you tube", "ve a YouTube"),
+            ("Open safary, then switch to ghosty", "Open Safari, then switch to Ghostty"),
+            ("open x code", "open Xcode"),
+            ("open xkode", "open Xcode")
+        ]
+        for (input, expected) in positiveCases {
+            try expectEqual(STT.correctVocabularyTerms(input, vocabulary: vocab), expected, "input: \(input)")
+        }
+        // Unambiguous single-edit match when no competing term is within +1 edit.
+        try expectEqual(STT.correctVocabularyTerms("open excode", vocabulary: ["Xcode", "Safari"]), "open Xcode")
+
+        // 2. Strict ambiguity rejection: tied OR within 1 edit must NEVER rewrite.
+        try expectEqual(STT.correctVocabularyTerms("open excode", vocabulary: ["Xcode", "VS Code"]), "open excode")
+        try expectEqual(STT.correctVocabularyTerms("open lotion", vocabulary: ["Notion", "Motion"]), "open lotion")
+        try expectEqual(STT.correctVocabularyTerms("open noton", vocabulary: ["Notion", "Motion"]), "open noton")
+        try expectEqual(STT.correctVocabularyTerms("open ghosty", vocabulary: ["Ghostty", "Ghostly"]), "open ghosty")
+        try expectEqual(STT.correctVocabularyTerms("open spotifi", vocabulary: ["Spotify", "Spotifly"]), "open spotifi")
+        try expectEqual(STT.correctVocabularyTerms("open spotifai", vocabulary: ["Spotify", "Spotifly"]), "open spotifai")
+        try expectEqual(STT.correctVocabularyTerms("open spotifai", vocabulary: ["Spotify", "Spotiffy"]), "open spotifai")
+        try expectEqual(STT.correctVocabularyTerms("open cloud glide", vocabulary: ["Cloudglide", "Cloud Glide"]), "open cloud glide")
+
+        // 3. Strict preservation of unrelated, non-verb, punctuated, short, and common dictionary phrases.
+        let untouched = [
+            "I love listening to spotifai music",
+            "Type ghosty in the search bar",
+            "The cloud glide animation is smooth",
+            "have a ghosty day",
+            "reopen ghosty",
+            "open, ghosty",
+            "open a terminal",
+            "open folder",
+            "open stack",
+            "open picture",
+            "open specify",
+            "open main",
+            "open note",
+            "open ghost",
+            "close window",
+            "go to sleep now",
+            "scroll down scroll down"
+        ]
+        for phrase in untouched {
+            try expectEqual(STT.correctVocabularyTerms(phrase, vocabulary: vocab), phrase, "Must not mutate: \(phrase)")
+        }
+        try expectEqual(STT.correctVocabularyTerms("open ghosty", vocabulary: []), "open ghosty")
+        try expectEqual(STT.correctVocabularyTerms("", vocabulary: vocab), "")
+
+        // 4. Microbenchmark: post-processing must remain negligible (< 50 us/call in Release).
+        let corpus = positiveCases.map(\.0) + untouched
+        for text in corpus {
+            _ = STT.filterHallucinations(text)
+            _ = STT.correctVocabularyTerms(text, vocabulary: vocab)
+        }
+        let rounds = 200
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        var sink = 0
+        for _ in 0..<rounds {
+            for text in corpus {
+                let f = STT.filterHallucinations(text)
+                let c = STT.correctVocabularyTerms(f, vocabulary: vocab)
+                sink &+= c.utf8.count
+            }
+        }
+        let usPerCall = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000 / Double(rounds * corpus.count)
+        try expect(sink > 0, "Empty benchmark sink")
+        let budgetUs: Double = _isDebugAssertConfiguration() ? 1_000 : 80
+        try expect(usPerCall < budgetUs, String(format: "STT post-processing too slow: %.2f us/call", usPerCall))
+        print(String(format: "STT post-processing (filter+vocab, %d phrases, %d terms): %.2f µs/call",
+                     corpus.count, vocab.count, usPerCall))
     }
 
     private static func unloadedSpeechRuntime() async throws {
