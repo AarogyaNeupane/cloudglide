@@ -2,10 +2,12 @@ import Foundation
 import AppKit
 import CoreGraphics
 import ApplicationServices
+import Carbon
 import CloudglideCore
 
-public enum InputControlError: Error, LocalizedError, Sendable {
+public enum InputControlError: Error, LocalizedError, Sendable, Equatable {
     case accessibilityDenied
+    case blockedBySafetyPolicy(String)
     case invalidParameters(String)
     case appLaunchFailed(String)
 
@@ -13,11 +15,19 @@ public enum InputControlError: Error, LocalizedError, Sendable {
         switch self {
         case .accessibilityDenied:
             return "Accessibility permission is required to control mouse and keyboard. Enable Cloudglide in System Settings > Privacy & Security > Accessibility."
+        case .blockedBySafetyPolicy(let reason):
+            return reason
         case .invalidParameters(let msg):
             return "Invalid action parameters: \(msg)"
         case .appLaunchFailed(let app):
             return "Could not open or focus application: \(app)"
         }
+    }
+}
+
+extension InstalledApplicationIndex.Application {
+    package init(unverifiedURL: URL, bundleID: String) {
+        self.init(url: unverifiedURL, bundleID: bundleID)
     }
 }
 
@@ -147,6 +157,35 @@ public actor MacOSInputController: DesktopToolExecutor {
 
     // MARK: - CoreGraphics Action Execution
 
+    package static func evaluateLiveExecutionGuard(
+        frontmostBundleID: String?,
+        frontmostAppName: String?,
+        secureEventInputEnabled: Bool,
+        requiresKeyboard: Bool
+    ) -> InputControlError? {
+        if let bundleID = frontmostBundleID, AccessibilityService.isForbiddenBundleID(bundleID) {
+            let appName = frontmostAppName.flatMap { $0.isEmpty ? nil : $0 } ?? bundleID
+            return .blockedBySafetyPolicy("Blocked input to protected credential/security app (\(appName)).")
+        }
+        if requiresKeyboard && secureEventInputEnabled {
+            return .blockedBySafetyPolicy("Blocked keyboard input while macOS Secure Input (password field) is active.")
+        }
+        return nil
+    }
+
+    private func guardLiveExecutionTarget(requiresKeyboard: Bool) async throws {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        if let error = Self.evaluateLiveExecutionGuard(
+            frontmostBundleID: frontmost?.bundleIdentifier,
+            frontmostAppName: frontmost?.localizedName,
+            secureEventInputEnabled: requiresKeyboard && IsSecureEventInputEnabled(),
+            requiresKeyboard: requiresKeyboard
+        ) {
+            await releaseAllHeldInputs()
+            throw error
+        }
+    }
+
     private func executeCGAction(_ action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper, startedAtMs t0: Double) async throws -> ActionOutcome {
         switch action.kind {
         case .move:
@@ -156,24 +195,28 @@ public actor MacOSInputController: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: .move, succeeded: true, detail: "Moved pointer to (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .click:
+            try await guardLiveExecutionTarget(requiresKeyboard: false)
             let anchor = action.primaryPoint
             let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
             try await performClick(at: pt, button: .left, clicks: 1)
             return ActionOutcome(actionID: action.id, kind: .click, succeeded: true, detail: "Clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .doubleClick:
+            try await guardLiveExecutionTarget(requiresKeyboard: false)
             let anchor = action.primaryPoint
             let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
             try await performClick(at: pt, button: .left, clicks: 2)
             return ActionOutcome(actionID: action.id, kind: .doubleClick, succeeded: true, detail: "Double-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .rightClick:
+            try await guardLiveExecutionTarget(requiresKeyboard: false)
             let anchor = action.primaryPoint
             let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
             try await performClick(at: pt, button: .right, clicks: 1)
             return ActionOutcome(actionID: action.id, kind: .rightClick, succeeded: true, detail: "Right-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .drag:
+            try await guardLiveExecutionTarget(requiresKeyboard: false)
             if action.isFileDrop {
                 return try await executeFileDrop(action, frame: frame, mapper: mapper, startedAtMs: t0)
             }
@@ -196,6 +239,7 @@ public actor MacOSInputController: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: .drag, succeeded: true, detail: "Dragged (\(Int(start.x)),\(Int(start.y))) -> (\(Int(end.x)),\(Int(end.y)))\(sessionNote)", durationMs: MonotonicClock.nowMs() - t0)
 
         case .drawPath:
+            try await guardLiveExecutionTarget(requiresKeyboard: false)
             let strokes = action.resolvedStrokes
             guard !strokes.isEmpty else {
                 throw InputControlError.invalidParameters("drawPath requires points or strokes")
@@ -242,6 +286,7 @@ public actor MacOSInputController: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: .scroll, succeeded: true, detail: "Scrolled dx=\(totalDX) dy=\(totalDY)", durationMs: MonotonicClock.nowMs() - t0)
 
         case .typeText:
+            try await guardLiveExecutionTarget(requiresKeyboard: true)
             guard let text = action.text, !text.isEmpty else {
                 throw InputControlError.invalidParameters("typeText requires non-empty text")
             }
@@ -249,6 +294,7 @@ public actor MacOSInputController: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: .typeText, succeeded: true, detail: "Typed \(text.count) chars", durationMs: MonotonicClock.nowMs() - t0)
 
         case .pressKey:
+            try await guardLiveExecutionTarget(requiresKeyboard: true)
             guard let key = action.key, !key.isEmpty else {
                 throw InputControlError.invalidParameters("pressKey requires key")
             }
@@ -298,7 +344,7 @@ public actor MacOSInputController: DesktopToolExecutor {
             postMouse(type: .mouseMoved, at: startCG, button: .left)
             try await Task.sleep(nanoseconds: 24_000_000)
             try Task.checkCancellation()
-
+            try await guardLiveExecutionTarget(requiresKeyboard: false)
             await ledger.markMouseDown("left")
             if Task.isCancelled {
                 await ledger.markMouseUp("left")
@@ -370,6 +416,7 @@ public actor MacOSInputController: DesktopToolExecutor {
                 case .move:
                     postPointer(type: .mouseMoved, at: point, previous: lastPoint)
                 case .down:
+                    try await guardLiveExecutionTarget(requiresKeyboard: false)
                     await ledger.markMouseDown("left")
                     if Task.isCancelled || (fileDropInProgress && fileDropAbortRequested) {
                         await ledger.markMouseUp("left")
@@ -678,6 +725,7 @@ public actor MacOSInputController: DesktopToolExecutor {
 
         for c in 1...clicks {
             try Task.checkCancellation()
+            try await guardLiveExecutionTarget(requiresKeyboard: false)
             await ledger.markMouseDown(btnName)
             if Task.isCancelled {
                 await ledger.markMouseUp(btnName)
@@ -719,8 +767,13 @@ public actor MacOSInputController: DesktopToolExecutor {
         case utf16([UniChar])
     }
 
-    /// Keep each grapheme intact unless it exceeds the 20-unit event capacity.
-    package static func chunkUnicodeUTF16Runs(_ text: String, maxUnitsPerChunk: Int = 16) -> [TypingChunk] {
+    /// Some apps only consume the first grapheme of a Unicode event, including embedded terminals.
+    package static func typingMaxUnitsPerChunk(forBundleID bundleID: String) -> Int {
+        1
+    }
+
+    /// The batching limit is soft for a single grapheme. Only the 20-unit event capacity is hard.
+    package static func chunkUnicodeUTF16Runs(_ text: String, maxUnitsPerChunk: Int = 1) -> [TypingChunk] {
         let eventLimit = 20
         let limit = max(1, min(maxUnitsPerChunk, eventLimit))
         var chunks: [TypingChunk] = []
@@ -761,9 +814,13 @@ public actor MacOSInputController: DesktopToolExecutor {
 
     /// Post Unicode directly so ñ, URLs and punctuation survive non-US input sources.
     private func typeUnicodeString(_ text: String) async throws {
-        guard let target = NSWorkspace.shared.frontmostApplication?.processIdentifier else { throw CancellationError() }
-        for chunk in Self.chunkUnicodeUTF16Runs(text) {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        try await guardLiveExecutionTarget(requiresKeyboard: true)
+        guard let target = frontmost?.processIdentifier else { throw CancellationError() }
+        let maxUnits = Self.typingMaxUnitsPerChunk(forBundleID: frontmost?.bundleIdentifier ?? "")
+        for chunk in Self.chunkUnicodeUTF16Runs(text, maxUnitsPerChunk: maxUnits) {
             try Task.checkCancellation()
+            try await guardLiveExecutionTarget(requiresKeyboard: true)
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target else { throw CancellationError() }
             switch chunk {
             case .newline:
@@ -781,8 +838,8 @@ public actor MacOSInputController: DesktopToolExecutor {
                     event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
                     event.post(tap: .cghidEventTap)
                 }
-                try await Task.sleep(for: .milliseconds(3))
             }
+            try await Task.sleep(for: .milliseconds(4))
         }
     }
 
@@ -814,6 +871,7 @@ public actor MacOSInputController: DesktopToolExecutor {
         }
 
         try Task.checkCancellation()
+        try await guardLiveExecutionTarget(requiresKeyboard: true)
         await ledger.markKeyDown(key)
         for mod in modifiers { await ledger.markModifierDown(mod) }
         if Task.isCancelled {
@@ -871,6 +929,10 @@ public actor MacOSInputController: DesktopToolExecutor {
     /// Focuses a verified running app or asks NSWorkspace to open it if it needs a window.
     public func launchVerifiedApplication(_ application: InstalledApplicationIndex.Application) async throws -> NSRunningApplication {
         try Task.checkCancellation()
+        if AccessibilityService.isForbiddenBundleID(application.bundleID) {
+            let appName = application.url.deletingPathExtension().lastPathComponent
+            throw InputControlError.blockedBySafetyPolicy("Blocked launching or focusing protected credential/security app (\(appName)).")
+        }
         let name = application.url.lastPathComponent
         guard InstalledApplicationIndex.isCurrent(application) else {
             throw InputControlError.appLaunchFailed(name)
@@ -922,7 +984,7 @@ public actor MacOSInputController: DesktopToolExecutor {
            let bundleID = runningApp.bundleIdentifier,
            !AccessibilityService.isForbiddenBundleID(bundleID),
            bundleID.lowercased() != "dev.cloudglide.desktop" {
-            let target = InstalledApplicationIndex.Application(url: bundleURL, bundleID: bundleID)
+            let target = InstalledApplicationIndex.Application(unverifiedURL: bundleURL, bundleID: bundleID)
             if InstalledApplicationIndex.isCurrent(target) {
                 _ = try await launchVerifiedApplication(target)
                 return

@@ -314,18 +314,72 @@ enum STTAndCodexOptimizationTests {
                      corpus.count, vocab.count, usPerCall))
     }
 
-    private static func unloadedSpeechRuntime() async throws {
-        for (cores, threads) in [(4, 2), (8, 4), (16, 4)] {
-            try expectEqual(STT.optimalCPUThreadCount(activeProcessorCount: cores), threads)
+    private static func speechThreadScaling() throws {
+        for (active, threads) in [(2, 2), (4, 2), (8, 4), (11, 5), (12, 6), (14, 7), (16, 8), (24, 8)] {
+            try expectEqual(STT.optimalCPUThreadCount(activeProcessorCount: active), threads,
+                            "Fallback with \(active) active processors")
         }
+
+        let cases: [(String, Int?, Int, Int)] = [
+            ("M1/M2", 4, 8, 4),
+            ("M3 Pro", 6, 12, 6),
+            ("12-core M4 Pro", 8, 12, 8),
+            ("14-core M4 Pro", 10, 14, 8),
+            ("M4 Max", 12, 16, 8),
+            ("Unknown P-core count", nil, 12, 6),
+            ("Zero P-cores", 0, 12, 6),
+            ("Negative P-core count", -1, 12, 6),
+            ("One P-core", 1, 12, 2)
+        ]
+        for (name, performance, active, threads) in cases {
+            try expectEqual(STT.optimalCPUThreadCount(performanceCoreCount: performance, activeProcessorCount: active),
+                            threads, name)
+        }
+    }
+
+    private static func speechIdleUnloadScaling() throws {
+        let gib: UInt64 = 1 << 30
+        let cases: [(UInt64, UInt64)] = [
+            (8 * gib, 600), (16 * gib, 600), (24 * gib - 1, 600),
+            (24 * gib, 1_800), (36 * gib, 1_800), (48 * gib, 1_800), (64 * gib, 1_800)
+        ]
+        for (bytes, seconds) in cases {
+            try expectEqual(STT.recommendedIdleUnloadSeconds(physicalMemoryBytes: bytes), seconds,
+                            "Idle unload with \(bytes) bytes of memory")
+        }
+        let expected: UInt64 = ProcessInfo.processInfo.physicalMemory >= 24 * gib ? 1_800 : 600
+        try expectEqual(STT.recommendedIdleUnloadSeconds(), expected)
+    }
+
+    private static func unloadedSpeechRuntime() async throws {
+        try speechThreadScaling()
+        try speechIdleUnloadScaling()
         let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".gguf")
         let provider = STT(url: missing)
         try expectEqual(await provider.supportsNativeStreaming(), false)
         await provider.resetStream()
         try expectEqual(await provider.isModelLoaded(), false)
-        let diagnostics = await provider.runtimeDiagnostics().lowercased()
-        try expect(diagnostics.contains("metal") && diagnostics.contains("device"), diagnostics)
-        try expect(diagnostics.contains("unloaded") && diagnostics.contains("f16"), diagnostics)
+        let diagnostics = await provider.runtimeDiagnostics()
+        let lowercased = diagnostics.lowercased()
+        try expect(lowercased.contains("metal") && lowercased.contains("device"), diagnostics)
+        try expect(lowercased.contains("unloaded") && lowercased.contains("f16"), diagnostics)
+        let threads = STT.optimalCPUThreadCount()
+        try expect((2...8).contains(threads), diagnostics)
+        try expect(diagnostics.contains("CPU threads: \(threads)"), diagnostics)
+        if let cores = STT.performanceCoreCount() {
+            try expect(cores > 0, "Detected P-core count must be positive")
+            try expect(diagnostics.contains("(\(cores) P-cores)"), diagnostics)
+        }
+        try expect(diagnostics.contains("Idle unload: \(STT.recommendedIdleUnloadSeconds())s"), diagnostics)
+        await provider.setIdleUnloadTimeout(44.5)
+        let custom = await provider.runtimeDiagnostics()
+        try expect(custom.contains("Idle unload: 45s"), custom)
+        let disabledTimeouts: [TimeInterval?] = [0, -1, .infinity, .nan, nil]
+        for timeout in disabledTimeouts {
+            await provider.setIdleUnloadTimeout(timeout)
+            let disabled = await provider.runtimeDiagnostics()
+            try expect(disabled.contains("Idle unload: disabled"), disabled)
+        }
         try expectEqual(await provider.releaseIdleMemory(), false, "No model should have been loaded for diagnostics")
         try expectEqual(await provider.isModelLoaded(), false)
     }
