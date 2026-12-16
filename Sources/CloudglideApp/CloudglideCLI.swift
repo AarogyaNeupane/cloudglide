@@ -89,10 +89,11 @@ struct CloudglideCLI {
           cloudglide memory clear <scope>                        Clear preference or global memory scope
 
         Options:
-          --share-screen                    Authorize desktop sharing with the provider (required for run, demo, benchmark)
-          --provider <id>                   Select a model provider (gui, run)
-          --model <slug>                    Select a model slug (gui, run, demo)
-          --effort <low|medium|high|ultra>  Set Codex reasoning effort (gui, run)
+          --share-screen                          Authorize desktop sharing with the provider (required for run, demo, benchmark)
+          --provider <id>                         Select a model provider (gui, run)
+          --model <slug>                          Select a model slug (gui, run, demo)
+          --effort <low|medium|high|ultra>        Set Codex reasoning effort (gui, run)
+          --safety <observeOnly|strict|balanced>  Set safety mode (gui, run)
         """)
     }
 
@@ -119,6 +120,9 @@ struct CloudglideCLI {
 
     @MainActor
     private static func makeDelegate(args: [String]) -> CloudglideAppDelegate {
+        if let safety = flagValue("--safety", in: args) {
+            UserDefaults.standard.set(normalizedSafetyMode(safety), forKey: CloudglideViewModel.safetyModeKey)
+        }
         let preferredProvider = nonEmpty(flagValue("--provider", in: args) ?? UserDefaults.standard.string(forKey: "provider"))
         let preferredModel = nonEmpty(flagValue("--model", in: args) ?? UserDefaults.standard.string(forKey: "model"))
         let effort = resolvedCodexEffort(in: args)
@@ -197,6 +201,7 @@ struct CloudglideCLI {
         let defaults = UserDefaults.standard
         let mode = VoiceHotkeyMode(rawValue: defaults.string(forKey: "voiceHotkeyMode") ?? "") ?? .hybrid
         let effort = normalizedCodexEffort(defaults.string(forKey: "codexReasoningEffort"))
+        let safetyMode = normalizedSafetyMode(defaults.string(forKey: CloudglideViewModel.safetyModeKey))
         let fastActions = defaults.object(forKey: "fastLocalActionsEnabled") as? Bool ?? true
         let vocabulary = defaults.string(forKey: "customVoiceVocabulary") ?? ""
 
@@ -207,6 +212,7 @@ struct CloudglideCLI {
         print("  Metal GPU              : \(metalSummary())")
         print("  Voice Trigger Mode     : \(mode.rawValue)")
         print("  Codex Reasoning Effort : \(effort)")
+        print("  Safety Mode            : \(safetyMode)")
         print("  Fast Local Actions     : \(fastActions ? "ENABLED" : "DISABLED")")
         print("  Custom Vocabulary      : \(vocabularySummary(vocabulary))")
     }
@@ -326,10 +332,12 @@ struct CloudglideCLI {
 
     static func runSingleInstruction(args: [String]) async {
         guard let prompt = flagValue("--prompt", in: args), !prompt.isEmpty else {
-            fputs("Usage: cloudglide run --share-screen --prompt \"<instruction>\" [--provider <id>] [--model <slug>] [--effort <low|medium|high|ultra>]\n", stderr)
+            fputs("Usage: cloudglide run --share-screen --prompt \"<instruction>\" [--provider <id>] [--model <slug>] [--effort <low|medium|high|ultra>] [--safety <observeOnly|strict|balanced>]\n", stderr)
             exit(2)
         }
         requireScreenShareConsent(command: "run", args: args)
+        let safetyMode = resolvedSafetyMode(in: args)
+        print("Safety Mode: \(safetyMode)")
         let preferredProvider = nonEmpty(flagValue("--provider", in: args))
         let preferredModel = nonEmpty(flagValue("--model", in: args))
         let effort = resolvedCodexEffort(in: args)
@@ -340,10 +348,15 @@ struct CloudglideCLI {
         )
         guard let mem = try? MemoryStore() else { exit(1) }
 
-        let screen = ScreenCaptureService()
-        let input = MacOSInputController()
-        let engine = TurnEngine(provider: provider, screen: screen, desktop: input, memory: mem)
-        _ = await engine.addListener(ConsoleEventListener())
+        // Keep consequential checks in every mode. The executor also guards streamed actions.
+        let engine = TurnEngine(
+            provider: provider,
+            screen: ScreenCaptureService(),
+            desktop: SafetyModeDesktopExecutor(desktop: MacOSInputController(), mode: safetyMode),
+            memory: mem,
+            safety: SafetyPolicy(requireConfirmationForConsequential: true)
+        )
+        _ = await engine.addListener(ConsoleEventListener(engine: engine))
 
         let result = await engine.submitInstruction(prompt)
         let metrics = await engine.metricsSnapshot()
@@ -490,7 +503,7 @@ struct CloudglideCLI {
             safety: SafetyPolicy(requireConfirmationForConsequential: true),
             config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 300)
         )
-        _ = await engine.addListener(ConsoleEventListener())
+        _ = await engine.addListener(ConsoleEventListener(engine: engine))
 
         print("[2/4] Running live turn with \(provider.capabilities.displayName) (\(provider.capabilities.defaultModel))...")
         let prompt = "\(finalInstruction). Use openApp for TextEdit, pressKey Cmd+n to create a brand-new untitled document (never edit any existing document), then typeText '\(expectedDemoText)'. Keep it minimal and non-destructive."
@@ -684,7 +697,7 @@ struct CloudglideCLI {
     }
 
     private static let valueFlags: Set<String> = [
-        "--prompt", "--provider", "--model", "--effort", "--samples", "--after-restart"
+        "--prompt", "--provider", "--model", "--effort", "--safety", "--samples", "--after-restart"
     ]
 
     private static func isGUILaunchArg(_ arg: String) -> Bool {
@@ -694,6 +707,7 @@ struct CloudglideCLI {
             || arg == "--provider"
             || arg == "--model"
             || arg == "--effort"
+            || arg == "--safety"
             || arg == "--after-restart"
     }
 
@@ -703,6 +717,16 @@ struct CloudglideCLI {
 
     private static func resolvedCodexEffort(in args: [String]) -> String {
         ProviderRegistry.resolvedCodexReasoningEffort(nonEmpty(flagValue("--effort", in: args)))
+    }
+
+    private static func normalizedSafetyMode(_ raw: String?) -> String {
+        CloudglideViewModel.normalizedSafetyMode(raw)
+    }
+
+    private static func resolvedSafetyMode(in args: [String]) -> String {
+        normalizedSafetyMode(
+            flagValue("--safety", in: args) ?? UserDefaults.standard.string(forKey: CloudglideViewModel.safetyModeKey)
+        )
     }
 
     private static func nonEmpty(_ value: String?) -> String? {
@@ -1011,8 +1035,13 @@ final class CloudglideAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
 }
 
 private struct ConsoleEventListener: TurnEventListener {
+    weak var engine: TurnEngine?
+
     func onEvent(_ event: TurnEvent) async {
         switch event {
+        case .confirmationRequired(let pending):
+            print("  [blocked] \(pending.action.kind.rawValue) requires confirmation. Run this instruction in the GUI to review it.")
+            await engine?.respondToConfirmation(approved: false, id: pending.id)
         case .modelDecision(let d, let ms):
             print("  [model \(String(format: "%.0f", ms))ms] \(d.statusLabel): \(d.spokenReply) (actions=\(d.actions.count), annotations=\(d.annotations.count))")
         case .actionStarted(let a, _):

@@ -24,7 +24,11 @@ enum UIAndMetalOptimizationTests {
             ("Voice modes, Escape hook, and activity cap", testVoiceModesAndActivity),
             ("Composer history, draft and persistence", testPromptHistory),
             ("Local actions, sound, vocabulary and reasoning preferences", testPowerPreferences),
-            ("Local action permission and confirmation checks", testLocalActionRouting),
+            ("Safety mode preferences and diagnostics", testSafetyModePreferences),
+            ("Local action safety, permissions and confirmation", testLocalActionRouting),
+            ("Safety mode desktop execution", testSafetyModeDesktopExecution),
+            ("Action audit retention, redaction and export", testActionAuditLog),
+            ("Agent action audit events", testAgentActionAudit),
             ("Private diagnostics summary", testDiagnosticsSummary),
             ("Native speech queue and partials", testStreamingQueue),
             ("Speech fallback and cancellation", testStreamingRecovery),
@@ -45,6 +49,10 @@ enum UIAndMetalOptimizationTests {
                 results.append((name, false, ms, error.localizedDescription))
             }
         }
+        // The outer runner reports only the first failure in this group.
+        let failures = results.filter { !$0.passed }
+        print("UI and Metal checks: \(results.count - failures.count)/\(results.count) passed")
+        for failure in failures { print("  \(failure.name) — \(failure.detail)") }
         return results
     }
 
@@ -225,7 +233,8 @@ enum UIAndMetalOptimizationTests {
         let defaults = UserDefaults.standard
         let keys = [
             "composerPromptHistory", "fastLocalActionsEnabled", "soundEffectsEnabled", "cleanTranscriptEnabled",
-            "customVoiceVocabulary", "codexReasoningEffort", "selectedVoiceModelID", "speculativePrewarm"
+            "customVoiceVocabulary", "codexReasoningEffort", "selectedVoiceModelID", "speculativePrewarm",
+            CloudglideViewModel.safetyModeKey
         ]
         let saved = keys.map { ($0, defaults.object(forKey: $0)) }
         let sound = SoundFeedback.shared.isEnabled
@@ -385,20 +394,63 @@ enum UIAndMetalOptimizationTests {
     }
 
     @MainActor
+    static func testSafetyModePreferences() async throws -> String {
+        let cases: [(String?, String)] = [
+            ("observeOnly", "observeOnly"), (" \nObSeRvEoNlY\t", "observeOnly"),
+            ("observe-only", "observeOnly"), ("OBSERVE_ONLY", "observeOnly"), ("observe", "observeOnly"),
+            (" StRiCt\n", "strict"), (" BALANCED ", "balanced"),
+            (nil, "balanced"), ("", "balanced"), ("strictly", "balanced"), ("unknown", "balanced")
+        ]
+        for (raw, expected) in cases {
+            try check(CloudglideViewModel.normalizedSafetyMode(raw) == expected,
+                      "Incorrect safety mode for \(raw ?? "nil")")
+        }
+        try await withIsolatedPreferences { defaults in
+            let key = CloudglideViewModel.safetyModeKey
+            try await withModel { vm in
+                try check(vm.safetyModeRaw == "balanced", "New users must start in balanced mode")
+                vm.safetyModeRaw = " \tSTRICT "
+                try check(vm.safetyModeRaw == "strict" && defaults.string(forKey: key) == "strict",
+                          "Direct safety mode changes must normalize and persist")
+                vm.safetyModeRaw = "invalid"
+                try check(vm.safetyModeRaw == "balanced" && defaults.string(forKey: key) == "balanced",
+                          "Invalid writes must restore balanced mode")
+                vm.setSafetyMode("  Observe-Only\n")
+                try check(vm.safetyModeRaw == "observeOnly" && defaults.string(forKey: key) == "observeOnly",
+                          "Safety setter did not persist the canonical value")
+            }
+            try await withModel { vm in
+                try check(vm.safetyModeRaw == "observeOnly", "Stored safety mode was not restored")
+                try check(vm.diagnosticsSummary().split(separator: "\n").contains("Safety mode · observeOnly"),
+                          "Missing current safety mode in diagnostics")
+            }
+            defaults.set("  StRiCt\n", forKey: key)
+            try await withModel { vm in
+                try check(vm.safetyModeRaw == "strict", "Stored values must be normalized on load")
+            }
+        }
+        return "Aliases, fallback, direct writes, setter, reload and diagnostics"
+    }
+
+    @MainActor
     static func testLocalActionRouting() async throws -> String {
-        typealias Route = (String, CloudglideViewModel.FastLocalAction)
+        typealias Route = (String, CloudglideViewModel.FastLocalAction, [String])
+        let allModes = ["observeOnly", "strict", "balanced"]
+        let interactive = ["strict", "balanced"]
         let independent: [Route] = [
-            ("open Safari", .local(.launch("Safari"))),
-            ("search for Karol G on YouTube", .local(.youtube("Karol G"))),
-            ("where is my cursor", .local(.locatePointer))
+            ("open Safari", .local(.launch("Safari")), interactive),
+            ("search for Karol G on YouTube", .local(.youtube("Karol G")), interactive),
+            ("where is my cursor", .local(.locatePointer), allModes)
         ]
         let requiresAccessibility: [Route] = [
-            ("new tab", .keyboard(.shortcut(.newTab))),
-            ("look for Metal on this page", .keyboard(.findInPage(query: "Metal"))),
-            ("pause Spotify", .music(.pause)), ("resume Spotify", .music(.resume)),
-            ("close this window", .window(.close)), ("minimize window", .window(.minimize)),
-            ("tile window left", .window(.tileLeft)), ("tile window right", .window(.tileRight)),
-            ("maximize this window", .window(.maximize)), ("center window", .window(.center))
+            ("new tab", .keyboard(.shortcut(.newTab)), interactive),
+            ("close tab", .keyboard(.shortcut(.closeTab)), ["balanced"]),
+            ("look for Metal on this page", .keyboard(.findInPage(query: "Metal")), interactive),
+            ("pause Spotify", .music(.pause), interactive), ("resume Spotify", .music(.resume), interactive),
+            ("close this window", .window(.close), ["balanced"]),
+            ("minimize window", .window(.minimize), interactive),
+            ("tile window left", .window(.tileLeft), interactive), ("tile window right", .window(.tileRight), interactive),
+            ("maximize this window", .window(.maximize), interactive), ("center window", .window(.center), interactive)
         ]
         try check(
             CloudglideViewModel.windowStatus(.tileLeft) == "Tiling window left"
@@ -409,34 +461,222 @@ enum UIAndMetalOptimizationTests {
         )
         try await withIsolatedPreferences { _ in
             try await withModel { vm in
-                for (text, action) in independent {
+                for (text, action, _) in independent {
                     try check(vm.fastLocalAction(for: text) == action, "Unexpected permission requirement for \(text)")
                 }
-                for (text, _) in requiresAccessibility {
+                for (text, _, _) in requiresAccessibility {
                     try check(vm.fastLocalAction(for: text) == nil, "Missing Accessibility guard for \(text)")
                 }
                 vm.permissions = PermissionStatus(screenRecording: false, accessibility: true, microphone: "denied")
-                for (text, action) in requiresAccessibility {
+                for (text, action, _) in requiresAccessibility {
                     try check(vm.fastLocalAction(for: text) == action, "Wrong route with Accessibility for \(text)")
                 }
                 vm.permissions = PermissionStatus(screenRecording: true, accessibility: true, microphone: "denied")
-                for text in ["play Karol G on YouTube", "play Provenza on Spotify", "click the blue icon", "check permissions"] {
+                for mode in allModes {
+                    vm.setSafetyMode(mode)
+                    for (text, action, allowedModes) in independent + requiresAccessibility {
+                        let expected = allowedModes.contains(mode) ? action : nil
+                        try check(vm.fastLocalAction(for: text) == expected, "Wrong \(mode) route for \(text)")
+                    }
+                    try check(vm.fastLocalAction(for: "check permissions") == nil
+                              && vm.fastLocalAction(for: "check permissions", sharing: true) == .local(.inspectDesktop),
+                              "Desktop inspection must require sharing in \(mode)")
+                    try check(vm.actionAuditLog.isEmpty, "Routing alone must not report execution or a block")
+                }
+                vm.setSafetyMode("balanced")
+                for text in ["play Karol G on YouTube", "play Provenza on Spotify", "click the blue icon"] {
                     try check(vm.fastLocalAction(for: text) == nil, "Visual instruction bypassed screen consent for \(text)")
                 }
                 vm.fastLocalActionsEnabled = false
-                for (text, _) in independent + requiresAccessibility {
+                for (text, _, _) in independent + requiresAccessibility {
                     try check(vm.fastLocalAction(for: text) == nil, "Disabled local action routed for \(text)")
                 }
                 vm.fastLocalActionsEnabled = true
                 vm.pendingConfirmation = PendingConfirmation(
                     action: DesktopAction(kind: .click, x: 0, y: 0), riskReason: "Confirm", targetApp: "Mail"
                 )
-                for (text, _) in independent + requiresAccessibility {
+                for (text, _, _) in independent + requiresAccessibility {
                     try check(vm.fastLocalAction(for: text) == nil, "Pending confirmation bypassed for \(text)")
                 }
             }
         }
-        return "Local routing with and without Accessibility, screen consent, opt-out and confirmation guards"
+        return "Three safety modes, Accessibility, screen consent, opt-out and confirmation guards"
+    }
+
+    static func testSafetyModeDesktopExecution() async throws -> String {
+        let passiveKinds: [DesktopActionKind] = [
+            .move, .scroll, .wait, .annotate, .clearAnnotations, .systemNotify, .finish
+        ]
+        let activeKinds: [DesktopActionKind] = [
+            .click, .doubleClick, .rightClick, .drag, .drawPath, .typeText, .openApp, .focusApp
+        ]
+        let passive = passiveKinds.map { DesktopAction(kind: $0) }
+        let active = activeKinds.map { DesktopAction(kind: $0) } + [
+            DesktopAction(kind: .pressKey, key: "w"),
+            DesktopAction(kind: .pressKey, key: "w", modifiers: ["control"]),
+            DesktopAction(kind: .pressKey, key: "t", modifiers: ["command"])
+        ]
+        let close = ["cmd", "Command", "META", "SuPeR"].map {
+            DesktopAction(kind: .pressKey, key: "W", modifiers: [$0])
+        } + [
+            DesktopAction(kind: .pressKey, key: "w", modifiers: ["shift", "cmd"]),
+            DesktopAction(kind: .pressKey, key: "Command + w")
+        ]
+        let all = passive + active + close
+        let frame = makeFrame()
+        let mapper = CoordinateMapper(primaryDisplayHeight: frame.display.cgBounds.height)
+        for (mode, allowed) in [("observeOnly", passive), ("strict", all), ("balanced", all)] {
+            let desktop = FakeDesktopExecutor()
+            let executor = SafetyModeDesktopExecutor(desktop: desktop, mode: mode)
+            for action in all {
+                let outcome = try await executor.execute(action: action, frame: frame, mapper: mapper)
+                let expected = allowed.contains(action)
+                try check(outcome.actionID == action.id && outcome.kind == action.kind
+                          && outcome.succeeded == expected && (expected || outcome.detail.hasPrefix("Blocked")),
+                          "Wrong \(mode) outcome for \(action.kind) \(action.modifiers ?? [])")
+            }
+            try check(await desktop.executedActions == allowed, "Incorrect actions reached the desktop in \(mode)")
+            await executor.releaseAllHeldInputs()
+            try check(await desktop.releaseCount == 1, "Input release was blocked in \(mode)")
+        }
+        return "Observe Only blocks mutations; Strict/Balanced forward approved actions; input release always allowed"
+    }
+
+    @MainActor
+    static func testActionAuditLog() async throws -> String {
+        try await withIsolatedPreferences { _ in
+            try await withModel { vm in
+                let emptyLog = vm.formattedAuditLog()
+                try check(vm.actionAuditLog.isEmpty && !emptyLog.isEmpty, "Expected a new session's empty audit message")
+                vm.recordAudit(source: "Agent", targetApp: "  TextEdit\t", summary: "Updated\n a  \r\n draft", status: "Done")
+                try check(vm.actionAuditLog.first?.targetApp == "TextEdit" && vm.actionAuditLog.first?.summary == "Updated a draft"
+                          && !vm.formattedAuditLog().contains("\n"), "Each audit record should fit on one line")
+                let start = Date()
+                for index in 0..<125 {
+                    vm.recordAudit(source: "Local", targetApp: "Notes", summary: "Entry \(index)", status: "Done")
+                }
+                let log = vm.actionAuditLog
+                try check(CloudglideViewModel.maxAuditEntries == 100
+                          && log.map(\.summary) == (25..<125).reversed().map { "Entry \($0)" },
+                          "Audit log must keep the newest 100 entries in reverse insertion order")
+                let ids: Set<UUID> = Set(log.map(\.id))
+                let end = Date()
+                try check(ids.count == log.count && log.allSatisfy {
+                    $0.source == "Local" && $0.targetApp == "Notes" && $0.status == "Done"
+                        && $0.timestamp >= start && $0.timestamp <= end
+                }, "Missing or incorrect audit metadata")
+                let exported = vm.formattedAuditLog()
+                guard let newest = exported.range(of: "Entry 124"), let oldest = exported.range(of: "Entry 25") else {
+                    throw Failure("Audit export omitted retained entries")
+                }
+                try check(newest.lowerBound < oldest.lowerBound && !exported.contains("Entry 24")
+                          && exported.split(separator: "\n").count == log.count
+                          && exported.contains(log[0].timestamp.ISO8601Format())
+                          && exported.contains("Local") && exported.contains("Notes") && exported.contains("Done"),
+                          "Audit export did not preserve order, retention or metadata")
+                vm.clearAuditLog()
+                try check(vm.actionAuditLog.isEmpty && vm.formattedAuditLog() == emptyLog,
+                          "Cleared audit entries were still visible or exportable")
+
+                let samples = [
+                    "sk-" + String(repeating: "a", count: 20),
+                    "ghp_" + String(repeating: "b", count: 20),
+                    "AIza" + String(repeating: "c", count: 30),
+                    "-----BEGIN RSA PRIVATE KEY-----\nsynthetic-key-body\n-----END RSA PRIVATE KEY-----"
+                ]
+                for (index, sample) in samples.enumerated() {
+                    try check(MemoryStore.containsLikelySecret(sample) != nil, "Invalid audit redaction fixture")
+                    // The first token straddles the summary's truncation boundary.
+                    let prefix = index == 0 ? String(repeating: "x", count: 230) : "🔑"
+                    vm.recordAudit(source: "Local", targetApp: "Mail", summary: "\(prefix) \(sample) here", status: "Done")
+                }
+                vm.recordAudit(source: samples[0], targetApp: samples[1], summary: "Test", status: samples[2])
+                let stored = vm.actionAuditLog.flatMap { [$0.source, $0.targetApp, $0.summary, $0.status] }
+                try check(vm.actionAuditLog.count == samples.count + 1
+                          && vm.actionAuditLog.dropFirst().allSatisfy { $0.summary.contains("[redacted sensitive content]") },
+                          "Redaction must retain action records with a safe summary")
+                for text in [stored.joined(separator: "\n"), vm.formattedAuditLog()] {
+                    try check(MemoryStore.containsLikelySecret(text) == nil && !text.contains("synthetic-key-body"),
+                              "Audit contained sensitive data")
+                }
+            }
+            try await withModel { vm in
+                try check(vm.actionAuditLog.isEmpty, "Audit entries persisted across sessions")
+            }
+        }
+        return "Newest 100, timestamps, unique IDs, export, clearing, four secret patterns and session isolation"
+    }
+
+    @MainActor
+    static func testAgentActionAudit() async throws -> String {
+        try await withIsolatedPreferences { _ in
+            try await withModel { vm in
+                let outcomes = [
+                    (true, false, "Opened Notes", "Done"),
+                    (false, false, "Blocked by Observe Only mode.", "Blocked"),
+                    (false, false, "Denied by user", "Denied"),
+                    (false, true, "Stopped", "Cancelled"),
+                    (false, false, "Application unavailable", "Failed")
+                ]
+                for (success, cancelled, detail, expected) in outcomes {
+                    let count = vm.actionAuditLog.count
+                    let action = DesktopAction(kind: .openApp, appName: "Notes", reason: "Open Notes")
+                    vm.handleEngineEvent(.actionStarted(action, screenPoint: nil))
+                    try check(vm.actionAuditLog.count == count, "Unfinished action was logged as complete")
+                    vm.handleEngineEvent(.actionCompleted(ActionOutcome(
+                        actionID: action.id, kind: action.kind, succeeded: success,
+                        detail: detail, durationMs: 2, cancelled: cancelled
+                    )))
+                    let latest = vm.actionAuditLog.first
+                    try check(vm.actionAuditLog.count == count + 1 && latest?.source == "Agent"
+                              && latest?.status == expected && latest?.targetApp == "Notes",
+                              "Incorrect agent audit entry for \(expected)")
+                }
+
+                // The engine reports policy blocks and user denials without starting the action.
+                vm.clearAuditLog()
+                let secret = "ghp_" + String(repeating: "t", count: 30)
+                let blocked = DesktopAction(kind: .click, appName: "Preview", reason: "Click toolbar")
+                vm.handleEngineEvent(.modelDecision(ModelDecision(spokenReply: "", actions: [blocked]), latencyMs: 1))
+                vm.handleEngineEvent(.actionCompleted(ActionOutcome(
+                    actionID: blocked.id, kind: blocked.kind, succeeded: false, detail: "Blocked: \(secret)", durationMs: 0
+                )))
+                try check(vm.actionAuditLog.map(\.status) == ["Blocked"] && vm.actionAuditLog.first?.targetApp == "Preview",
+                          "Missing policy block or lost the planned target")
+                let action = DesktopAction(kind: .typeText, text: secret, reason: "Enter token")
+                let pending = PendingConfirmation(action: action, riskReason: "Confirm \(secret)", targetApp: "Mail")
+                vm.handleEngineEvent(.confirmationRequired(pending))
+                try check(vm.actionAuditLog.count == 1, "Confirmation request must wait for an outcome")
+                vm.handleEngineEvent(.actionCompleted(ActionOutcome(
+                    actionID: action.id, kind: action.kind, succeeded: false, detail: "Denied by user", durationMs: 0
+                )))
+                try check(vm.actionAuditLog.map(\.status) == ["Denied", "Blocked"]
+                          && vm.actionAuditLog.first?.targetApp == "Mail",
+                          "Denial must be logged once and attributed to the confirmation target")
+                try check(vm.actionAuditLog.first?.summary.contains("[redacted sensitive content]") == true,
+                          "Denied sensitive action must retain a redaction marker")
+                vm.handleEngineEvent(.interrupted(reason: "Stopped \(secret)", cancelLatencyMs: 1))
+                try check(vm.actionAuditLog.map(\.status) == ["Cancelled", "Denied", "Blocked"]
+                          && vm.actionAuditLog.first?.source == "Agent", "Missing agent interruption")
+                let approved = DesktopAction(kind: .click, appName: "Stale target", reason: "Click \(secret)")
+                vm.handleEngineEvent(.confirmationRequired(PendingConfirmation(
+                    action: approved, riskReason: "Confirm", targetApp: "Messages"
+                )))
+                vm.handleEngineEvent(.actionStarted(approved, screenPoint: nil))
+                vm.handleEngineEvent(.actionCompleted(ActionOutcome(
+                    actionID: approved.id, kind: approved.kind, succeeded: true, detail: "Clicked", durationMs: 1
+                )))
+                try check(vm.actionAuditLog.first?.targetApp == "Messages"
+                          && vm.actionAuditLog.first?.summary == "[redacted sensitive content]",
+                          "Action start must preserve the confirmed app and redact the reason")
+                vm.handleEngineEvent(.interrupted(reason: "  Manual \n control  ", cancelLatencyMs: 1))
+                try check(vm.actionAuditLog.first?.summary == "Manual control", "Interruption reason lost")
+                try check(vm.actionAuditLog.allSatisfy {
+                    ![$0.source, $0.targetApp, $0.summary, $0.status].joined().contains(secret)
+                } && !vm.formattedAuditLog().contains(secret), "Agent audit exposed sensitive content")
+            }
+        }
+        return "Completion statuses, policy blocks, confirmation target, denial, interruption and privacy"
     }
 
     @MainActor
@@ -452,6 +692,7 @@ enum UIAndMetalOptimizationTests {
                 vm.composerText = "private-draft"
                 vm.customVoiceVocabulary = "private-term"
                 vm.appendActivity(role: "user", text: "private-activity")
+                vm.recordAudit(source: "Local", targetApp: "private-target", summary: "private-audit", status: "Done")
                 let initial = vm.diagnosticsSummary()
                 vm.metrics = await vm.engine.metricsSnapshot()
                 let empty = vm.diagnosticsSummary()
