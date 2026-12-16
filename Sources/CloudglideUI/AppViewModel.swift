@@ -363,6 +363,7 @@ public final class CloudglideViewModel: ObservableObject {
     private let speculation: SpeculationController?
     private var activeProvider: any ModelProvider
     private var eventBridge: BridgeListener?
+    private var eventBridgeID: UUID?
     private var permissionPollTask: Task<Void, Never>?
     private var didBecomeActiveObserver: (any NSObjectProtocol)?
 
@@ -450,13 +451,14 @@ public final class CloudglideViewModel: ObservableObject {
             let bridge = BridgeListener(owner: self)
             self.eventBridge = bridge
 
-            Task {
-                _ = await engine.addListener(bridge)
+            Task { [weak self] in
+                let listenerID = await self?.engine.addListener(bridge)
+                self?.eventBridgeID = listenerID
 
-                await refreshDiagnostics()
-                await refreshMemory()
-                if let resumed = await engine.resumeLastTaskIfAvailable() {
-                    self.activeTaskTitle = resumed.title
+                await self?.refreshDiagnostics()
+                await self?.refreshMemory()
+                if let resumed = await self?.engine.resumeLastTaskIfAvailable() {
+                    self?.activeTaskTitle = resumed.title
                 }
             }
 
@@ -1018,8 +1020,6 @@ public final class CloudglideViewModel: ObservableObject {
     private var micStart: Task<Void, Never>?
     private var consentDismissTask: Task<Void, Never>?
     private var pendingVisionVoiceMs: Double?
-    // Bound to the exact consent request. Resuming it must not repeat a completed local step.
-    private var pendingLocalProgress: String?
     private var pendingConfirmationGeneration: Int?
     private var activeEngineTurnGeneration: Int?
     private var lastOverlayReply: String?
@@ -1116,6 +1116,8 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func shutdown() async {
         modelDownloadTask?.cancel()
+        retiringModelDownloadTask?.cancel()
+        retiringModelDownloadTask = nil
         stopOrPause()
         startupWarmupTask?.cancel()
         startupWarmupTask = nil
@@ -1136,6 +1138,11 @@ public final class CloudglideViewModel: ObservableObject {
         }
         physicalMonitor.stop()
         await engine.stopLiveObservation()
+        if let id = eventBridgeID {
+            await engine.removeListener(id)
+            eventBridgeID = nil
+        }
+        eventBridge = nil
         cancelLogin()
         if await engine.currentState() != .idle { await engine.interrupt(reason: "Cloudglide quit") }
         await activeProvider.shutdown()
@@ -2079,7 +2086,6 @@ public final class CloudglideViewModel: ObservableObject {
         consentNotice = nil
         pendingVisionInstruction = nil
         pendingVisionVoiceMs = nil
-        pendingLocalProgress = nil
     }
 
     private func showConsentNotice(_ text: String, expireAfterSeconds: UInt64 = 15) {
@@ -2185,12 +2191,11 @@ public final class CloudglideViewModel: ObservableObject {
             queuedOrder = typed.isEmpty ? pendingVisionInstruction : typed
             queuedVoiceMs = typed.isEmpty ? pendingVisionVoiceMs : nil
         }
-        let progress = queuedOrder == pendingVisionInstruction ? pendingLocalProgress : nil
         sharing = true
         clearConsentState()
         startLiveVision()
         if let order = queuedOrder, !order.isEmpty {
-            send(order, voiceMs: queuedVoiceMs, fromVoice: fromVoice, resuming: progress)
+            send(order, voiceMs: queuedVoiceMs, fromVoice: fromVoice)
         } else {
             if isExpanded { collapseComposer() }
             state = isListening ? .listening(partialTranscript: "") : .idle
@@ -2334,18 +2339,19 @@ public final class CloudglideViewModel: ObservableObject {
             guard let self, self.generation == token, !Task.isCancelled else { return }
             self.onClickCompleted?()
         }
+        let localSafety = SafetyPolicy(mode: SafetyMode.normalized(safetyModeRaw))
         let reply: String?
         do {
             switch action {
             case .keyboard(let request):
                 state = .acting(label: Self.desktopStatus(request))
                 reply = try await AccessibleDesktop.performIfRecognized(
-                    text, input: inputController, onMove: onMove, onClick: onClick
+                    text, input: inputController, safety: localSafety, onMove: onMove, onClick: onClick
                 )
             case .window(let windowReq):
                 state = .acting(label: Self.windowStatus(windowReq))
                 reply = try await WindowControl.perform(
-                    windowReq, input: inputController, onMove: onMove, onClick: onClick
+                    windowReq, input: inputController, safety: localSafety, onMove: onMove, onClick: onClick
                 )
             case .local(let intent):
                 if intent == .inspectDesktop, !permissions.screenRecording || !permissions.accessibility {
@@ -2392,7 +2398,7 @@ public final class CloudglideViewModel: ObservableObject {
         return true
     }
 
-    private func send(_ text: String, voiceMs: Double? = nil, fromVoice: Bool = false, resuming: String? = nil) {
+    private func send(_ text: String, voiceMs: Double? = nil, fromVoice: Bool = false) {
         let hadPendingConfirmation = pendingConfirmation != nil
         prefersSpanishUI = ConfirmationIntentClassifier.looksSpanish(text)
         confirmationNeedsClarification = false
@@ -2406,204 +2412,79 @@ public final class CloudglideViewModel: ObservableObject {
         let restoringFocus = isExpanded
         if restoringFocus { collapseComposer() }
         state = .thinking(label: "Understanding")
-        turn = Task { [self] in
+        turn = Task { [weak self] in
+            guard let self else { return }
             defer {
-                if token == generation {
-                    turn = nil
-                    activeLocalAction = nil
-                    activeEngineTurnGeneration = nil
-                    finishOneShotVisionIfNeeded()
+                if token == self.generation {
+                    self.turn = nil
+                    self.activeLocalAction = nil
+                    self.activeEngineTurnGeneration = nil
+                    self.finishOneShotVisionIfNeeded()
                 }
             }
-            if await engine.currentState() != .idle { await engine.interrupt(reason: "New instruction") }
+            if await self.engine.currentState() != .idle { await self.engine.interrupt(reason: "New instruction") }
             if restoringFocus { try? await Task.sleep(for: .milliseconds(95)) }
-            guard token == generation, !Task.isCancelled else { return }
+            guard token == self.generation, !Task.isCancelled else { return }
 
-            if !hadPendingConfirmation, let action = fastLocalAction(for: text),
-               await performFastLocalAction(action, text: text, fromVoice: fromVoice, token: token) { return }
-            guard token == generation, !Task.isCancelled else { return }
+            if !hadPendingConfirmation, let action = self.fastLocalAction(for: text),
+               await self.performFastLocalAction(action, text: text, fromVoice: fromVoice, token: token) { return }
+            guard token == self.generation, !Task.isCancelled else { return }
 
-            guard !changingProvider, signingIn == nil else {
-                fail("Finish connecting your model first.")
+            guard !self.changingProvider, self.signingIn == nil else {
+                self.fail("Finish connecting your model first.")
                 return
             }
-            if !sharing && remembersVision && signingIn == nil && permissions.screenRecording && permissions.accessibility {
-                sharing = true
-                startLiveVision()
-                guard token == generation, !Task.isCancelled else { return }
+            if !self.sharing && self.remembersVision && self.signingIn == nil && self.permissions.screenRecording && self.permissions.accessibility {
+                self.sharing = true
+                self.startLiveVision()
+                guard token == self.generation, !Task.isCancelled else { return }
             }
-            guard permissions.screenRecording && permissions.accessibility && sharing else {
-                pendingVisionInstruction = text
-                pendingLocalProgress = resuming
-                pendingVisionVoiceMs = voiceMs
-                needsConsent = true
-                state = isListening ? .listening(partialTranscript: "") : .idle
-                if !fromVoice { composerText = text }
-                let ready = permissions.screenRecording && permissions.accessibility
-                showConsentNotice(ready ? "Screen off" : "Check permissions")
+            guard self.permissions.screenRecording && self.permissions.accessibility && self.sharing else {
+                self.pendingVisionInstruction = text
+                self.pendingVisionVoiceMs = voiceMs
+                self.needsConsent = true
+                self.state = self.isListening ? .listening(partialTranscript: "") : .idle
+                if !fromVoice { self.composerText = text }
+                let ready = self.permissions.screenRecording && self.permissions.accessibility
+                self.showConsentNotice(ready ? "Screen off" : "Check permissions")
                 return
             }
-            appendActivity(role: "user", text: text)
-            await screenService.selectDisplay(Self.pointerDisplayID)
-            guard token == generation, !Task.isCancelled else { return }
-            agentAuditContext.removeAll(keepingCapacity: true)
-            activeEngineTurnGeneration = token
-            let result = await engine.submitInstruction(text, voiceToIntentMs: voiceMs)
-            guard token == generation else { return }
-            activeEngineTurnGeneration = nil
+            self.appendActivity(role: "user", text: text)
+            await self.screenService.selectDisplay(Self.pointerDisplayID)
+            guard token == self.generation, !Task.isCancelled else { return }
+            self.agentAuditContext.removeAll(keepingCapacity: true)
+            self.activeEngineTurnGeneration = token
+            let result = await self.engine.submitInstruction(text, voiceToIntentMs: voiceMs)
+            guard token == self.generation else { return }
+            self.activeEngineTurnGeneration = nil
             if !result.cancelled && !result.succeeded {
                 let reason = result.finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !reason.isEmpty && reason == lastOverlayReply {
+                if !reason.isEmpty && reason == self.lastOverlayReply {
                     // The reply is already shown in the floating on-screen card; do not duplicate it in the island.
-                    holdActivityLabel(nil)
-                    turn = nil
-                    activeLocalAction = nil
-                    activeEngineTurnGeneration = nil
-                    state = isListening ? .listening(partialTranscript: "") : .idle
+                    self.holdActivityLabel(nil)
+                    self.turn = nil
+                    self.activeLocalAction = nil
+                    self.activeEngineTurnGeneration = nil
+                    self.state = self.isListening ? .listening(partialTranscript: "") : .idle
                 } else {
-                    if !fromVoice { composerText = text }
+                    if !fromVoice { self.composerText = text }
                     if reason.contains("Model error") {
-                        fail("Couldn't connect to " + selectedModel + ". Check Settings → Agent.")
+                        self.fail("Couldn't connect to " + self.selectedModel + ". Check Settings → Agent.")
                     } else if reason.contains("Screen capture") {
-                        fail("Screen unavailable. Check Permissions.")
-                    } else { fail(reason) }
+                        self.fail("Screen unavailable. Check Permissions.")
+                    } else { self.fail(reason) }
                 }
             } else {
                 if result.succeeded && !result.cancelled {
                     SoundFeedback.shared.playComplete()
                 }
-                if isListening {
-                    state = .listening(partialTranscript: "")
+                if self.isListening {
+                    self.state = .listening(partialTranscript: "")
                 }
             }
-            metrics = await engine.metricsSnapshot()
-            await refreshMemory()
+            self.metrics = await self.engine.metricsSnapshot()
+            await self.refreshMemory()
         }
-    }
-
-    private func performDirectedDesktop(
-        _ directed: DirectedDesktopRequest,
-        token: Int
-    ) async throws -> DirectedDesktopExecutionOutcome {
-        actor ResolvedApplicationBox {
-            private var stored: InstalledApplicationIndex.Application?
-            func store(_ app: InstalledApplicationIndex.Application) { stored = app }
-            func get() -> InstalledApplicationIndex.Application? { stored }
-        }
-        let resolvedBox = ResolvedApplicationBox()
-
-        let environment = DirectedDesktopEnvironment(
-            isStillActive: { [weak self] in
-                await MainActor.run {
-                    guard let self else { return false }
-                    return self.generation == token && !Task.isCancelled
-                }
-            },
-            resolveApp: { name in
-                guard let application = try await InstalledApplicationIndex.shared.resolve(name) else {
-                    return nil
-                }
-                await resolvedBox.store(application)
-                let displayName = application.url.deletingPathExtension().lastPathComponent
-                return DirectedDesktopResolvedApp(
-                    displayName: displayName,
-                    bundleID: application.bundleID,
-                    bundlePath: application.url.path
-                )
-            },
-            launchApp: { [inputController] resolved in
-                guard let application = await resolvedBox.get() else {
-                    throw InputControlError.appLaunchFailed(resolved.displayName)
-                }
-                return try await inputController.launchSnapshot(application, fallbackName: resolved.displayName)
-            },
-            frontmostApp: {
-                await MainActor.run {
-                    guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-                    return DirectedDesktopRunningApp(
-                        pid: front.processIdentifier,
-                        displayName: front.localizedName ?? "",
-                        bundleID: front.bundleIdentifier ?? "",
-                        isActive: front.isActive,
-                        isTerminated: front.isTerminated
-                    )
-                }
-            },
-            isAccessibilityTrusted: {
-                AXIsProcessTrusted()
-            },
-            onStatusChange: { [weak self] label in
-                await MainActor.run {
-                    guard let self, self.generation == token, !Task.isCancelled else { return }
-                    self.state = .acting(label: label)
-                }
-            },
-            performAction: { [weak self] request, expectedApp in
-                guard let self else { throw CancellationError() }
-                return try await self.performDirectedAccessibleAction(
-                    request,
-                    expectedApp: expectedApp,
-                    token: token
-                )
-            }
-        )
-
-        return try await DirectedDesktopExecutor.execute(
-            directed,
-            environment: environment
-        )
-    }
-
-    private func performDirectedAccessibleAction(
-        _ request: DirectedDesktopRequest,
-        expectedApp: DirectedDesktopRunningApp,
-        token: Int
-    ) async throws -> DirectedDesktopActionAttempt {
-        guard generation == token, !Task.isCancelled else {
-            throw CancellationError()
-        }
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier == expectedApp.pid,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              !front.isTerminated,
-              front.bundleIdentifier == expectedApp.bundleID else {
-            return .notDispatched(emittedVisualPreview: false)
-        }
-
-        @MainActor
-        final class PreviewFlag {
-            var shown = false
-        }
-        let previewFlag = PreviewFlag()
-        let action = request.action
-        let reply = try await AccessibleDesktop.performIfRecognized(
-            request.actionCommand,
-            input: inputController,
-            onMove: { [weak self] point, label in
-                previewFlag.shown = true
-                guard let self, self.generation == token, !Task.isCancelled else { return }
-                switch action {
-                case .point(_, _, false):
-                    self.showTargetRing(at: point, label: label)
-                case .point(_, _, true), .click:
-                    self.onCursorMoveRequested?(point, label, true)
-                default:
-                    break
-                }
-            },
-            onClick: { [weak self] in
-                guard let self, self.generation == token, !Task.isCancelled else { return }
-                self.onClickCompleted?()
-            }
-        )
-
-        guard generation == token, !Task.isCancelled else {
-            throw CancellationError()
-        }
-        if let reply {
-            return .completed(reply)
-        }
-        return .notDispatched(emittedVisualPreview: previewFlag.shown)
     }
 
     private func performLocal(_ intent: LocalIntent, fromVoice: Bool) async throws -> String? {

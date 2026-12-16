@@ -222,8 +222,10 @@ public actor MemoryStore {
 
     private static let secretRegexes: [(NSRegularExpression, String)] = [
         (try! NSRegularExpression(pattern: "sk-[A-Za-z0-9_-]{20,}"), "API key pattern (sk-...)"),
-        (try! NSRegularExpression(pattern: "ghp_[A-Za-z0-9]{20,}"), "GitHub token pattern"),
+        (try! NSRegularExpression(pattern: "(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "GitHub token pattern"),
         (try! NSRegularExpression(pattern: "AIza[0-9A-Za-z_-]{30,}"), "Google API key pattern"),
+        (try! NSRegularExpression(pattern: "\\bAKIA[0-9A-Z]{16}\\b"), "AWS access key pattern"),
+        (try! NSRegularExpression(pattern: "xox[baprs]-[0-9A-Za-z-]{14,}"), "Slack token pattern"),
         (try! NSRegularExpression(pattern: "-----BEGIN [A-Z ]*PRIVATE KEY-----"), "Private key block")
     ]
 
@@ -232,11 +234,13 @@ public actor MemoryStore {
         // Every pattern starts with an ASCII literal. Scan UTF-8 without bridging
         // ordinary messages to NSString, falling back to regexes for noncontiguous storage.
         let possible = text.utf8.withContiguousStorageIfAvailable { bytes in
-            guard bytes.count >= 23, let start = bytes.baseAddress else { return false }
+            guard bytes.count >= 20, let start = bytes.baseAddress else { return false }
             func contains(_ prefix: StaticString) -> Bool {
                 memmem(start, bytes.count, prefix.utf8Start, prefix.utf8CodeUnitCount) != nil
             }
-            return contains("sk-") || contains("ghp_") || contains("AIza") || contains("-----BEGIN ")
+            return contains("sk-") || contains("ghp_") || contains("gho_") || contains("ghs_")
+                || contains("ghu_") || contains("ghr_") || contains("github_pat_")
+                || contains("AIza") || contains("AKIA") || contains("xox") || contains("-----BEGIN ")
         }
         guard possible != false else { return nil }
         let range = NSRange(location: 0, length: text.utf16.count)

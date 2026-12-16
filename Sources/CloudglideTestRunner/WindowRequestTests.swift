@@ -979,6 +979,46 @@ public enum WindowRequestTests {
             try await expectBlock(request, changed, inspected: true) {
                 if case .targetChanged = $0 { true } else { false }
             }
+            // Observe-only safety mode blocks window layout even for an otherwise safe app.
+            do {
+                let observeEnv = MockWindowEnvironment()
+                let observeExec = MockDesktopExecutor()
+                _ = try await WindowControl.perform(
+                    request,
+                    executor: observeExec,
+                    environment: observeEnv,
+                    safety: SafetyPolicy(mode: .observeOnly),
+                    dwellMs: 5,
+                    verificationDelaysMs: [5],
+                    onMove: { _, _ in },
+                    onClick: {}
+                )
+                try check(false, "Expected observe-only mode to block \(request)")
+            } catch WindowControlError.blockedByPolicy {
+                // expected
+            }
+        }
+        // Execution-layer openApp name guard blocks credential managers even without a bundle ID.
+        let controller = MacOSInputController()
+        let dummyDisplay = DisplayDescriptor(
+            displayID: 1, cgBounds: Rect2D(x: 0, y: 0, width: 1440, height: 900), scaleFactor: 2, isPrimary: true
+        )
+        let dummyFrame = ScreenFrame(
+            sequence: 1, monotonicMs: 0, display: dummyDisplay, imageWidth: 1440, imageHeight: 900,
+            jpegData: Data(), perceptualHash: 0, frontmostApp: "Finder"
+        )
+        let dummyMapper = CoordinateMapper(primaryDisplayHeight: 900)
+        for appName in ["Bitwarden", "Authy", "1Password", "Keychain Access"] {
+            do {
+                _ = try await controller.execute(
+                    action: DesktopAction(kind: .openApp, appName: appName),
+                    frame: dummyFrame,
+                    mapper: dummyMapper
+                )
+                try check(false, "Expected openApp \(appName) to be blocked at execution layer")
+            } catch InputControlError.blockedBySafetyPolicy {
+                // expected
+            }
         }
     }
 

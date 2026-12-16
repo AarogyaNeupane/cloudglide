@@ -504,6 +504,7 @@ public actor MacOSInputController: DesktopToolExecutor {
 
         do {
             guard try await waitForWindowOnScreen(source, at: start) else { throw DragPickupError.sourceNotVisible }
+            try await guardLiveExecutionTarget(requiresKeyboard: false)
             let steps = DragGesturePlanner.plan(from: Point2D(x: start.x, y: start.y), to: Point2D(x: target.x, y: target.y), bounds: bounds)
             try await performDragGesture(steps, checkpoint: { phase in
                 switch phase {
@@ -974,6 +975,11 @@ public actor MacOSInputController: DesktopToolExecutor {
     }
 
     private func openApplication(named name: String) async throws {
+        let probe = DesktopAction(kind: .openApp, appName: name)
+        let assessment = SafetyPolicy().assess(action: probe, targetApp: name, bundleID: "")
+        if assessment.tier == .forbidden {
+            throw InputControlError.blockedBySafetyPolicy(assessment.reason)
+        }
         if let app = try await InstalledApplicationIndex.shared.resolveFlexible(name) {
             _ = try await launchVerifiedApplication(app)
             return

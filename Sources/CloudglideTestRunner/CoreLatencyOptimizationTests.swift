@@ -328,7 +328,11 @@ extension CoreLatencyOptimizationTests {
         let secrets = [
             ("sk-" + String(repeating: "a", count: 20), "API key pattern (sk-...)"),
             ("ghp_" + String(repeating: "b", count: 20), "GitHub token pattern"),
+            ("github_pat_" + String(repeating: "d", count: 22), "GitHub token pattern"),
+            ("gho_" + String(repeating: "e", count: 20), "GitHub token pattern"),
             ("AIza" + String(repeating: "c", count: 30), "Google API key pattern"),
+            ("AKIAIOSFODNN7EXAMPLE", "AWS access key pattern"),
+            ("xoxb-1234567890-abcdef123456", "Slack token pattern"),
             ("-----BEGIN RSA PRIVATE KEY-----", "Private key block")
         ]
         for (sample, label) in secrets {

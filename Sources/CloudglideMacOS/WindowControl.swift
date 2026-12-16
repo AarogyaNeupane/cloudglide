@@ -187,6 +187,7 @@ public enum WindowControl {
     public static func perform(
         _ request: WindowRequest,
         input: MacOSInputController,
+        safety: SafetyPolicy = SafetyPolicy(),
         onMove: @escaping @MainActor @Sendable (Point2D, String) -> Void,
         onClick: @escaping @MainActor @Sendable () -> Void
     ) async throws -> String? {
@@ -194,7 +195,7 @@ public enum WindowControl {
             request,
             executor: input,
             environment: LiveWindowControlEnvironment(),
-            safety: SafetyPolicy(),
+            safety: safety,
             dwellMs: defaultDwellBeforeClickMs,
             verificationDelaysMs: defaultVerificationDelaysMs,
             onMove: onMove,
@@ -501,6 +502,10 @@ public enum WindowControl {
         environment: any WindowControlEnvironment,
         safety: SafetyPolicy
     ) throws {
+        if safety.mode == .observeOnly {
+            throw WindowControlError.blockedByPolicy("Observe-only mode is active; window control is disabled.")
+        }
+
         if app.pid == environment.selfPID {
             throw WindowControlError.blockedByPolicy("Cannot control Cloudglide's own window.")
         }

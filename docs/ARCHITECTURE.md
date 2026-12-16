@@ -136,7 +136,7 @@ Changing modes immediately cancels any in-flight local action excluded by the ne
 
 Settings → General → Action Audit Log shows the newest 100 in-session outcomes (newest first) across both `Local` and `Agent` sources. Each entry records timestamp, source pill, target app, concise summary, and status (`Done`, `Blocked`, `Denied`, `Cancelled`, or `Failed`). A pre-dispatch local handoff to the agent does not record a false block. `CloudglideViewModel` correlates proposed, confirmed, and started agent actions by ID so policy blocks, user denials, and interruptions attribute the right target app without duplicate entries.
 
-Audit summaries never copy `action.text`, and all fields (`source`, `targetApp`, `summary`, `status`, action reasons, and outcomes) pass through `MemoryStore.containsLikelySecret` before truncation so recognized API keys, GitHub tokens, and private key blocks are replaced with `[redacted sensitive content]`. `Copy Log` exports timestamped lines to the clipboard, `Clear` resets the in-memory log, and Diagnostics exports never include audit entries.
+Audit summaries never copy `action.text`, and all fields (`source`, `targetApp`, `summary`, `status`, action reasons, and outcomes) pass through `MemoryStore.containsLikelySecret` before truncation so recognized API keys (`sk-`), GitHub tokens (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`), Google API keys (`AIza`), AWS access keys (`AKIA`), Slack tokens (`xox*`), and private key blocks are replaced with `[redacted sensitive content]`. `Copy Log` exports timestamped lines to the clipboard, `Clear` resets the in-memory log, and Diagnostics exports never include audit entries.
 
 ### Voice capture and recognition
 

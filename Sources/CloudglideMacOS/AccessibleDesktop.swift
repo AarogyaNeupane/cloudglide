@@ -33,6 +33,7 @@ public enum AccessibleDesktop {
     public static func performIfRecognized(
         _ text: String,
         input: MacOSInputController,
+        safety: SafetyPolicy = SafetyPolicy(),
         onMove: @escaping @MainActor @Sendable (Point2D, String) -> Void,
         onClick: @escaping @MainActor @Sendable () -> Void
     ) async throws -> String? {
@@ -40,6 +41,14 @@ public enum AccessibleDesktop {
 
         guard AXIsProcessTrusted() else { return nil }
         guard let request = DesktopRequest.parse(text) else { return nil }
+        if safety.mode == .observeOnly {
+            switch request {
+            case .click, .typeText, .shortcut, .findInPage:
+                return nil
+            case .point, .scroll:
+                break
+            }
+        }
         guard let app = captureFrontmostApp() else { return nil }
 
         // Never operate on Cloudglide itself or on credential/security prompts.
@@ -48,7 +57,6 @@ public enum AccessibleDesktop {
             return nil
         }
 
-        let safety = SafetyPolicy()
         if DesktopRequest.isRestrictedSecurityApp(appName: app.appName, bundleID: app.bundleID) {
             return nil
         }
