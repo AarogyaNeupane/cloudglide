@@ -353,10 +353,14 @@ public final class FloatingIslandWindowController {
         let nearTop = (screenFrame.maxY - pillTopY) < Self.topEdgeFlipThreshold
         let anchorTop = pillMidY > screenFrame.midY
         // At a side rail, expand the wider transcript inwards without moving the launcher.
-        let clearance = Self.edgePadding + FloatingIslandView.voicePreviewWidth / 2
-        let center = collapsed.x + Self.panelWidth / 2
-        let offset = min(screenFrame.maxX - clearance, max(screenFrame.minX + clearance, center)) - center
-        if vm.voicePreviewOffset != offset { vm.voicePreviewOffset = offset }
+        if !vm.isDraggingIsland || vm.isListening || vm.isPushToTalkActive {
+            let clearance = Self.edgePadding + FloatingIslandView.voicePreviewWidth / 2
+            let center = collapsed.x + Self.panelWidth / 2
+            let offset = min(screenFrame.maxX - clearance, max(screenFrame.minX + clearance, center)) - center
+            if abs(vm.voicePreviewOffset - offset) > 0.5 || (offset == 0 && vm.voicePreviewOffset != 0) {
+                vm.voicePreviewOffset = offset
+            }
+        }
         if vm.islandNearTopEdge != nearTop {
             vm.islandNearTopEdge = nearTop
         }
@@ -366,11 +370,9 @@ public final class FloatingIslandWindowController {
     }
 
     private func handleNativeDragEnded() {
-        defer {
-            wasSnappedCenterDuringDrag = false
-            vm.isDraggingIsland = false
-            vm.isSnappedToCenter = false
-        }
+        wasSnappedCenterDuringDrag = false
+        vm.isDraggingIsland = false
+        vm.isSnappedToCenter = false
         let screenFrame = currentPanelScreenVisibleFrame()
         let origin = panel.frame.origin
         let centerX = screenFrame.midX - Self.panelWidth / 2
@@ -401,6 +403,11 @@ public final class FloatingIslandWindowController {
             UserDefaults.standard.set(Double(yRatio), forKey: "islandCustomYRatio")
             updateNearTopEdge(panelOrigin: clamped, in: screenFrame, expanded: false)
             return
+        }
+
+        defer {
+            // Always synchronize edge orientation & voice preview offset (including after Escape cancel).
+            updateNearTopEdge(panelOrigin: origin, in: screenFrame, expanded: false)
         }
 
         if abs(origin.x - centerX) <= 4 && abs(origin.y - bottomRailY) <= 4 {
@@ -1100,6 +1107,7 @@ private final class AgentCursorView: NSView {
     private var scale: CGFloat = 1
     private var flipX: CGFloat = 1
     private var flipY: CGFloat = 1
+    private var needsCursorRedraw = true
 
     init() {
         super.init(frame: CGRect(x: 0, y: 0, width: 72, height: 72))
@@ -1109,18 +1117,29 @@ private final class AgentCursorView: NSView {
     required init?(coder: NSCoder) { nil }
 
     func orient(toward target: CGPoint, in bounds: CGRect) {
-        flipX = target.x > bounds.maxX - 24 ? -1 : 1
-        flipY = target.y < bounds.minY + 26 ? -1 : 1
+        let nextFlipX: CGFloat = target.x > bounds.maxX - 24 ? -1 : 1
+        let nextFlipY: CGFloat = target.y < bounds.minY + 26 ? -1 : 1
+        if flipX != nextFlipX || flipY != nextFlipY {
+            flipX = nextFlipX
+            flipY = nextFlipY
+            needsCursorRedraw = true
+        }
     }
 
     func update(tip: CGPoint, lean: CGFloat = 0, scale: CGFloat = 1) {
-        setFrameOrigin(CGPoint(x: tip.x - bounds.midX, y: tip.y - bounds.midY))
-        self.lean = lean
-        self.scale = scale
-        needsDisplay = true
+        let nextOrigin = CGPoint(x: tip.x - bounds.midX, y: tip.y - bounds.midY)
+        if frame.origin != nextOrigin {
+            setFrameOrigin(nextOrigin)
+        }
+        if needsCursorRedraw || abs(self.lean - lean) > 0.001 || abs(self.scale - scale) > 0.001 {
+            self.lean = lean
+            self.scale = scale
+            needsDisplay = true
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        needsCursorRedraw = false
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         ctx.saveGState()

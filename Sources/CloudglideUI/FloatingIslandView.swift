@@ -62,14 +62,39 @@ public struct FloatingIslandView: View {
         !vm.isExpanded && compactConfirmation == nil && reply == nil && compactConsent == nil
     }
 
+    private struct DockAnimationKey: Equatable {
+        let launcher: Bool
+        let width: CGFloat
+        let height: CGFloat
+        let selectedTab: CloudglideTab
+        let active: Bool
+        let working: Bool
+        let isPushToTalkActive: Bool
+        let sharing: Bool
+        let compactConfirmationID: String?
+        let compactConsent: String?
+    }
+
+    private static let settingsTabs: [CloudglideTab] = [.models, .general, .access, .memory]
+    private static let appVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    private static let pearl = LinearGradient(
+        colors: [.white, Color(red: 0.78, green: 0.92, blue: 1),
+                 Color(red: 0.87, green: 0.98, blue: 0.95), .white],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
     private var launcher: Bool { simpleDock && !active && !vm.sharing }
     private var hovering: Bool { launcher && vm.hovered && !vm.isDraggingIsland }
     private var working: Bool { simpleDock && busy }
+    private var trimmedPartialTranscript: String {
+        vm.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private var showPTTOrTranscript: Bool {
-        vm.isPushToTalkActive || (vm.isListening && !vm.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        vm.isPushToTalkActive || (vm.isListening && !trimmedPartialTranscript.isEmpty)
     }
     private var voiceCue: String {
-        let transcript = vm.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let transcript = trimmedPartialTranscript
         return transcript.isEmpty ? "Hold \(vm.voiceShortcut ?? "⌃Space") · Release to send" : transcript
     }
 
@@ -95,11 +120,7 @@ public struct FloatingIslandView: View {
         vm.isExpanded && vm.showingWelcome && vm.onboardingStep == .voice
     }
 
-    private var pearl: LinearGradient {
-        LinearGradient(colors: [.white, Color(red: 0.78, green: 0.92, blue: 1),
-                                Color(red: 0.87, green: 0.98, blue: 0.95), .white],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
-    }
+    private var pearl: LinearGradient { Self.pearl }
 
     private var label: String {
         if let compactConsent { return compactConsent }
@@ -153,7 +174,8 @@ public struct FloatingIslandView: View {
 
     private func dock(panelHeight: CGFloat) -> some View {
         let nearTop = vm.islandNearTopEdge
-        let liftMark = working || showPTTOrTranscript
+        let showVoicePreview = showPTTOrTranscript
+        let liftMark = working || showVoicePreview
         let expandedAnchor: Alignment = vm.islandExpandedAnchorTop ? .top : .bottom
         let anchor: Alignment = (vm.isExpanded || panelHeight > 216) ? expandedAnchor : (nearTop ? .top : .bottom)
         // Keep the 44 pt active dock centered on the 40 pt launcher.
@@ -161,6 +183,18 @@ public struct FloatingIslandView: View {
         let inset: CGFloat = vm.isExpanded || panelHeight > 216 ? 6 : (nearTop ? 90 : 86)
         let animation: Animation? = reduceMotion ? nil : .smooth(duration: 0.32)
         let snapped = vm.isDraggingIsland && vm.isSnappedToCenter
+        let dockAnimationKey = DockAnimationKey(
+            launcher: launcher,
+            width: width,
+            height: height,
+            selectedTab: vm.selectedTab,
+            active: active,
+            working: working,
+            isPushToTalkActive: vm.isPushToTalkActive,
+            sharing: vm.sharing,
+            compactConfirmationID: compactConfirmation?.id,
+            compactConsent: compactConsent
+        )
         return ZStack(alignment: anchor) {
             Group {
                 if vm.isExpanded {
@@ -203,17 +237,8 @@ public struct FloatingIslandView: View {
                 }
             }
         }
-        .offset(x: simpleDock && !working && showPTTOrTranscript ? vm.voicePreviewOffset : 0)
-        .animation(animation, value: launcher)
-        .animation(animation, value: width)
-        .animation(animation, value: height)
-        .animation(animation, value: vm.selectedTab)
-        .animation(animation, value: active)
-        .animation(animation, value: working)
-        .animation(animation, value: vm.isPushToTalkActive)
-        .animation(animation, value: vm.sharing)
-        .animation(animation, value: compactConfirmation?.id)
-        .animation(animation, value: compactConsent)
+        .offset(x: simpleDock && !working && showVoicePreview ? vm.voicePreviewOffset : 0)
+        .animation(animation, value: dockAnimationKey)
         .frame(minWidth: 240, minHeight: 50, alignment: anchor)
         .overlay(alignment: nearTop ? .bottomLeading : .topLeading) {
             if launcher && (hovering || (voiceOver && !vm.isDraggingIsland)) {
@@ -542,7 +567,7 @@ public struct FloatingIslandView: View {
         HStack(spacing: 10) {
             icon("chevron.left", "Back to composer") { vm.openComposer() }
             Picker("Settings", selection: Binding(get: { vm.selectedTab }, set: { vm.openSettings(tab: $0) })) {
-                ForEach([CloudglideTab.models, .general, .access, .memory]) { tab in
+                ForEach(Self.settingsTabs) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
@@ -609,7 +634,7 @@ public struct FloatingIslandView: View {
             .help("Keep Cloudglide in the menu bar and remove its icon from the Dock.")
             Divider()
             HStack {
-                Text("Cloudglide " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
+                Text("Cloudglide " + Self.appVersion)
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button { vm.onCheckForUpdates?() } label: {

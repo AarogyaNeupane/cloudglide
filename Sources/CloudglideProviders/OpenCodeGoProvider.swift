@@ -21,7 +21,7 @@ public final class OpenCodeGoProvider: ModelProvider, Sendable {
         // Only migrate retired choices, never silently replace an arbitrary model.
         self.model = ["kimi-k2.6", "kimi-k2.7-code"].contains(model) ? Self.defaultModel : model
         self.key = key
-        self.transport = transport ?? Self.send
+        self.transport = transport ?? DirectAPIHTTP.send
     }
 
     public var capabilities: ProviderCapabilities {
@@ -92,8 +92,7 @@ public final class OpenCodeGoProvider: ModelProvider, Sendable {
     private func request(_ path: String) throws -> URLRequest {
         guard let key, !key.isEmpty, key.utf8.allSatisfy({ (33...126).contains($0) }) else { throw Failure.key }
         var req = URLRequest(url: Self.base.appendingPathComponent(path), timeoutInterval: 12)
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-        req.setValue("Cloudglide/\(version) (macOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue(DirectAPIHTTP.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         return req
@@ -102,7 +101,11 @@ public final class OpenCodeGoProvider: ModelProvider, Sendable {
     private func perform(_ req: URLRequest) async throws -> Data {
         let result: (Data, Int)
         do { result = try await transport(req) }
-        catch {
+        catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch {
             try Task.checkCancellation()
             throw Failure.unavailable
         }
@@ -115,26 +118,5 @@ public final class OpenCodeGoProvider: ModelProvider, Sendable {
         case 500...599: throw Failure.unavailable
         default: throw Failure.request
         }
-    }
-
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-    }()
-
-    private static func send(_ request: URLRequest) async throws -> (Data, Int) {
-        let (data, response) = try await session.data(for: request)
-        return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
 }

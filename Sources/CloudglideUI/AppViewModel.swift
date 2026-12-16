@@ -122,7 +122,13 @@ public final class CloudglideViewModel: ObservableObject {
     private var enteredViaPushToTalk = false
     @Published public var partialTranscript: String = ""
     @Published public var composerText: String = ""
-    @Published public var hovered = false
+    @Published public var hovered = false {
+        didSet {
+            if hovered && !oldValue && !isDraggingIsland {
+                prearmVoiceCapture(bypassCooldown: false)
+            }
+        }
+    }
     @Published public var islandPosition: IslandPositionPreset = {
         if let raw = UserDefaults.standard.string(forKey: "islandPositionPreset"),
            let preset = IslandPositionPreset(rawValue: raw) {
@@ -211,6 +217,14 @@ public final class CloudglideViewModel: ObservableObject {
 
     private var toastDismissTask: Task<Void, Never>?
 
+    package static let hoverPrearmCooldownSeconds: TimeInterval = 2.0
+    private var startupWarmupTask: Task<Void, Never>?
+    private var voicePrearmTask: Task<Void, Never>?
+    private var voicePrearmToken: UUID?
+    private var lastVoicePrearmUptime: TimeInterval = -.infinity
+    package private(set) var voicePrearmScheduledCount: Int = 0
+    package var voicePrearmHandlerForTesting: (@Sendable () async -> Void)?
+
     private let sttProvider: CohereSTTProvider
     /// Prepares likely targets while the user speaks. Nil when `speculativePrewarm` is turned off.
     private let speculation: SpeculationController?
@@ -253,8 +267,10 @@ public final class CloudglideViewModel: ObservableObject {
             SoundFeedback.shared.prewarm()
             Task(priority: .utility) { await InstalledApplicationIndex.shared.warmUp() }
             Task(priority: .utility) { await initialProvider.warmUp() }
-            Task {
+            startupWarmupTask = Task(priority: .utility) { [sttProvider] in
+                guard !Task.isCancelled else { return }
                 guard (try? await sttProvider.prepare()) != nil else { return }
+                guard !Task.isCancelled else { return }
                 _ = try? await sttProvider.transcribe(samples: Array(repeating: 0, count: 16000), languageHint: nil)
             }
             let bridge = BridgeListener(owner: self)
@@ -620,6 +636,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func selectVoiceModel(_ model: LocalVoiceModelOption) {
+        cancelVoicePrearm(resetCooldown: true)
         selectedVoiceModelID = model.id
         UserDefaults.standard.set(model.id, forKey: "selectedVoiceModelID")
         refreshVoiceModels()
@@ -649,6 +666,7 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func downloadVoiceModel(_ model: LocalVoiceModelOption) {
         guard modelDownloadTask == nil else { return }
+        cancelVoicePrearm(resetCooldown: true)
         selectedVoiceModelID = model.id
         UserDefaults.standard.set(model.id, forKey: "selectedVoiceModelID")
         downloadingVoiceModelID = model.id
@@ -924,6 +942,9 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func shutdown() async {
+        startupWarmupTask?.cancel()
+        startupWarmupTask = nil
+        cancelVoicePrearm(resetCooldown: false)
         permissionPollTask?.cancel()
         permissionPollTask = nil
         activityLabelTask?.cancel()
@@ -1007,7 +1028,57 @@ public final class CloudglideViewModel: ObservableObject {
         Task { await speculation.cancel(utterance: id) }
     }
 
+    /// Re-warms the local Metal STT runtime asynchronously at `.utility` priority if it was
+    /// unloaded during idle memory pressure, so weights are hot before speech ends.
+    public func prearmVoiceCapture() {
+        prearmVoiceCapture(bypassCooldown: true)
+    }
+
+    private func prearmVoiceCapture(bypassCooldown: Bool) {
+        guard voicePrearmTask == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !bypassCooldown && (now - lastVoicePrearmUptime) < Self.hoverPrearmCooldownSeconds {
+            return
+        }
+        lastVoicePrearmUptime = now
+        voicePrearmScheduledCount &+= 1
+        let token = UUID()
+        voicePrearmToken = token
+        let testHandler = voicePrearmHandlerForTesting
+        voicePrearmTask = Task(priority: .utility) { [weak self, sttProvider] in
+            defer {
+                if let self, self.voicePrearmToken == token {
+                    self.voicePrearmTask = nil
+                    self.voicePrearmToken = nil
+                }
+            }
+            if let testHandler {
+                await testHandler()
+                return
+            }
+            guard !Task.isCancelled else { return }
+            guard await sttProvider.isAvailable() else { return }
+            guard !Task.isCancelled else { return }
+            if !(await sttProvider.isModelLoaded()) {
+                _ = try? await sttProvider.prepare()
+            }
+        }
+    }
+
+    private func cancelVoicePrearm(resetCooldown: Bool) {
+        voicePrearmTask?.cancel()
+        voicePrearmTask = nil
+        voicePrearmToken = nil
+        if resetCooldown {
+            lastVoicePrearmUptime = -.infinity
+        }
+    }
+
     private func startEndpointCandidate(_ samples: [Float]) {
+        // Abort any obsolete partial preview immediately so the Metal STT queue
+        // prioritizes the full endpoint candidate instead of finishing an older clip.
+        partialJob?.cancel()
+        partialJob = nil
         discardEndpointCandidate()
         endpointCandidateToken &+= 1
         let token = endpointCandidateToken
@@ -1019,6 +1090,12 @@ public final class CloudglideViewModel: ObservableObject {
             guard let text = await job.value?.text, !text.isEmpty,
                   let self, self.endpointCandidate?.token == token else { return }
             self.observeSpeculative(text)
+            if self.decodeTask == nil {
+                if self.partialTranscript != text { self.partialTranscript = text }
+                if self.pendingConfirmation == nil, self.state != .listening(partialTranscript: text) {
+                    self.state = .listening(partialTranscript: text)
+                }
+            }
         }
     }
 
@@ -1042,6 +1119,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     public func startLive() {
+        prearmVoiceCapture()
         refreshAccess()
         guard permissions.screenRecording, permissions.accessibility else { return }
         clearConsentState()
@@ -1110,8 +1188,11 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func beginPushToTalk() {
         guard !isPushToTalkActive else { return }
+        prearmVoiceCapture()
         refreshSTTVocabularyHints()
         if isListening {
+            heldSpeech = nil
+            holdExceededLimit = false
             isPushToTalkActive = true
             enteredViaPushToTalk = false
             try? audioCapture.beginPushToTalk(callbacks: makeAudioCallbacks())
@@ -1128,6 +1209,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     private func startVoiceSession(forPushToTalk: Bool) {
+        prearmVoiceCapture()
         refreshAccess()
         clearConsentState()
         cancelWork()
@@ -1309,7 +1391,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     private func preview(_ samples: [Float]) {
-        guard partialJob == nil else { return }
+        guard partialJob == nil, endpointCandidate == nil, decodeTask == nil else { return }
         let id = speechID
         partialJob = Task {
             let partial = try? await sttProvider.transcribe(samples: samples, languageHint: nil)
@@ -1317,8 +1399,8 @@ public final class CloudglideViewModel: ObservableObject {
             partialJob = nil
             if let text = partial?.text, !text.isEmpty {
                 observeSpeculative(text)
-                partialTranscript = text
-                if pendingConfirmation == nil {
+                if partialTranscript != text { partialTranscript = text }
+                if pendingConfirmation == nil, state != .listening(partialTranscript: text) {
                     state = .listening(partialTranscript: text)
                 }
             }
@@ -1405,6 +1487,7 @@ public final class CloudglideViewModel: ObservableObject {
                 } onCancel: {
                     candidateJob?.cancel()
                 }
+                try Task.checkCancellation()
                 let result: STTResult
                 if let early {
                     result = early
@@ -1414,7 +1497,7 @@ public final class CloudglideViewModel: ObservableObject {
                 guard !Task.isCancelled, currentSpeechID == self.speechID, self.generation == token else { return }
                 let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.finalizeSpeculation(text)
-                self.partialTranscript = ""
+                if !self.partialTranscript.isEmpty { self.partialTranscript = "" }
                 guard text.contains(where: { $0.isLetter || $0.isNumber }) else {
                     if self.pendingConfirmation == nil {
                         self.state = self.isListening ? .listening(partialTranscript: "") : .idle

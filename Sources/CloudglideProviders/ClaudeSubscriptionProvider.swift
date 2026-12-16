@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import Dispatch
+import Darwin
 import os
 import CloudglideCore
 
@@ -7,14 +8,32 @@ private final class ClaudeProcessHandle: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
     private var process: Process?
     private var stdinHandle: FileHandle?
-    private var stdoutSource: DispatchSourceRead?
+    private var stdoutReadSource: DispatchSourceRead?
 
-    func attach(process: Process, stdin: FileHandle, readSource: DispatchSourceRead) {
+    func attach(process: Process, stdin: FileHandle, stdout: FileHandle) -> AsyncStream<Data> {
+        // Dispatch serializes events from this source. A single consumer preserves their order
+        // across the actor boundary, including the last bytes before EOF.
+        let (chunks, output) = AsyncStream<Data>.makeStream()
+        let source = DispatchSource.makeReadSource(fileDescriptor: stdout.fileDescriptor, queue: .global(qos: .userInitiated))
+        source.setEventHandler { [weak source] in
+            let chunk = stdout.availableData
+            if chunk.isEmpty {
+                source?.cancel()
+            } else {
+                output.yield(chunk)
+            }
+        }
+        source.setCancelHandler {
+            try? stdout.close()
+            output.finish()
+        }
         lock.withLock {
             self.process = process
             self.stdinHandle = stdin
-            self.stdoutSource = readSource
+            self.stdoutReadSource = source
         }
+        source.resume()
+        return chunks
     }
 
     var isRunning: Bool {
@@ -29,9 +48,9 @@ private final class ClaudeProcessHandle: @unchecked Sendable {
 
     func tearDown() {
         let (proc, src, stdin) = lock.withLock {
-            let r = (process, stdoutSource, stdinHandle)
+            let r = (process, stdoutReadSource, stdinHandle)
             process = nil
-            stdoutSource = nil
+            stdoutReadSource = nil
             stdinHandle = nil
             return r
         }
@@ -39,6 +58,9 @@ private final class ClaudeProcessHandle: @unchecked Sendable {
         try? stdin?.close()
         if let proc, proc.isRunning {
             proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(300)) {
+                if proc.isRunning { _ = Darwin.kill(proc.processIdentifier, SIGKILL) }
+            }
         }
     }
 
@@ -60,7 +82,8 @@ public actor ClaudePersistentSession {
     private let model: String
     private let overrideArguments: [String]?
     private let handle = ClaudeProcessHandle()
-    private var stdoutBuffer = Data()
+    private var stdoutFramer = JSONLLineFramer()
+    private var processGeneration = 0
     private var turnsOnCurrentProcess = 0
     private let maxTurnsPerProcess = 14
     private var turnGeneration: UInt64 = 0
@@ -88,11 +111,13 @@ public actor ClaudePersistentSession {
     }
 
     public func shutdown() {
+        processGeneration &+= 1
         failActive(ProviderError.cancelled)
         handle.tearDown()
-        stdoutBuffer = Data()
+        stdoutFramer.reset()
         turnsOnCurrentProcess = 0
         completedEarlyResult = nil
+        activeOnDelta = nil
     }
 
     public func sendTurn(
@@ -111,23 +136,31 @@ public actor ClaudePersistentSession {
         let gen = turnGeneration
         completedEarlyResult = nil
         activeOnDelta = onDelta
-        defer { activeOnDelta = nil }
+        defer {
+            if turnGeneration == gen {
+                activeOnDelta = nil
+            }
+        }
+
+        var contentBlocks: [[String: Any]] = [
+            ["type": "text", "text": userText]
+        ]
+        if !imageBase64.isEmpty {
+            contentBlocks.append([
+                "type": "image",
+                "source": [
+                    "type": "base64",
+                    "media_type": "image/jpeg",
+                    "data": imageBase64
+                ]
+            ])
+        }
 
         let payload: [String: Any] = [
             "type": "user",
             "message": [
                 "role": "user",
-                "content": [
-                    ["type": "text", "text": userText],
-                    [
-                        "type": "image",
-                        "source": [
-                            "type": "base64",
-                            "media_type": "image/jpeg",
-                            "data": imageBase64
-                        ]
-                    ]
-                ]
+                "content": contentBlocks
             ]
         ]
 
@@ -157,7 +190,7 @@ public actor ClaudePersistentSession {
         } onCancel: {
             Task { [weak self] in
                 // Interrupt immediately so no late turn result leaks into the next turn
-                await self?.cancelActiveTurn()
+                await self?.cancelActiveTurn(generation: gen)
             }
         }
 
@@ -165,12 +198,15 @@ public actor ClaudePersistentSession {
         return result
     }
 
-    private func cancelActiveTurn() {
+    private func cancelActiveTurn(generation: UInt64) {
+        guard generation == turnGeneration else { return }
+        processGeneration &+= 1
         let cont = activeContinuation
         activeContinuation = nil
         completedEarlyResult = nil
+        activeOnDelta = nil
         handle.tearDown()
-        stdoutBuffer = Data()
+        stdoutFramer.reset()
         turnsOnCurrentProcess = 0
         cont?.resume(throwing: CancellationError())
     }
@@ -209,79 +245,76 @@ public actor ClaudePersistentSession {
 
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        proc.standardError = FileHandle.nullDevice
 
         try Task.checkCancellation()
         try CancellableProcess.prepareInput(inPipe)
         try proc.run()
-        self.stdoutBuffer = Data()
-        self.turnsOnCurrentProcess = 0
+        processGeneration &+= 1
+        let generation = processGeneration
+        stdoutFramer.reset()
+        turnsOnCurrentProcess = 0
 
-        errPipe.fileHandleForReading.readabilityHandler = { h in
-            _ = h.availableData
-        }
-
-        let outFD = outPipe.fileHandleForReading.fileDescriptor
-        let source = DispatchSource.makeReadSource(fileDescriptor: outFD, queue: DispatchQueue.global(qos: .userInitiated))
-        source.setEventHandler { [weak self] in
-            let chunk = outPipe.fileHandleForReading.availableData
-            Task { [weak self] in
-                await self?.handleStdoutChunk(chunk)
+        let chunks = handle.attach(
+            process: proc,
+            stdin: inPipe.fileHandleForWriting,
+            stdout: outPipe.fileHandleForReading
+        )
+        Task { [weak self] in
+            for await chunk in chunks {
+                await self?.handleStdoutChunk(chunk, generation: generation)
             }
+            await self?.handleStdoutChunk(Data(), generation: generation)
         }
-        source.setCancelHandler {
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
-        }
-        handle.attach(process: proc, stdin: inPipe.fileHandleForWriting, readSource: source)
-        source.resume()
     }
 
-    private func handleStdoutChunk(_ chunk: Data) {
+    private func handleStdoutChunk(_ chunk: Data, generation: Int) {
+        guard generation == processGeneration else { return }
         if chunk.isEmpty {
+            if let trailing = stdoutFramer.finish() { dispatchJSONLine(trailing) }
             failActive(ProviderError.processFailed(-1, "Claude persistent session disconnected"))
             handle.tearDown()
             return
         }
-        stdoutBuffer.append(chunk)
-        while let nl = stdoutBuffer.firstIndex(of: 0x0A) {
-            let line = stdoutBuffer.subdata(in: stdoutBuffer.startIndex..<nl)
-            stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...nl)
-            guard !line.isEmpty,
-                  let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let type = obj["type"] as? String else { continue }
-            if type == "stream_event",
-               let event = obj["event"] as? [String: Any],
-               (event["type"] as? String) == "content_block_delta",
-               let delta = event["delta"] as? [String: Any],
-               (delta["type"] as? String) == "text_delta",
-               let text = delta["text"] as? String, !text.isEmpty {
-                activeOnDelta?(text)
-                continue
-            }
-            if type == "result" {
-                if (obj["is_error"] as? Bool) == true {
-                    let err = (obj["result"] as? String) ?? "Claude stream-json error"
-                    finishActive(.failure(ProviderError.processFailed(1, err)))
+        for line in stdoutFramer.append(chunk) {
+            dispatchJSONLine(line)
+        }
+    }
+
+    private func dispatchJSONLine(_ line: Data) {
+        guard !line.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let type = obj["type"] as? String else { return }
+        if type == "stream_event",
+           let event = obj["event"] as? [String: Any],
+           (event["type"] as? String) == "content_block_delta",
+           let delta = event["delta"] as? [String: Any],
+           (delta["type"] as? String) == "text_delta",
+           let text = delta["text"] as? String, !text.isEmpty {
+            activeOnDelta?(text)
+            return
+        }
+        if type == "result" {
+            if (obj["is_error"] as? Bool) == true {
+                let err = (obj["result"] as? String) ?? "Claude stream-json error"
+                finishActive(.failure(ProviderError.processFailed(1, err)))
+            } else {
+                let resText = (obj["result"] as? String) ?? ""
+                var usage: TokenUsage?
+                if let u = obj["usage"] as? [String: Any] {
+                    usage = TokenUsage(
+                        inputTokens: (u["input_tokens"] as? NSNumber)?.intValue ?? 0,
+                        cachedInputTokens: (u["cache_read_input_tokens"] as? NSNumber)?.intValue ?? 0,
+                        outputTokens: (u["output_tokens"] as? NSNumber)?.intValue ?? 0,
+                        estimatedCostUSD: (obj["total_cost_usd"] as? NSNumber)?.doubleValue
+                    )
+                }
+                if resText.isEmpty {
+                    finishActive(.failure(ProviderError.invalidResponse("Claude CLI returned empty result")))
                 } else {
-                    let resText = (obj["result"] as? String) ?? ""
-                    var usage: TokenUsage?
-                    if let u = obj["usage"] as? [String: Any] {
-                        usage = TokenUsage(
-                            inputTokens: (u["input_tokens"] as? Int) ?? 0,
-                            cachedInputTokens: (u["cache_read_input_tokens"] as? Int) ?? 0,
-                            outputTokens: (u["output_tokens"] as? Int) ?? 0,
-                            estimatedCostUSD: obj["total_cost_usd"] as? Double
-                        )
-                    }
-                    if resText.isEmpty {
-                        finishActive(.failure(ProviderError.invalidResponse("Claude CLI returned empty result")))
-                    } else {
-                        finishActive(.success(TurnResult(text: resText, usage: usage)))
-                    }
+                    finishActive(.success(TurnResult(text: resText, usage: usage)))
                 }
             }
         }
@@ -307,7 +340,11 @@ public actor ClaudePersistentSession {
         guard generation == turnGeneration else { return }
         if let cont = activeContinuation {
             activeContinuation = nil
+            activeOnDelta = nil
+            processGeneration &+= 1
             handle.tearDown()
+            stdoutFramer.reset()
+            turnsOnCurrentProcess = 0
             cont.resume(throwing: ProviderError.processFailed(-1, "Claude persistent turn timed out"))
         }
     }
@@ -391,22 +428,18 @@ public final class ClaudeSubscriptionProvider: ModelProvider, Sendable {
         let b64 = context.frame.jpegData.base64EncodedString()
         let userPrompt = DecisionPrompt.buildUserPrompt(context: context)
 
-        // Primary path: persistent warm stream-json session with incremental action/annotation streaming
+        // Primary path: persistent warm stream-json session with ordered incremental streaming
         do {
-            let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
+            let (deltas, input) = AsyncStream<String>.makeStream()
+            async let delivery: Void = Self.deliver(deltas, to: onChunk)
+            defer { input.finish() }
             let result = try await persistentSession.sendTurn(
                 userText: userPrompt,
                 imageBase64: b64,
-                onDelta: { delta in
-                    let chunks = parserLock.withLock { $0.feed(delta) }
-                    guard !chunks.isEmpty else { return }
-                    Task {
-                        for chunk in chunks {
-                            await onChunk(chunk)
-                        }
-                    }
-                }
+                onDelta: { input.yield($0) }
             )
+            input.finish()
+            await delivery
             return try DecisionPrompt.parseDecision(from: result.text, usage: result.usage)
         } catch is CancellationError {
             throw CancellationError()
@@ -415,6 +448,19 @@ public final class ClaudeSubscriptionProvider: ModelProvider, Sendable {
         } catch {
             await persistentSession.shutdown()
             return try await decideOneShot(context: context, imageBase64: b64)
+        }
+    }
+
+    private static func deliver(
+        _ deltas: AsyncStream<String>,
+        to onChunk: @Sendable (StreamingDecisionChunk) async -> Void
+    ) async {
+        var parser = StreamingDecisionParser()
+        for await delta in deltas {
+            for chunk in parser.feed(delta) {
+                guard !Task.isCancelled else { return }
+                await onChunk(chunk)
+            }
         }
     }
 
@@ -480,10 +526,10 @@ public final class ClaudeSubscriptionProvider: ModelProvider, Sendable {
                 }
                 if let u = obj["usage"] as? [String: Any] {
                     usage = TokenUsage(
-                        inputTokens: (u["input_tokens"] as? Int) ?? 0,
-                        cachedInputTokens: (u["cache_read_input_tokens"] as? Int) ?? 0,
-                        outputTokens: (u["output_tokens"] as? Int) ?? 0,
-                        estimatedCostUSD: obj["total_cost_usd"] as? Double
+                        inputTokens: (u["input_tokens"] as? NSNumber)?.intValue ?? 0,
+                        cachedInputTokens: (u["cache_read_input_tokens"] as? NSNumber)?.intValue ?? 0,
+                        outputTokens: (u["output_tokens"] as? NSNumber)?.intValue ?? 0,
+                        estimatedCostUSD: (obj["total_cost_usd"] as? NSNumber)?.doubleValue
                     )
                 }
             }
