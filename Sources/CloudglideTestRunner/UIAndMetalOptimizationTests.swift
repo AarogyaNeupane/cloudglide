@@ -409,6 +409,7 @@ enum UIAndMetalOptimizationTests {
             let key = CloudglideViewModel.safetyModeKey
             try await withModel { vm in
                 try check(vm.safetyModeRaw == "balanced", "New users must start in balanced mode")
+                try check(await vm.engine.currentSafetyMode() == .balanced, "Engine must start in balanced mode")
                 vm.safetyModeRaw = " \tSTRICT "
                 try check(vm.safetyModeRaw == "strict" && defaults.string(forKey: key) == "strict",
                           "Direct safety mode changes must normalize and persist")
@@ -418,15 +419,20 @@ enum UIAndMetalOptimizationTests {
                 vm.setSafetyMode("  Observe-Only\n")
                 try check(vm.safetyModeRaw == "observeOnly" && defaults.string(forKey: key) == "observeOnly",
                           "Safety setter did not persist the canonical value")
+                try await waitFor("Engine did not sync observeOnly mode") {
+                    await vm.engine.currentSafetyMode() == .observeOnly
+                }
             }
             try await withModel { vm in
                 try check(vm.safetyModeRaw == "observeOnly", "Stored safety mode was not restored")
+                try check(await vm.engine.currentSafetyMode() == .observeOnly, "Engine did not initialize in stored observeOnly mode")
                 try check(vm.diagnosticsSummary().split(separator: "\n").contains("Safety mode · observeOnly"),
                           "Missing current safety mode in diagnostics")
             }
             defaults.set("  StRiCt\n", forKey: key)
             try await withModel { vm in
                 try check(vm.safetyModeRaw == "strict", "Stored values must be normalized on load")
+                try check(await vm.engine.currentSafetyMode() == .strict, "Engine did not initialize in normalized strict mode")
             }
         }
         return "Aliases, fallback, direct writes, setter, reload and diagnostics"

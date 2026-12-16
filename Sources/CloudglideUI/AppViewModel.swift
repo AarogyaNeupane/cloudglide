@@ -358,6 +358,7 @@ public final class CloudglideViewModel: ObservableObject {
 
     private let sttProvider: any VoiceTranscriber
     private var sttBarrier: Task<Void, Never>?
+    private var safetySyncTask: Task<Void, Never>?
     /// Prepares likely targets while the user speaks. Nil when `speculativePrewarm` is turned off.
     private let speculation: SpeculationController?
     private var activeProvider: any ModelProvider
@@ -424,10 +425,9 @@ public final class CloudglideViewModel: ObservableObject {
             screen: screenService,
             desktop: safetyDesktop,
             memory: memoryStore,
-            safety: SafetyPolicy(),
+            safety: SafetyPolicy(mode: SafetyMode.normalized(safetyMode)),
             config: TurnEngineConfig()
         )
-        syncSafetyModeToEngine()
 
         SoundFeedback.shared.isEnabled = soundEffectsEnabled
         configureSTT { [cleanTranscriptEnabled] provider in
@@ -1119,6 +1119,8 @@ public final class CloudglideViewModel: ObservableObject {
         stopOrPause()
         startupWarmupTask?.cancel()
         startupWarmupTask = nil
+        safetySyncTask?.cancel()
+        safetySyncTask = nil
         cancelVoicePrearm(resetCooldown: false)
         permissionPollTask?.cancel()
         permissionPollTask = nil
@@ -1437,11 +1439,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     nonisolated package static func normalizedSafetyMode(_ raw: String?) -> String {
-        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "observeonly", "observe-only", "observe_only", "observe": "observeOnly"
-        case "strict": "strict"
-        default: "balanced"
-        }
+        SafetyMode.normalized(raw).rawValue
     }
 
     public func setSafetyMode(_ mode: String) {
@@ -1449,7 +1447,12 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     private func syncSafetyModeToEngine() {
-        // The coordinator will connect engine.setSafetyMode(...) here at merge.
+        let mode = SafetyMode.normalized(safetyModeRaw)
+        let previous = safetySyncTask
+        safetySyncTask = Task { [engine] in
+            await previous?.value
+            await engine.setSafetyMode(mode)
+        }
     }
 
     public func setSoundEffectsEnabled(_ enabled: Bool) {

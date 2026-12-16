@@ -6,7 +6,7 @@ public enum SafetyMode: String, CaseIterable, Codable, Sendable, Equatable {
     public static func normalized(_ raw: String?) -> SafetyMode {
         let key = (raw ?? "").lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
         switch key {
-        case "observeonly", "readonly": return .observeOnly
+        case "observeonly", "observe", "readonly": return .observeOnly
         case "strict": return .strict
         default: return .balanced
         }

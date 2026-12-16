@@ -354,7 +354,7 @@ struct CloudglideCLI {
             screen: ScreenCaptureService(),
             desktop: SafetyModeDesktopExecutor(desktop: MacOSInputController(), mode: safetyMode),
             memory: mem,
-            safety: SafetyPolicy(requireConfirmationForConsequential: true)
+            safety: SafetyPolicy(requireConfirmationForConsequential: true, mode: SafetyMode.normalized(safetyMode))
         )
         _ = await engine.addListener(ConsoleEventListener(engine: engine))
 
@@ -500,7 +500,7 @@ struct CloudglideCLI {
             screen: screen,
             desktop: input,
             memory: mem,
-            safety: SafetyPolicy(requireConfirmationForConsequential: true),
+            safety: SafetyPolicy(requireConfirmationForConsequential: true, mode: .balanced),
             config: TurnEngineConfig(maxStepsPerTurn: 3, verificationSettleMs: 300)
         )
         _ = await engine.addListener(ConsoleEventListener(engine: engine))

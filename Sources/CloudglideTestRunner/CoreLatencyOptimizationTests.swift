@@ -447,11 +447,11 @@ extension CoreLatencyOptimizationTests {
 extension CoreLatencyOptimizationTests {
     private static func testSafetyPolicy() throws {
         try expectEqual(SafetyPolicy().mode, .balanced)
-        for raw in ["observeOnly", "OBSERVE-ONLY", " observe_only\n", "Observe Only", "readonly", "Read_Only", "read-only"] {
+        for raw in ["observeOnly", "OBSERVE-ONLY", " observe_only\n", "Observe Only", "observe", "readonly", "Read_Only", "read-only"] {
             try expectEqual(SafetyMode.normalized(raw), .observeOnly, raw)
         }
         try expectEqual(SafetyMode.normalized(" \tStRiCt\n"), .strict)
-        for raw: String? in [nil, "", "  ", "unknown", "balanced", " BALANCED ", "observe"] {
+        for raw: String? in [nil, "", "  ", "unknown", "strictly", "balanced", " BALANCED "] {
             try expectEqual(SafetyMode.normalized(raw), .balanced, raw ?? "nil")
         }
         for mode in SafetyMode.allCases {
