@@ -6,6 +6,9 @@ struct ComposerField: NSViewRepresentable {
     @Binding var text: String
     let submit: () -> Void
     let dismiss: () -> Void
+    var onHistoryUp: () -> String? = { nil }
+    var onHistoryDown: () -> String? = { nil }
+    var onManualEdit: (() -> Void)? = nil
 
     static func height(_ text: String) -> CGFloat {
         let lines = (text + "\u{200B}" as NSString).boundingRect(
@@ -45,7 +48,7 @@ struct ComposerField: NSViewRepresentable {
         input.isAutomaticDashSubstitutionEnabled = false
         input.isAutomaticTextReplacementEnabled = false
         input.setAccessibilityLabel("Message Cloudglide")
-        input.setAccessibilityHelp("Return sends. Shift Return inserts a new line. Escape closes the editor.")
+        input.setAccessibilityHelp("Return sends. Shift Return inserts a new line. Up on the first line and Down on the last line browse message history. Escape closes the editor.")
         input.delegate = context.coordinator
         scroll.documentView = input
         return scroll
@@ -70,15 +73,56 @@ struct ComposerField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var owner: ComposerField
         var requestedFocus = false
+        private var recallingHistory = false
         init(_ owner: ComposerField) { self.owner = owner }
 
         func textDidChange(_ notification: Notification) {
-            if let input = notification.object as? NSTextView { owner.text = input.string }
+            guard !recallingHistory, let input = notification.object as? NSTextView else { return }
+            owner.text = input.string
+            owner.onManualEdit?()
+        }
+
+        // Ask TextKit which visual line the caret occupies, including its side of a soft wrap.
+        @MainActor
+        private func atHistoryBoundary(_ input: NSTextView, up: Bool) -> Bool {
+            let caret = input.selectedRange()
+            guard caret.length == 0, input.selectedRanges.count == 1 else { return false }
+            if caret.location == (up ? 0 : input.string.utf16.count) { return true }
+            guard let layout = input.textLayoutManager,
+                  let selection = layout.textSelections.first?.textRanges.first else { return false }
+            func lineY(_ range: NSTextRange, upstream: Bool = false) -> CGFloat? {
+                var y: CGFloat?
+                layout.enumerateTextSegments(in: range, type: .selection, options: upstream ? .upstreamAffinity : []) {
+                    _, rect, _, _ in
+                    y = rect.minY
+                    return false
+                }
+                return y
+            }
+            let edge = up ? layout.documentRange.location : layout.documentRange.endLocation
+            guard let y = lineY(selection, upstream: input.selectionAffinity == .upstream) else { return false }
+            return y == lineY(NSTextRange(location: edge))
         }
 
         func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
             guard !textView.hasMarkedText() else { return false }
             switch selector {
+            case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
+                let up = selector == #selector(NSResponder.moveUp(_:))
+                guard atHistoryBoundary(textView, up: up),
+                      let message = up ? owner.onHistoryUp() : owner.onHistoryDown() else { return false }
+                recallingHistory = true
+                defer { recallingHistory = false }
+                // Use a validated edit so Undo can restore the previous draft.
+                let range = NSRange(location: 0, length: textView.string.utf16.count)
+                guard textView.performValidatedReplacement(in: range, with: NSAttributedString(string: message)) else {
+                    return false
+                }
+                owner.text = message
+                let end = NSRange(location: message.utf16.count, length: 0)
+                textView.setSelectedRange(end)
+                textView.scrollRangeToVisible(end)
+                return true
             case #selector(NSResponder.insertNewline(_:)):
                 if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
                     textView.insertNewlineIgnoringFieldEditor(nil)

@@ -512,15 +512,22 @@ public struct FloatingIslandView: View {
             } else if vm.selectedTab == .live {
                 if vm.needsConsent { consent }
                 else if !vm.activity.isEmpty { transcript }
-                ComposerField(text: $vm.composerText, submit: vm.submitComposerText, dismiss: vm.collapseComposer)
-                    .frame(height: ComposerField.height(vm.composerText))
-                    .overlay(alignment: .topLeading) {
-                        if vm.composerText.isEmpty {
-                            Text("What would you like to do?")
-                                .foregroundStyle(.white.opacity(0.54)).font(.system(size: 17))
-                                .padding(.top, 4).allowsHitTesting(false).accessibilityHidden(true)
-                        }
+                ComposerField(
+                    text: $vm.composerText,
+                    submit: vm.submitComposerText,
+                    dismiss: vm.collapseComposer,
+                    onHistoryUp: { vm.navigatePromptHistory(direction: -1) },
+                    onHistoryDown: { vm.navigatePromptHistory(direction: 1) },
+                    onManualEdit: { vm.resetPromptHistoryNavigation() }
+                )
+                .frame(height: ComposerField.height(vm.composerText))
+                .overlay(alignment: .topLeading) {
+                    if vm.composerText.isEmpty {
+                        Text("What would you like to do?")
+                            .foregroundStyle(.white.opacity(0.54)).font(.system(size: 17))
+                            .padding(.top, 4).allowsHitTesting(false).accessibilityHidden(true)
                     }
+                }
                 Spacer(minLength: 0)
                 composerControls
             } else {
@@ -584,7 +591,6 @@ public struct FloatingIslandView: View {
         ScrollView {
             generalSettingsContent.padding(.horizontal, 1)
         }
-        .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
     }
 
@@ -599,6 +605,8 @@ public struct FloatingIslandView: View {
 
     private var generalSettingsContent: some View {
         VStack(spacing: 9) {
+            generalPreferences
+            diagnosticsCard
             HStack(spacing: 10) {
                 ForEach(IslandPositionPreset.selectablePresets) { preset in
                     positionTile(preset)
@@ -623,15 +631,6 @@ public struct FloatingIslandView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Toggle(isOn: Binding(get: { dockVisibility.isHidden }, set: { dockVisibility.setHidden($0) })) {
-                Text("Hide Dock icon")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .frame(height: 28)
-            .help("Keep Cloudglide in the menu bar and remove its icon from the Dock.")
             Divider()
             HStack {
                 Text("Cloudglide " + Self.appVersion)
@@ -663,6 +662,131 @@ public struct FloatingIslandView: View {
         }
         .frame(maxWidth: .infinity)
         .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: vm.islandPosition)
+    }
+
+    private var generalPreferences: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 28) {
+                preferenceSwitch("Instant local actions", isOn: Binding(
+                    get: { vm.fastLocalActionsEnabled },
+                    set: { vm.setFastLocalActionsEnabled($0) }
+                ))
+                preferenceSwitch("Sound effects", isOn: Binding(
+                    get: { vm.soundEffectsEnabled },
+                    set: { vm.setSoundEffectsEnabled($0) }
+                ))
+            }
+            HStack(spacing: 28) {
+                preferenceSwitch("Clean filler words", isOn: Binding(
+                    get: { vm.cleanTranscriptEnabled },
+                    set: { vm.setCleanTranscriptEnabled($0) }
+                ))
+                preferenceSwitch("Hide Dock icon", isOn: Binding(
+                    get: { dockVisibility.isHidden },
+                    set: { dockVisibility.setHidden($0) }
+                ))
+                .help("Keep Cloudglide in the menu bar and remove its icon from the Dock.")
+            }
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Custom Voice Vocabulary").font(.system(size: 13, weight: .medium))
+                    Text("Up to 24 terms").font(.caption).foregroundStyle(.secondary)
+                }
+                .fixedSize()
+                .accessibilityHidden(true)
+                TextField("Custom Voice Vocabulary", text: $vm.customVoiceVocabulary,
+                          prompt: Text("Separate words with commas or new lines"), axis: .vertical)
+                    .labelsHidden()
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .lineLimit(1...3)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .accessibilityHint("Separate up to 24 words or phrases with commas or new lines.")
+            }
+        }
+    }
+
+    private func preferenceSwitch(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .frame(height: 26)
+    }
+
+    private var diagnosticsCard: some View {
+        let agent = vm.activeAgentDisplayName + " · " + vm.selectedModel
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Live Performance & Diagnostics")
+                        .font(.system(size: 13, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text(verbatim: agent)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(agent)
+                }
+                Spacer(minLength: 0)
+                Button { vm.copyDiagnosticsSummary() } label: {
+                    Label(vm.diagnosticsCopyFeedback ?? "Copy Diagnostics", systemImage: "doc.on.doc")
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(width: 172, height: 28)
+                        .background(.white.opacity(0.12), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(IslandControlStyle())
+                .accessibilityLabel("Copy Diagnostics")
+                .accessibilityValue(vm.diagnosticsCopyFeedback ?? "")
+            }
+            Divider()
+            Group {
+                if let metrics = vm.metrics, metrics.totalTurns > 0 {
+                    HStack(spacing: 6) {
+                        diagnosticMetric("Voice → Intent p50", latency(metrics.voiceToIntent))
+                        diagnosticMetric("Intent → Action p50", latency(metrics.intentToFirstAction))
+                        diagnosticMetric("Verify p50", latency(metrics.actionToVerification))
+                        diagnosticMetric("Tokens", (metrics.totalInputTokens + metrics.totalOutputTokens).formatted())
+                            .help("\(metrics.totalInputTokens) input · \(metrics.totalOutputTokens) output")
+                    }
+                } else {
+                    Label("Ready · Metrics appear after the first model turn.", systemImage: "waveform.path.ecg")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            .animation(nil, value: vm.metrics)
+        }
+        .padding(14)
+        .background { IslandSurface(radius: 16, awake: true) }
+    }
+
+    private func latency(_ summary: LatencySummary) -> String? {
+        guard summary.count > 0 else { return nil }
+        return String(format: "%.1f ms", summary.p50Ms)
+    }
+
+    private func diagnosticMetric(_ label: String, _ value: String?) -> some View {
+        VStack(spacing: 4) {
+            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(value ?? "—").font(.system(size: 14, weight: .semibold)).monospacedDigit()
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(value ?? "No samples")
     }
 
     private func positionTile(_ preset: IslandPositionPreset) -> some View {
@@ -1267,6 +1391,9 @@ public struct FloatingIslandView: View {
                 .frame(height: 40)
             } else {
                 subscriptionRow(item)
+                if item.id == "codex-subscription", vm.selectedProviderID == item.id {
+                    codexReasoningPicker
+                }
             }
             Divider().opacity(0.55)
         }
@@ -1282,6 +1409,29 @@ public struct FloatingIslandView: View {
         directRow(.anthropic, onboarding: onboarding)
         Divider().opacity(0.55)
         directRow(.gemini, onboarding: onboarding)
+    }
+
+    private var codexReasoningPicker: some View {
+        HStack(spacing: 12) {
+            Text("Reasoning effort")
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 112, alignment: .leading)
+                .accessibilityHidden(true)
+            Picker("Codex reasoning effort", selection: Binding(
+                get: { vm.codexReasoningEffort },
+                set: { vm.setCodexReasoningEffort($0) }
+            )) {
+                Text("Low").tag("low")
+                Text("Med").accessibilityLabel("Medium").tag("medium")
+                Text("High").tag("high")
+                Text("Ultra").tag("ultra")
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .help("Higher reasoning effort may take longer.")
+        }
+        .padding(.bottom, 8)
     }
 
     private func subscriptionRow(_ item: CloudglideViewModel.SubscriptionProviderItem) -> some View {
