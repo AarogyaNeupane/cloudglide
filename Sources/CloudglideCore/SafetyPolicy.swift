@@ -19,8 +19,109 @@ public struct SafetyAssessment: Sendable, Equatable {
 
 public struct SafetyPolicy: Sendable {
     public let forbiddenBundleIDs: Set<String>
+    private let forbiddenBundleIDsLowercased: Set<String>
     public let consequentialBundleIDs: Set<String>
     public let requireConfirmationForConsequential: Bool
+
+    // Match a full application name or the final component of an application path.
+    private static let credentialAppName: NSRegularExpression = IntentRegex.compile(
+        #"""
+        (?:^|/)\s*
+        (?:
+            (?:(?:apple|icloud)[\s-]*)?passwords? | password\s*manager
+          | (?:(?:apple|icloud)\s*)?keychain(?:\s*access)? | security\s*agent
+          | (?:1|one)[\s-]*password\d* | keepass(?:[\s-]*xc?)?
+          | bitwarden | dashlane | proton[\s-]*pass
+        )
+        (?:\s+(?:\d+(?:\.\d+)*|desktop|beta|preview|mini|helper|(?:[-–—]\s*)?password\s*manager))*
+        (?:\.app)?\s*$
+        """#,
+        options: .allowCommentsAndWhitespace
+    )
+
+    // Preserve priority in the reported reason even when multiple intents appear out of order.
+    private static let pointerTerms = [
+        "delete", "remove", "erase", "empty trash", "purchase", "pay", "checkout",
+        "confirm payment", "uninstall", "format disk", "eliminar", "borrar", "pagar", "comprar",
+        "send", "enviar"
+    ]
+    private static let pointerIntent: NSRegularExpression = IntentRegex.compile(
+        #"\b(?:\#(pointerTerms.joined(separator: "|")))\b"#
+    )
+
+    private static func pointerWord(in reason: String) -> String? {
+        let range = NSRange(location: 0, length: reason.utf16.count)
+        var best = pointerTerms.endIndex
+        pointerIntent.enumerateMatches(in: reason, range: range) { match, _, stop in
+            guard let match else { return }
+            let word = (reason as NSString).substring(with: match.range)
+            if let index = pointerTerms.firstIndex(of: word), index < best {
+                best = index
+                if index == 0 { stop.pointee = true }
+            }
+        }
+        return best == pointerTerms.endIndex ? nil : pointerTerms[best]
+    }
+
+    private static let draftHoldOrAmbiguous: NSRegularExpression = IntentRegex.compile(
+        #"""
+        \b(?:
+            draft|borrador|prepare|prepara|redacta|dicta|dictate
+          | (?:only|just)\s+(?:type|write) | solo\s+(?:escribe|dicta|pon)
+          | (?:don't|dont|do\s+not)\s+send | no\s+(?:lo\s+|la\s+)?(?:envies|mandes)
+          | without\s+sending | sin\s+enviar | before\s+sending | antes\s+de\s+enviar
+          | for\s+review | para\s+revisar | let\s+me\s+review
+          | someone|anybody|anyone|whichever|whatever\s+chat|which\s+chat|not\s+sure|maybe|perhaps|might
+          | alguien|algun\s+chat|cualquier\s+chat|a\s+cual\s+chat|no\s+se\s+(?:a\s+quien|si\s+enviar)|quizas|tal\s+vez
+        )\b
+        """#, options: .allowCommentsAndWhitespace
+    )
+
+    private static let highImpactSend: NSRegularExpression = IntentRegex.compile(
+        #"""
+        \b(?:
+            delete|remove|erase|trash|uninstall|format|eliminar|borrar
+          | pay|payment|payments|purchase|checkout|buy|transfer|wire|invoice
+          | pagar|pago|pagos|comprar|compra|transferir|transferencia|factura|dinero|dolares|euros|usd
+          | password|token|secret|api\s*key|credential|contrasena|clave
+          | broadcast|all\s+channels|publish\s+publicly|publicar|a\s+todos|masivo|tweet|post\s+publicly
+        )\b
+        """#, options: .allowCommentsAndWhitespace
+    )
+
+    private static let broadcastMention: NSRegularExpression = IntentRegex.compile(#"(?:^|\s)@(?:everyone|channel|here)\b"#)
+
+    private static let explicitSend: NSRegularExpression = IntentRegex.compile(
+        #"""
+        \b(?:
+            send|submit|dispatch|(?:hit|press)\s+(?:enter|return)
+          | manda|mandar|mandalo|mandala|envia|enviar|envialo|enviala
+          | (?:dale|presiona|pulsa)\s+(?:a\s+)?(?:enviar|enter)
+        )\b
+        """#, options: .allowCommentsAndWhitespace
+    )
+
+    private static let alwaysConfirmBundles: Set<String> = ["com.apple.systempreferences", "com.apple.mail"]
+
+    private static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        regex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: text.utf16.count)) != nil
+    }
+
+    private static func foldedSendText(_ text: String, trim: Bool = false) -> String {
+        // Only ASCII has equal UTF-8 and UTF-16 lengths. Word boundaries already handle
+        // ASCII whitespace, so avoid Foundation trimming and folding on this path.
+        if text.utf8.count == text.utf16.count { return text.lowercased() }
+        let raw = trim ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
+        return raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+    }
+
+    private func isForbiddenAppName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        let lower = name.lowercased()
+        if forbiddenBundleIDsLowercased.contains(lower) { return true }
+        // KeePass is the shortest protected name. Short app names need no ICU search.
+        return lower.utf8.count >= 7 && Self.matches(Self.credentialAppName, in: lower)
+    }
 
     public init(
         forbiddenBundleIDs: Set<String> = [
@@ -28,7 +129,12 @@ public struct SafetyPolicy: Sendable {
             "com.apple.Passwords",
             "com.apple.SecurityAgent",
             "org.keepassxc.keepassxc",
-            "com.1password.1password"
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "com.bitwarden.desktop",
+            "com.dashlane.Dashlane",
+            "ch.proton.pass",
+            "me.proton.pass.electron"
         ],
         consequentialBundleIDs: Set<String> = [
             "com.apple.systempreferences",
@@ -40,6 +146,7 @@ public struct SafetyPolicy: Sendable {
         requireConfirmationForConsequential: Bool = true
     ) {
         self.forbiddenBundleIDs = forbiddenBundleIDs
+        self.forbiddenBundleIDsLowercased = Set(forbiddenBundleIDs.map { $0.lowercased() })
         self.consequentialBundleIDs = consequentialBundleIDs
         self.requireConfirmationForConsequential = requireConfirmationForConsequential
     }
@@ -51,29 +158,32 @@ public struct SafetyPolicy: Sendable {
         userInstruction: String = "",
         windowTitle: String = ""
     ) -> SafetyAssessment {
-        if !bundleID.isEmpty && forbiddenBundleIDs.contains(bundleID) {
+        if (!bundleID.isEmpty && forbiddenBundleIDsLowercased.contains(bundleID.lowercased()))
+            || isForbiddenAppName(targetApp) {
             return SafetyAssessment(
                 tier: .forbidden,
                 reason: "Control of credential/security app (\(targetApp)) is blocked by safety policy."
             )
         }
 
-        let routineSendAuthorized = Self.isExplicitRoutineSendAuthorized(
-            userInstruction: userInstruction,
-            actionReason: action.reason,
-            targetApp: targetApp,
-            bundleID: bundleID,
-            windowTitle: windowTitle
-        )
+        // Only fold and inspect the instruction for actions that could qualify for this exception.
+        func routineSendAuthorized() -> Bool {
+            Self.isExplicitRoutineSendAuthorized(
+                userInstruction: userInstruction,
+                actionReason: action.reason,
+                targetApp: targetApp,
+                bundleID: bundleID,
+                windowTitle: windowTitle
+            )
+        }
 
         switch action.kind {
         case .move, .scroll, .wait, .annotate, .clearAnnotations, .systemNotify, .finish:
             return SafetyAssessment(tier: .safe, reason: "Non-mutating observation, notification, or visual action.")
 
         case .openApp, .focusApp:
-            if let app = action.appName?.lowercased(),
-               app.contains("password") || app.contains("keychain") || app.contains("keepass") {
-                return SafetyAssessment(tier: .forbidden, reason: "Opening credential manager (\(app)) is blocked.")
+            if let app = action.appName, isForbiddenAppName(app) {
+                return SafetyAssessment(tier: .forbidden, reason: "Opening credential manager (\(app.lowercased())) is blocked.")
             }
             return SafetyAssessment(tier: .reversible, reason: "Switching or opening an application.")
 
@@ -89,7 +199,7 @@ public struct SafetyPolicy: Sendable {
                 }
             }
             if consequentialBundleIDs.contains(bundleID) && (key == "return" || key == "enter") {
-                if routineSendAuthorized {
+                if routineSendAuthorized() {
                     return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
                 }
                 return SafetyAssessment(tier: .consequential, reason: "Pressing Return in \(targetApp) may send a message or commit a setting.")
@@ -102,8 +212,9 @@ public struct SafetyPolicy: Sendable {
             for token in destructiveShellTokens where text.contains(token) {
                 return SafetyAssessment(tier: .consequential, reason: "Text contains potentially destructive command '\(token.trimmingCharacters(in: .whitespaces))'.")
             }
-            if consequentialBundleIDs.contains(bundleID) && text.contains("\n") {
-                if routineSendAuthorized {
+            // Swift treats CRLF as one Character. Both CRLF and LF dispatch Return when typed.
+            if consequentialBundleIDs.contains(bundleID) && text.utf8.contains(UInt8(ascii: "\n")) {
+                if routineSendAuthorized() {
                     return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
                 }
                 return SafetyAssessment(tier: .consequential, reason: "Typing newline in \(targetApp) may send a message.")
@@ -123,30 +234,14 @@ public struct SafetyPolicy: Sendable {
                 }
             }
             let lowerReason = action.reason.lowercased()
-            let highImpactPatterns = [
-                "\\bdelete\\b", "\\bremove\\b", "\\berase\\b", "\\bempty trash\\b",
-                "\\bpurchase\\b", "\\bpay\\b", "\\bcheckout\\b",
-                "\\bconfirm payment\\b", "\\buninstall\\b", "\\bformat disk\\b",
-                "\\beliminar\\b", "\\bborrar\\b", "\\bpagar\\b", "\\bcomprar\\b"
-            ]
-            for pattern in highImpactPatterns {
-                if lowerReason.range(of: pattern, options: .regularExpression) != nil {
-                    let cleanWord = pattern.replacingOccurrences(of: "\\b", with: "")
-                    return SafetyAssessment(tier: .consequential, reason: "Action involves consequential intent ('\(cleanWord)').")
+            if let word = Self.pointerWord(in: lowerReason) {
+                if (word == "send" || word == "enviar") && routineSendAuthorized() {
+                    return SafetyAssessment(tier: .reversible, reason: "Explicit routine send requested by user.")
                 }
-            }
-            let sendPatterns = ["\\bsend\\b", "\\benviar\\b"]
-            for pattern in sendPatterns {
-                if lowerReason.range(of: pattern, options: .regularExpression) != nil {
-                    if routineSendAuthorized {
-                        return SafetyAssessment(tier: .reversible, reason: "Explicit routine send requested by user.")
-                    }
-                    let cleanWord = pattern.replacingOccurrences(of: "\\b", with: "")
-                    return SafetyAssessment(tier: .consequential, reason: "Action involves consequential intent ('\(cleanWord)').")
-                }
+                return SafetyAssessment(tier: .consequential, reason: "Action involves consequential intent ('\(word)').")
             }
             if consequentialBundleIDs.contains(bundleID) {
-                if routineSendAuthorized && (lowerReason.contains("send") || lowerReason.contains("submit") || lowerReason.contains("enviar")) {
+                if (lowerReason.contains("send") || lowerReason.contains("submit") || lowerReason.contains("enviar")) && routineSendAuthorized() {
                     return SafetyAssessment(tier: .reversible, reason: "Explicit routine send in active chat (\(targetApp)).")
                 }
                 return SafetyAssessment(tier: .consequential, reason: "Click inside sensitive/communication app (\(targetApp)).")
@@ -165,64 +260,20 @@ public struct SafetyPolicy: Sendable {
         bundleID: String,
         windowTitle: String
     ) -> Bool {
-        let raw = userInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return false }
+        guard !userInstruction.isEmpty else { return false }
         // System Settings and Mail remain consequential even when sending/committing.
-        let alwaysConfirmBundles: Set<String> = ["com.apple.systempreferences", "com.apple.mail"]
         if alwaysConfirmBundles.contains(bundleID) { return false }
         // Require a clear active destination context.
         guard !targetApp.isEmpty || !windowTitle.isEmpty else { return false }
 
-        let folded = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-        let combined = folded + " " + actionReason.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-
-        // Block if user asked to draft, dictate only, or NOT send.
-        let draftOrHoldPatterns = [
-            #"\bdraft\b"#, #"\bborrador\b"#, #"\bprepare\b"#, #"\bprepara\b"#, #"\bredacta\b"#, #"\bdicta\b"#, #"\bdictate\b"#,
-            #"\b(?:only|just)\s+(?:type|write)\b"#, #"\bsolo\s+(?:escribe|dicta|pon)\b"#,
-            #"\b(?:don't|dont|do\s+not)\s+send\b"#, #"\bno\s+(?:lo\s+|la\s+)?(?:envies|mandes)\b"#,
-            #"\bwithout\s+sending\b"#, #"\bsin\s+enviar\b"#, #"\bbefore\s+sending\b"#, #"\bantes\s+de\s+enviar\b"#,
-            #"\bfor\s+review\b"#, #"\bpara\s+revisar\b"#, #"\blet\s+me\s+review\b"#
-        ]
-        for pattern in draftOrHoldPatterns {
-            if folded.range(of: pattern, options: .regularExpression) != nil {
-                return false
-            }
-        }
-
-        // Block if destination or send intent is ambiguous.
-        let ambiguousTargetPatterns = [
-            #"\b(?:someone|anybody|anyone|whichever|whatever\s+chat|which\s+chat|not\s+sure|maybe|perhaps|might)\b"#,
-            #"\b(?:alguien|algun\s+chat|cualquier\s+chat|a\s+cual\s+chat|no\s+se\s+(?:a\s+quien|si\s+enviar)|quizas|tal\s+vez)\b"#
-        ]
-        for pattern in ambiguousTargetPatterns {
-            if folded.range(of: pattern, options: .regularExpression) != nil {
-                return false
-            }
-        }
+        let folded = foldedSendText(userInstruction, trim: true)
+        guard matches(explicitSend, in: folded),
+              !matches(draftHoldOrAmbiguous, in: folded) else { return false }
 
         // Block high-impact, broadcast, financial, credential, or destructive sends.
-        let highImpactPatterns = [
-            #"\b(?:delete|remove|erase|trash|uninstall|format|eliminar|borrar)\b"#,
-            #"\b(?:pay|payment|payments|purchase|checkout|buy|transfer|wire|invoice|pagar|pago|pagos|comprar|compra|transferir|transferencia|factura|dinero|dolares|euros|usd)\b"#,
-            #"\b(?:password|token|secret|api\s*key|credential|contrasena|clave)\b"#,
-            #"(?:^|\s)@(?:everyone|channel|here)\b"#,
-            #"\b(?:broadcast|all\s+channels|publish\s+publicly|publicar|a\s+todos|masivo|tweet|post\s+publicly)\b"#
-        ]
-        for pattern in highImpactPatterns {
-            if combined.range(of: pattern, options: .regularExpression) != nil {
-                return false
-            }
-        }
-
-        // Require an explicit send/submit verb in the user's instruction.
-        let explicitSendPatterns = [
-            #"\b(?:send|submit|dispatch)\b"#,
-            #"\b(?:hit|press)\s+(?:enter|return)\b"#,
-            #"\b(?:manda|mandar|mandalo|mandala|envia|enviar|envialo|enviala)\b"#,
-            #"\b(?:dale|presiona|pulsa)\s+(?:a\s+)?(?:enviar|enter)\b"#
-        ]
-        return explicitSendPatterns.contains { folded.range(of: $0, options: .regularExpression) != nil }
+        let combined = folded + " " + foldedSendText(actionReason)
+        return !matches(highImpactSend, in: combined)
+            && (!combined.utf8.contains(UInt8(ascii: "@")) || !matches(broadcastMention, in: combined))
     }
 }
 
@@ -293,6 +344,29 @@ public enum ConfirmationReplyIntent: Sendable, Equatable {
     case newInstruction
 }
 
+private enum ReplyText {
+    private static let trimSet = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
+    private static let whitespace: NSRegularExpression = IntentRegex.compile(#"\s+"#)
+
+    static func normalized(_ raw: String) -> String {
+        var folded = raw.utf8.count == raw.utf16.count
+            ? raw.lowercased()
+            : raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+                .replacingOccurrences(of: "’", with: "'")
+        if folded.utf8.contains(UInt8(ascii: "-")) {
+            folded = folded.replacingOccurrences(of: "-", with: " ")
+        }
+        return trimAndCollapseWhitespace(folded)
+    }
+
+    static func trimAndCollapseWhitespace(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: trimSet)
+        return whitespace.stringByReplacingMatches(
+            in: text, options: [], range: NSRange(location: 0, length: text.utf16.count), withTemplate: " "
+        )
+    }
+}
+
 /// Zero-token, sub-millisecond bilingual (English + Spanish + colloquial) confirmation classifier.
 /// Understands natural approval and denial phrases ("yes", "go ahead", "do it", "sounds good",
 /// "sure thing", "send it", "dale hazlo", "si", "hagale de una", "envialo", "not yet", "mejor no",
@@ -301,12 +375,14 @@ public enum ConfirmationReplyIntent: Sendable, Equatable {
 /// 1. Negation, hesitation, or redirect ("not yet", "wait", "instead") ALWAYS blocks approval.
 /// 2. Any unknown task word ("yes open Spotify") returns `.newInstruction` instead of falsely approving.
 public enum ConfirmationIntentClassifier {
-    private static let benignNoIdioms: [String] = [
+    private static let accentedVowel: NSRegularExpression = IntentRegex.compile("[áéíóúüÁÉÍÓÚÜ]")
+
+    private static let benignNoIdioms: [(phrase: String, regex: NSRegularExpression)] = [
         "no hay problema", "no pasa nada", "no te preocupes",
         "no problem", "not a problem", "no worries", "no issue", "no sweat"
-    ]
+    ].map { ($0, phrasePattern([$0])) }
 
-    private static let ambiguousPhrases: [String] = [
+    private static let ambiguousPhrases: NSRegularExpression = phrasePattern([
         // English
         "not sure", "i am not sure", "im not sure", "i'm not sure",
         "i don't know", "i dont know", "don't know", "dont know", "idk",
@@ -316,14 +392,14 @@ public enum ConfirmationIntentClassifier {
         "no se", "ni idea", "no estoy seguro", "no estoy segura",
         "quizas", "quiza", "tal vez", "talvez", "puede ser", "a lo mejor",
         "depende", "a ver", "supongo", "mas o menos", "de pronto", "quien sabe"
-    ]
+    ])
 
     private static let ambiguousTokens: Set<String> = [
         "maybe", "perhaps", "depends", "idk", "hmm", "hm", "uh", "um", "umm", "eh", "ehh", "mmm", "huh", "what",
         "quizas", "quiza", "depende", "supongo", "que", "como", "em"
     ]
 
-    private static let denyPhrases: [String] = [
+    private static let denyPhrases: NSRegularExpression = phrasePattern([
         // English
         "hold on", "hold up", "hang on", "wait a second", "wait a sec", "wait a moment",
         "never mind", "nevermind", "do not", "dont", "don't", "not yet", "not now",
@@ -336,7 +412,7 @@ public enum ConfirmationIntentClassifier {
         "no lo hagas", "no hagas eso", "no envies", "no mandes", "no borres", "no elimines",
         "no compres", "no pagues", "no quiero", "todavia no", "aun no", "ahora no",
         "un segundo", "un momento", "dejalo asi", "dejemolo asi", "salta eso", "olvidalo"
-    ]
+    ])
 
     private static let denyTokens: Set<String> = [
         // English
@@ -375,6 +451,12 @@ public enum ConfirmationIntentClassifier {
         "claro que si", "obvio que si", "hacele pues", "hagale pues", "hagale de una",
         "dale de una", "metele", "si porfa", "si por favor", "vamos con eso"
     ]
+
+    private static let approvalPattern: NSRegularExpression = phrasePattern(approvePhrases)
+    // Overlapping approvals ("do it", "let's do it") can account for different unknown words.
+    private static let approvals: [(tokens: Set<String>, regex: NSRegularExpression)] = approvePhrases.map {
+        (Set($0.split(separator: " ").map(String.init)), phrasePattern([$0]))
+    }
 
     private static let approveTokens: Set<String> = [
         // English
@@ -422,23 +504,15 @@ public enum ConfirmationIntentClassifier {
         _ rawText: String,
         pending: PendingConfirmation? = nil
     ) -> ConfirmationReplyIntent {
-        let trimSet = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
-        var text = rawText
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-            .replacingOccurrences(of: "’", with: "'")
-            .replacingOccurrences(of: "-", with: " ")
-            .trimmingCharacters(in: trimSet)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        var text = ReplyText.normalized(rawText)
 
         guard !text.isEmpty else { return .newInstruction }
 
         // Handle benign "no problem" idioms before checking standalone negation tokens.
         var hadBenignNoIdiom = false
-        for idiom in benignNoIdioms where containsPhrase(text, idiom) {
+        for (idiom, regex) in benignNoIdioms where containsPhrase(text, regex) {
             hadBenignNoIdiom = true
-            text = text.replacingOccurrences(of: idiom, with: " ")
-                .trimmingCharacters(in: trimSet)
-                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            text = ReplyText.trimAndCollapseWhitespace(text.replacingOccurrences(of: idiom, with: " "))
         }
         if hadBenignNoIdiom && text.isEmpty {
             return .approve
@@ -453,23 +527,19 @@ public enum ConfirmationIntentClassifier {
         // 1. Ambiguity check first for phrases containing "no"/"not" that express uncertainty ("not sure", "no sé", "maybe", "quizás")
         // so Cloudglide asks for clarification without executing or silently discarding.
         if tokens.count <= 6 {
-            for phrase in ambiguousPhrases where containsPhrase(text, phrase) {
+            if containsPhrase(text, ambiguousPhrases) {
                 return .ambiguous
             }
-            let hasAmbiguous = tokens.contains(where: { ambiguousTokens.contains($0) })
-            let hasExplicitDeny = tokens.contains(where: { denyTokens.contains($0) })
-            let hasExplicitApprove = tokens.contains(where: { approveTokens.contains($0) })
-                || approvePhrases.contains(where: { containsPhrase(text, $0) })
-            if hasAmbiguous && !hasExplicitDeny && !hasExplicitApprove {
+            if tokens.contains(where: { ambiguousTokens.contains($0) }),
+               !tokens.contains(where: { denyTokens.contains($0) }),
+               !tokens.contains(where: { approveTokens.contains($0) }),
+               !containsPhrase(text, approvalPattern) {
                 return .ambiguous
             }
         }
 
         // 2. Safety first: explicit denial, negation, or hesitation ALWAYS wins over approval.
-        for phrase in denyPhrases where containsPhrase(text, phrase) {
-            return .deny
-        }
-        if tokens.contains(where: { denyTokens.contains($0) }) {
+        if tokens.contains(where: { denyTokens.contains($0) }) || containsPhrase(text, denyPhrases) {
             return .deny
         }
 
@@ -478,23 +548,17 @@ public enum ConfirmationIntentClassifier {
             return .newInstruction
         }
 
-        // 3. Explicit multi-word approval phrases (only if compact and free of unknown task words).
+        // 3. A compact approval must account for every unknown word in a single matched phrase.
         if tokens.count <= 9 {
-            for phrase in approvePhrases where containsPhrase(text, phrase) {
-                let phraseTokens = Set(phrase.split(separator: " ").map(String.init))
-                let outsidePhrase = tokens.filter { !phraseTokens.contains($0) }
-                if unknownTaskTokens(in: outsidePhrase, pending: pending).isEmpty {
+            let unknown = unknownTaskTokens(in: tokens, pending: pending)
+            if unknown.isEmpty && tokens.contains(where: { approveTokens.contains($0) }) {
+                return .approve
+            }
+            if containsPhrase(text, approvalPattern) {
+                if unknown.isEmpty { return .approve }
+                for (words, regex) in approvals where unknown.allSatisfy(words.contains) && containsPhrase(text, regex) {
                     return .approve
                 }
-            }
-        }
-
-        // 4. Combinatorial approval check: short/medium natural utterance (<= 9 words) with at least one
-        // strong affirmative/action token and ZERO unknown task words.
-        if tokens.count <= 9 {
-            let hasApproveToken = tokens.contains(where: { approveTokens.contains($0) })
-            if hasApproveToken && unknownTaskTokens(in: tokens, pending: pending).isEmpty {
-                return .approve
             }
         }
 
@@ -513,7 +577,7 @@ public enum ConfirmationIntentClassifier {
             return Locale.preferredLanguages.first?.lowercased().hasPrefix("es") == true
         }
         if trimmed.contains("¿") || trimmed.contains("¡") || trimmed.contains("ñ") || trimmed.contains("Ñ")
-            || trimmed.range(of: "[áéíóúüÁÉÍÓÚÜ]", options: .regularExpression) != nil {
+            || IntentRegex.matches(accentedVowel, in: trimmed) {
             return true
         }
         let lower = " " + trimmed.lowercased() + " "
@@ -557,9 +621,13 @@ public enum ConfirmationIntentClassifier {
         }
     }
 
-    private static func containsPhrase(_ haystack: String, _ phrase: String) -> Bool {
-        let pattern = "(?:^|\\b)" + NSRegularExpression.escapedPattern(for: phrase) + "(?:$|\\b)"
-        return haystack.range(of: pattern, options: .regularExpression) != nil
+    private static func phrasePattern(_ phrases: [String]) -> NSRegularExpression {
+        let alternatives = phrases.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        return IntentRegex.compile(#"(?:^|\b)(?:\#(alternatives))(?:$|\b)"#)
+    }
+
+    private static func containsPhrase(_ text: String, _ regex: NSRegularExpression) -> Bool {
+        IntentRegex.matches(regex, in: text)
     }
 }
 
@@ -584,7 +652,7 @@ public enum VoiceSleepClassifier {
         "notification", "notifications", "notificaciones"
     ]
 
-    private static let directSleepPhrases: [String] = [
+    private static let sleepPhrasesByFirstWord: [String: [[String]]] = Dictionary(grouping: [
         // English
         "turn off", "turn yourself off", "turn off voice", "turn off voice mode",
         "turn off the voice", "turn off mic", "turn off the mic", "turn off microphone",
@@ -620,7 +688,7 @@ public enum VoiceSleepClassifier {
         "duermete", "vete a dormir", "a dormir", "modo silencio", "silenciate", "callate",
         "ya estuvo", "ya termine", "ya acabe", "eso es todo", "nada mas", "descansa",
         "hasta luego", "nos vemos"
-    ]
+    ].map { $0.split(separator: " ").map(String.init) }, by: { $0[0] })
 
     // Strictly unambiguous 1-word self-dismissal commands (intentionally excludes bare "mute" and "stop"
     // so "mute" can mute media and "stop" can cancel an action without killing the mic unexpectedly).
@@ -664,13 +732,7 @@ public enum VoiceSleepClassifier {
     ]
 
     public static func shouldStopVoiceSession(_ rawText: String) -> Bool {
-        let trimSet = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
-        let text = rawText
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-            .replacingOccurrences(of: "’", with: "'")
-            .replacingOccurrences(of: "-", with: " ")
-            .trimmingCharacters(in: trimSet)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let text = ReplyText.normalized(rawText)
 
         guard !text.isEmpty else { return false }
 
@@ -686,12 +748,10 @@ public enum VoiceSleepClassifier {
         }
 
         // 1. Direct phrase match (exact or wrapped in conversational fillers like "okay thanks, turn off now").
-        for phrase in directSleepPhrases {
-            if text == phrase { return true }
-            let phraseTokens = phrase.split(separator: " ").map(String.init)
-            if tokens.count <= phraseTokens.count + 4 && containsSequence(tokens, phraseTokens) {
-                let remaining = tokens.filter { !phraseTokens.contains($0) && !fillerTokens.contains($0) }
-                if remaining.isEmpty { return true }
+        for index in tokens.indices {
+            guard let phrases = sleepPhrasesByFirstWord[tokens[index]] else { continue }
+            for phrase in phrases where tokens.count <= phrase.count + 4 && tokens[index...].starts(with: phrase) {
+                if tokens.allSatisfy({ phrase.contains($0) || fillerTokens.contains($0) }) { return true }
             }
         }
 
@@ -709,16 +769,6 @@ public enum VoiceSleepClassifier {
             if unknown.isEmpty { return true }
         }
 
-        return false
-    }
-
-    private static func containsSequence(_ tokens: [String], _ seq: [String]) -> Bool {
-        guard !seq.isEmpty, tokens.count >= seq.count else { return false }
-        for i in 0...(tokens.count - seq.count) {
-            if Array(tokens[i..<(i + seq.count)]) == seq {
-                return true
-            }
-        }
         return false
     }
 }
