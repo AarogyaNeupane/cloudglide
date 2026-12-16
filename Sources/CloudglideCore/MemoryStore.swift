@@ -110,6 +110,16 @@ public actor MemoryStore {
 
     private static let transientDestructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+    /// SQLite interprets a negative cache size as a KiB budget, independent of page size.
+    public static func recommendedSQLiteMemoryPragmas(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> (cacheSizeKiB: Int, mmapBytes: Int64) {
+        if physicalMemoryBytes >= 24 * 1024 * 1024 * 1024 {
+            return (-8_000, 33_554_432)
+        }
+        return (-4_000, 16_777_216)
+    }
+
     public init(databasePath: String? = nil) throws {
         let resolvedPath: String
         if let databasePath {
@@ -139,13 +149,14 @@ public actor MemoryStore {
     }
 
     private static func bootstrapSchema(db: OpaquePointer) throws {
+        let memory = recommendedSQLiteMemoryPragmas()
         let sql = """
         PRAGMA busy_timeout = 2000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -4000;
-        PRAGMA mmap_size = 16777216;
+        PRAGMA cache_size = \(memory.cacheSizeKiB);
+        PRAGMA mmap_size = \(memory.mmapBytes);
         PRAGMA foreign_keys = ON;
 
         CREATE TABLE IF NOT EXISTS tasks (
