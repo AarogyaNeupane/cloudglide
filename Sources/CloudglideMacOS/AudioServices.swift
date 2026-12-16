@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import AVFoundation
+@preconcurrency import Dispatch
 import os
 import CloudglideCore
 
@@ -141,39 +142,66 @@ private final class TapScratchBuffers: @unchecked Sendable {
 /// All mutable DSP state is confined to vadQueue. The locked output is the
 /// only handoff to main, so a synchronous flush can collect earlier events
 /// even when their asynchronous main-queue delivery is still waiting.
-private final class VADPipelineWorker: @unchecked Sendable {
-    struct Output: Sendable {
-        var events: [SpeechVADEngine.Event] = []
-        var level: Float?
+package final class VADPipelineWorker: @unchecked Sendable {
+    package static let streamingChunkSamples = 3_840 // 240 ms at 16 kHz
+
+    package struct Output: Sendable {
+        package enum DeliveryItem: Sendable {
+            case event(SpeechVADEngine.Event)
+            case streamingChunk([Float])
+        }
+
+        package var items: [DeliveryItem] = []
+        package var level: Float?
+
+        package var events: [SpeechVADEngine.Event] {
+            items.compactMap {
+                guard case .event(let event) = $0 else { return nil }
+                return event
+            }
+        }
+
+        package var streamingChunks: [[Float]] {
+            items.compactMap {
+                guard case .streamingChunk(let samples) = $0 else { return nil }
+                return samples
+            }
+        }
     }
 
-    enum Command {
+    package enum Command: Sendable {
         case beginPushToTalk, endPushToTalk, finishUtterance
     }
 
-    var vad = SpeechVADEngine()
+    package fileprivate(set) var vad = SpeechVADEngine()
     private var pendingSamples: [Float] = []
     private var pendingReadCursor = 0
+    private var streamingBuffer: [Float] = []
+    private var streamingReadCursor = 0
+    private var streamingActive = false
+    private var streamingEmittedSamples = 0
     private var lastAudioLevelAtMs: Double = 0
     private var activeToken = 0
     private let ready = OSAllocatedUnfairLock(initialState: Output())
 
-    init(maxQueuedSamples: Int) {
+    package init(maxQueuedSamples: Int) {
         // Reserve room for a full ring even just before half-capacity compaction.
         pendingSamples.reserveCapacity(2 * (maxQueuedSamples + SpeechVADEngine.frameSamples))
+        streamingBuffer.reserveCapacity(2 * Self.streamingChunkSamples)
     }
 
-    func reset(token: Int, assistantBusy: Bool) {
+    package func reset(token: Int, assistantBusy: Bool) {
         activeToken = token
         pendingSamples.removeAll(keepingCapacity: true)
         pendingReadCursor = 0
+        resetStreaming()
         lastAudioLevelAtMs = 0
         vad.resetAll()
         vad.assistantBusy = assistantBusy
         ready.withLock { $0 = Output() }
     }
 
-    func takeOutput() -> Output {
+    package func takeOutput() -> Output {
         ready.withLock { output in
             defer { output = Output() }
             return output
@@ -182,7 +210,7 @@ private final class VADPipelineWorker: @unchecked Sendable {
 
     /// Returns true when a new main-queue delivery is needed.
     @discardableResult
-    func drain(_ ring: AudioRingBuffer, token: Int) -> Bool {
+    package func drain(_ ring: AudioRingBuffer, token: Int) -> Bool {
         guard token == activeToken, ring.drain(into: &pendingSamples, token: token) else { return false }
 
         let frameSamples = SpeechVADEngine.frameSamples
@@ -190,14 +218,18 @@ private final class VADPipelineWorker: @unchecked Sendable {
         guard totalFrames > 0 else { return false }
         let nowMs = MonotonicClock.nowMs()
         var peak: Float = 0
-        var events: [SpeechVADEngine.Event] = []
+        var batch = Output()
         for frameIndex in 0..<totalFrames {
             let end = pendingReadCursor + frameSamples
             let frameTime = nowMs - Double(totalFrames - 1 - frameIndex) * SpeechVADEngine.frameDurationMs
-            let frame = vad.processFrame(pendingSamples[pendingReadCursor..<end], timestampMs: frameTime)
+            let samples = pendingSamples[pendingReadCursor..<end]
+            let frame = vad.processFrame(samples, timestampMs: frameTime)
             pendingReadCursor = end
             peak = max(peak, frame.level)
-            if !frame.events.isEmpty { events.append(contentsOf: frame.events) }
+            for event in frame.events { append(event, to: &batch) }
+            if streamingActive && vad.inSpeech {
+                appendStreamingFrame(samples, to: &batch)
+            }
         }
 
         if pendingReadCursor == pendingSamples.count {
@@ -209,21 +241,23 @@ private final class VADPipelineWorker: @unchecked Sendable {
         }
 
         let sendLevel = lastAudioLevelAtMs == 0 || nowMs - lastAudioLevelAtMs >= 33
-        guard sendLevel || !events.isEmpty else { return false }
-        if sendLevel { lastAudioLevelAtMs = nowMs }
-        let batch = Output(events: events, level: sendLevel ? peak : nil)
-        return ready.withLock { output in
-            if output.events.isEmpty, output.level == nil {
+        guard sendLevel || !batch.items.isEmpty else { return false }
+        if sendLevel {
+            lastAudioLevelAtMs = nowMs
+            batch.level = peak
+        }
+        return ready.withLock { [batch] output in
+            if output.items.isEmpty, output.level == nil {
                 output = batch
                 return true
             }
-            output.events.append(contentsOf: batch.events)
+            output.items.append(contentsOf: batch.items)
             if let level = batch.level { output.level = level }
             return false
         }
     }
 
-    func flush(_ command: Command, ring: AudioRingBuffer, token: Int) -> Output {
+    package func flush(_ command: Command, ring: AudioRingBuffer, token: Int) -> Output {
         guard token == activeToken else { return Output() }
         drain(ring, token: token)
         var output = takeOutput()
@@ -234,11 +268,71 @@ private final class VADPipelineWorker: @unchecked Sendable {
         case .endPushToTalk:
             event = vad.endPushToTalk(extraSamples: takePendingSuffix())
         case .finishUtterance:
-            guard vad.inSpeech else { return output }
-            event = vad.finishUtterance(extraSamples: takePendingSuffix())
+            event = vad.inSpeech ? vad.finishUtterance(extraSamples: takePendingSuffix()) : nil
         }
-        if let event { output.events.append(event) }
+        if let event {
+            append(event, to: &output)
+        } else if command != .beginPushToTalk {
+            resetStreaming()
+        }
         return output
+    }
+
+    private func resetStreaming() {
+        streamingBuffer.removeAll(keepingCapacity: true)
+        streamingReadCursor = 0
+        streamingActive = false
+        streamingEmittedSamples = 0
+    }
+
+    private func append(_ event: SpeechVADEngine.Event, to output: inout Output) {
+        switch event {
+        case .speechStarted:
+            output.items.append(.event(event))
+            resetStreaming()
+            streamingActive = true
+            streamingBuffer.append(contentsOf: vad.currentSpeechBufferSnapshot())
+            emitFullChunks(to: &output)
+        case .utteranceCompleted(let samples, _):
+            // The final clip includes the sub-frame suffix and may trim trailing silence.
+            while streamingActive && streamingEmittedSamples < samples.count {
+                let end = min(streamingEmittedSamples + Self.streamingChunkSamples, samples.count)
+                output.items.append(.streamingChunk(Array(samples[streamingEmittedSamples..<end])))
+                streamingEmittedSamples = end
+            }
+            resetStreaming()
+            output.items.append(.event(event))
+        default:
+            output.items.append(.event(event))
+        }
+    }
+
+    private func appendStreamingFrame(_ frame: ArraySlice<Float>, to output: inout Output) {
+        let trackedCount = streamingEmittedSamples + streamingBuffer.count - streamingReadCursor
+        let added = vad.currentSpeechSampleCount - trackedCount
+        guard added > 0 else { return } // The onset snapshot already contains its triggering frame.
+        if added <= frame.count {
+            streamingBuffer.append(contentsOf: frame.prefix(added))
+        } else {
+            streamingBuffer.append(contentsOf: vad.takeRecentSpeechSamples(since: trackedCount))
+        }
+        emitFullChunks(to: &output)
+    }
+
+    private func emitFullChunks(to output: inout Output) {
+        while streamingBuffer.count - streamingReadCursor >= Self.streamingChunkSamples {
+            let end = streamingReadCursor + Self.streamingChunkSamples
+            output.items.append(.streamingChunk(Array(streamingBuffer[streamingReadCursor..<end])))
+            streamingReadCursor = end
+            streamingEmittedSamples += Self.streamingChunkSamples
+        }
+        if streamingReadCursor == streamingBuffer.count {
+            streamingBuffer.removeAll(keepingCapacity: true)
+            streamingReadCursor = 0
+        } else if streamingReadCursor >= Self.streamingChunkSamples {
+            streamingBuffer.removeFirst(streamingReadCursor)
+            streamingReadCursor = 0
+        }
     }
 
     private func takePendingSuffix() -> [Float] {
@@ -259,6 +353,8 @@ public final class AudioCaptureService {
         public var onEndpointCandidate: ([Float]) -> Void
         public var onEndpointCandidateRevoked: () -> Void
         public var onUtteranceAudioReady: ([Float], Double) -> Void
+        /// Confirmed 16 kHz mono PCM, including pre-roll and a possible short final chunk.
+        public var onStreamingAudioChunk: ([Float]) -> Void
 
         public init(
             onAudioLevel: @escaping (Float) -> Void = { _ in },
@@ -266,7 +362,8 @@ public final class AudioCaptureService {
             onPreview: @escaping ([Float]) -> Void = { _ in },
             onEndpointCandidate: @escaping ([Float]) -> Void = { _ in },
             onEndpointCandidateRevoked: @escaping () -> Void = {},
-            onUtteranceAudioReady: @escaping ([Float], Double) -> Void = { _, _ in }
+            onUtteranceAudioReady: @escaping ([Float], Double) -> Void = { _, _ in },
+            onStreamingAudioChunk: @escaping ([Float]) -> Void = { _ in }
         ) {
             self.onAudioLevel = onAudioLevel
             self.onSpeechStart = onSpeechStart
@@ -274,6 +371,7 @@ public final class AudioCaptureService {
             self.onEndpointCandidate = onEndpointCandidate
             self.onEndpointCandidateRevoked = onEndpointCandidateRevoked
             self.onUtteranceAudioReady = onUtteranceAudioReady
+            self.onStreamingAudioChunk = onStreamingAudioChunk
         }
     }
 
@@ -319,6 +417,8 @@ public final class AudioCaptureService {
     private var isListening = false
     private var callbacks = Callbacks()
     private var generation = 0
+    private var pendingDelivery: ArraySlice<VADPipelineWorker.Output.DeliveryItem> = []
+    private var pendingLevel: Float?
 
     public init() {}
 
@@ -345,6 +445,8 @@ public final class AudioCaptureService {
 
     private func resetPipeline() {
         generation &+= 1
+        pendingDelivery = []
+        pendingLevel = nil
         isPushToTalkActive = false
         ring.reset(token: generation)
         vadQueue.sync { [worker, generation, assistantBusy] in
@@ -515,27 +617,61 @@ public final class AudioCaptureService {
         }
     }
 
+    /// Exercise the same delivery and cancellation path without starting an audio engine.
+    package func testDeliver(using inputSamples: [Float], callbacks: Callbacks, pushToTalk: Bool = false) {
+        precondition(!isListening && inputSamples.count <= Self.maxQueuedSamples)
+        self.callbacks = callbacks
+        isListening = true
+        let token = generation
+        defer { if generation == token { stop() } }
+        if pushToTalk {
+            isPushToTalkActive = true
+            flush(.beginPushToTalk)
+        }
+        guard generation == token else { return }
+        if !inputSamples.isEmpty {
+            _ = ring.enqueue(samples: inputSamples, count: inputSamples.count, token: token)
+            vadQueue.sync { [worker, ring] in _ = worker.drain(ring, token: token) }
+            deliver(worker.takeOutput(), token: token)
+        }
+        if generation == token { finishUtterance() }
+    }
+
     @discardableResult
     private func deliver(_ output: VADPipelineWorker.Output, token: Int) -> Bool {
+        guard isListening, generation == token else { return false }
         var completed = false
-        for event in output.events {
+        // A callback may synchronously finish the utterance. Its tail and completion
+        // must follow any chunks still waiting in the outer batch.
+        if pendingDelivery.isEmpty {
+            pendingDelivery = output.items[...]
+        } else {
+            pendingDelivery.append(contentsOf: output.items)
+        }
+        if let level = output.level { pendingLevel = level }
+        while !pendingDelivery.isEmpty {
             // A callback may stop or restart capture before the rest of the batch.
             guard isListening, generation == token else { return completed }
-            switch event {
-            case .speechStarted:
+            switch pendingDelivery.removeFirst() {
+            case .streamingChunk(let samples):
+                callbacks.onStreamingAudioChunk(samples)
+            case .event(.speechStarted):
                 callbacks.onSpeechStart()
-            case .previewReady(let samples):
+            case .event(.previewReady(let samples)):
                 callbacks.onPreview(samples)
-            case .endpointCandidate(let samples):
+            case .event(.endpointCandidate(let samples)):
                 callbacks.onEndpointCandidate(samples)
-            case .endpointCandidateRevoked:
+            case .event(.endpointCandidateRevoked):
                 callbacks.onEndpointCandidateRevoked()
-            case .utteranceCompleted(let samples, let voiceEndMs):
+            case .event(.utteranceCompleted(let samples, let voiceEndMs)):
                 completed = true
                 callbacks.onUtteranceAudioReady(samples, voiceEndMs)
             }
         }
-        if isListening, generation == token, let level = output.level {
+        guard isListening, generation == token else { return completed }
+        pendingDelivery = []
+        if let level = pendingLevel {
+            pendingLevel = nil
             callbacks.onAudioLevel(level)
         }
         return completed

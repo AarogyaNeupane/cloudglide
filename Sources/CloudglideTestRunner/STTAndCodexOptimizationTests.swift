@@ -13,6 +13,9 @@ enum STTAndCodexOptimizationTests {
         try pcmSilencePaddingAndSanitization()
         try transcriptFiltering()
         try vocabularyPriorityAndLimits()
+        try customVocabularyParsing()
+        try await speechPreferences()
+        try streamSnapshotCleanup()
         try vocabularyCorrectionAccuracyAndBench()
         try await unloadedSpeechRuntime()
         try executableResolution()
@@ -21,6 +24,7 @@ enum STTAndCodexOptimizationTests {
         try jsonlCompactionBoundaries()
         try jsonlDeltaStress()
         try modelSettings()
+        try await registryReasoningEffort()
         try await astraRequestsAndStreamedDeltas()
         try await execFallbackSettingsAndCleanup()
         try await failedHandshakeRemovesWorkspace()
@@ -144,6 +148,76 @@ enum STTAndCodexOptimizationTests {
         }
         try expect(prompt.contains("Cloudglide") && prompt.contains("Codex") && !prompt.contains("Swift"))
         try expect(short.contains("word1") && short.count <= 64, "Respect the vocabulary character budget")
+    }
+
+    private static func customVocabularyParsing() throws {
+        let raw = "  Cloudglide , cloudGLIDE; VS  Code\n<|en|>Ghostty\r\nXcode\tCloud ; <|nospeech|>, xcode cloud "
+        try expectEqual(STT.parseCustomVocabulary(raw), ["Cloudglide", "VS Code", "Ghostty", "Xcode Cloud"])
+        try expectEqual(STT.parseCustomVocabulary(raw, maxTerms: 2), ["Cloudglide", "VS Code"])
+        try expectEqual(STT.parseCustomVocabulary(raw, maxTerms: 0), [])
+        let many = (1...30).map { "term\($0)" }
+        try expectEqual(STT.parseCustomVocabulary(many.joined(separator: ",")), Array(many.prefix(24)))
+        try expectEqual(STT.parseCustomVocabulary(""), [])
+        try expectEqual(STT.parseCustomVocabulary(" , ;\r\n\n\t<|nospeech|>"), [])
+    }
+
+    private static func speechPreferences() async throws {
+        let provider = STT()
+        await provider.setVocabularyHint(["Safari", "cloudglide"])
+        await provider.setUserVocabularyTerms([" Cloudglide ", "VS Code", "vs code"])
+        try expectEqual(await provider.effectiveVocabularyTerms(), ["Cloudglide", "VS Code", "Safari"])
+
+        let apps = (1...30).map { "App\($0)" }
+        await provider.setVocabularyHint(["VS CODE"] + apps)
+        try expectEqual(await provider.effectiveVocabularyTerms(), ["Cloudglide", "VS Code"] + Array(apps.prefix(22)))
+        await provider.setUserVocabularyTerms([])
+        try expectEqual(await provider.effectiveVocabularyTerms(), ["VS CODE"] + Array(apps.prefix(23)))
+        await provider.setVocabularyHint([])
+        try expectEqual(await provider.effectiveVocabularyTerms(), [])
+
+        try expectEqual(await provider.currentCleanTranscriptEnabled(), false)
+        await provider.setCleanTranscript(true)
+        try expectEqual(await provider.currentCleanTranscriptEnabled(), true)
+        await provider.setCleanTranscript(false)
+        try expectEqual(await provider.currentCleanTranscriptEnabled(), false)
+    }
+
+    private static func streamSnapshotCleanup() throws {
+        func snapshot(_ committed: String, _ tentative: String) -> STTStreamSnapshot {
+            STTStreamSnapshot(
+                fullText: committed + tentative, committedText: committed, tentativeText: tentative,
+                revision: 7, isFinal: false, resultChanged: true,
+                inputReceivedMs: 1_200, audioCommittedMs: 900, bufferedMs: 300
+            )
+        }
+
+        try expectEqual(STT.postProcessStreamSnapshot(snapshot("[MUSIC]", " <|nospeech|>")), snapshot("", ""))
+        try expectEqual(STT.postProcessStreamSnapshot(snapshot("Thanks for", " watching.")), snapshot("", ""))
+        try expectEqual(STT.postProcessStreamSnapshot(snapshot("Open Safari.", " Thanks for watching.")),
+                        snapshot("Open Safari.", ""))
+
+        let vocabulary = ["Cloudglide", "Ghostty"]
+        try expectEqual(STT.postProcessStreamSnapshot(snapshot("Open [music]  ", "ghosty"), vocabulary: vocabulary),
+                        snapshot("Open ", "Ghostty"))
+        try expectEqual(STT.postProcessStreamSnapshot(snapshot("open cloudgli ", "de now"), vocabulary: vocabulary),
+                        snapshot("open ", "Cloudglide now"))
+        try expectEqual(STT.postProcessStreamSnapshot(snapshot("Open [MU", "SIC] Safari")),
+                        snapshot("Open ", "Safari"))
+        try expectEqual(STT.postProcessStreamSnapshot(snapshot("open ghosty and launch cloud glide", ""), vocabulary: vocabulary),
+                        snapshot("open Ghostty and launch Cloudglide", ""))
+        for (prefix, suffix, committed, tentative) in [
+            ("[MUSIC] open", " (silence) Safari", "open", "Safari"),
+            ("open cloud glide", " then launch ghosty", "open Cloudglide", "then launch Ghostty"),
+            ("open ", "ghosty", "open", "Ghostty"),
+            ("open cloud", " glide now", "open", "Cloudglide now")
+        ] {
+            let result = STT.postProcessStreamSnapshot(snapshot(prefix, suffix), vocabulary: vocabulary)
+            try expectEqual(result.fullText, committed + " " + tentative, prefix + suffix)
+            try expectEqual(result.committedText + result.tentativeText, result.fullText)
+            // The space separating two words can belong to either side of the boundary.
+            try expectEqual(result.committedText.trimmingCharacters(in: .whitespaces), committed, prefix + suffix)
+            try expectEqual(result.tentativeText.trimmingCharacters(in: .whitespaces), tentative, prefix + suffix)
+        }
     }
 
     private static func vocabularyCorrectionAccuracyAndBench() throws {
@@ -403,6 +477,49 @@ enum STTAndCodexOptimizationTests {
         try expect(fallback.capabilities.availableModels.contains(astra))
         try expectEqual(fallback.reasoningEffort, "ultra")
         try expectEqual(fallback.effectiveServiceTier, "priority")
+    }
+
+    private static func registryReasoningEffort() async throws {
+        let key = ProviderRegistry.codexReasoningEffortKey
+        try expectEqual(key, "codexReasoningEffort")
+        for effort in ["low", "medium", "high", "ultra"] {
+            try expectEqual(ProviderRegistry.normalizedCodexReasoningEffort(" \t\(effort.capitalized)\n"), effort)
+        }
+        let invalid: [String?] = [nil, "", " \t\n", "none", "unsupported"]
+        for raw in invalid {
+            try expectEqual(ProviderRegistry.normalizedCodexReasoningEffort(raw), "low")
+        }
+
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key)
+        defer {
+            if let previous { defaults.set(previous, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        let id = "codex-subscription"
+        defaults.removeObject(forKey: key)
+        try expectEqual((ProviderRegistry.makeProvider(id: id) as? Codex)?.reasoningEffort, "low")
+        defaults.set(" HiGh\n", forKey: key)
+        let cases: [(String?, String)] = [(nil, "high"), ("  UlTra ", "ultra"), ("invalid", "low")]
+        for (effort, expected) in cases {
+            let made = ProviderRegistry.makeProvider(id: id, model: "gpt-6.3-astra", reasoningEffort: effort)
+            try expectEqual((made as? Codex)?.reasoningEffort, expected, "makeProvider")
+            let providers = ProviderRegistry.defaultProviders(reasoningEffort: effort)
+            try expectEqual(providers.compactMap { ($0 as? Codex)?.reasoningEffort }, [expected], "defaultProviders")
+            for preferredID in [id, nil] {
+                let candidates = ProviderRegistry.selectionCandidates(
+                    preferredID: preferredID, preferredModel: "gpt-6.3-astra", reasoningEffort: effort
+                )
+                let preferred = candidates.first as? Codex
+                try expectEqual(preferred?.model, "gpt-6.3-astra")
+                try expectEqual(preferred?.reasoningEffort, expected, "Preferred model")
+            }
+            // Exercise the Codex fallback without probing installed providers or requiring a login.
+            let selected = await ProviderRegistry.selectBestProvider(from: [], reasoningEffort: effort)
+            try expectEqual((selected.provider as? Codex)?.reasoningEffort, expected, "selectBestProvider")
+        }
+        defaults.set("invalid", forKey: key)
+        try expectEqual((ProviderRegistry.makeProvider(id: id) as? Codex)?.reasoningEffort, "low")
     }
 
     private static func astraRequestsAndStreamedDeltas() async throws {

@@ -138,6 +138,19 @@ public struct SpeechVADEngine: Sendable {
     /// Peak normalized correlation of the most recent analysis frame, or zero below the pitch gate.
     public private(set) var lastPitchPeriodicity: Float = 0
 
+    /// Includes pre-roll and any tentative onset. Wait for `speechStarted` before streaming.
+    public var currentSpeechSampleCount: Int { inSpeech ? speechSamples.count : 0 }
+
+    public func currentSpeechBufferSnapshot() -> [Float] {
+        inSpeech ? speechSamples : []
+    }
+
+    public func takeRecentSpeechSamples(since offset: Int) -> [Float] {
+        let clamped = max(0, offset)
+        guard inSpeech, clamped < speechSamples.count else { return [] }
+        return Array(speechSamples[clamped...])
+    }
+
     private var lastFrameTimestampMs: Double = 0
     private var leadIn = FloatRingBuffer(capacity: Self.leadInSamples)
     private var speechSamples: [Float] = []
