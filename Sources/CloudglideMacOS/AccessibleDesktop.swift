@@ -1294,10 +1294,13 @@ public enum AccessibleDesktop {
         let imageWidth = max(1, Int((display.cgBounds.width * 10.0).rounded()))
         let imageHeight = max(1, Int((display.cgBounds.height * 10.0).rounded()))
 
-        let normX = (cgPoint.x - display.cgBounds.minX) / display.cgBounds.width
-        let normY = (cgPoint.y - display.cgBounds.minY) / display.cgBounds.height
-        let px = min(max(normX * Double(imageWidth), 0.0), Double(imageWidth - 1))
-        let py = min(max(normY * Double(imageHeight), 0.0), Double(imageHeight - 1))
+        let mapper = CoordinateMapper(primaryDisplayHeight: primaryHeight)
+        let pixelPoint = mapper.cgScreenPointToImagePixel(
+            point: cgPoint,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            display: display
+        )
 
         let frame = ScreenFrame(
             sequence: 0,
@@ -1312,8 +1315,76 @@ public enum AccessibleDesktop {
         )
         return SyntheticInputContext(
             frame: frame,
-            mapper: CoordinateMapper(primaryDisplayHeight: primaryHeight),
-            pixelPoint: Point2D(x: px, y: py)
+            mapper: mapper,
+            pixelPoint: pixelPoint
+        )
+    }
+
+    /// Pure control candidate descriptor for deterministic targeting, visibility, and icon-button scoring tests.
+    package struct ControlCandidateSpec: Sendable {
+        package let role: String
+        package let subrole: String
+        package let isHidden: Bool
+        package let isEnabled: Bool
+        package let supportsPress: Bool
+        package let title: String
+        package let description: String
+        package let help: String
+        package let placeholder: String
+        package let value: String
+        package let extraTexts: [String]
+        package let frame: Rect2D?
+
+        package init(
+            role: String = "AXButton",
+            subrole: String = "",
+            isHidden: Bool = false,
+            isEnabled: Bool = true,
+            supportsPress: Bool = true,
+            title: String = "",
+            description: String = "",
+            help: String = "",
+            placeholder: String = "",
+            value: String = "",
+            extraTexts: [String] = [],
+            frame: Rect2D?
+        ) {
+            self.role = role
+            self.subrole = subrole
+            self.isHidden = isHidden
+            self.isEnabled = isEnabled
+            self.supportsPress = supportsPress
+            self.title = title
+            self.description = description
+            self.help = help
+            self.placeholder = placeholder
+            self.value = value
+            self.extraTexts = extraTexts
+            self.frame = frame
+        }
+    }
+
+    package struct ControlEvaluation: Sendable, Equatable {
+        package let score: Int
+        package let targetPoint: Point2D
+        package let visibleRatio: Double
+    }
+
+    /// Evaluates a candidate control using the exact same matching, icon-button, role-hint, and
+    /// on-screen visibility/bounds scoring used by live Accessibility targeting.
+    package static func evaluateControlCandidate(
+        _ spec: ControlCandidateSpec,
+        query: String,
+        hint: DesktopRequest.ControlHint = .any,
+        windowFrame: Rect2D?,
+        displays: [DisplayDescriptor]
+    ) -> ControlEvaluation? {
+        AXInspector.evaluateCandidate(
+            spec,
+            query: query,
+            hint: hint,
+            windowFrame: windowFrame,
+            displays: displays
         )
     }
 
@@ -1468,14 +1539,25 @@ private enum AXInspector {
     private static let sheetsAttribute = "AXSheets"
     private static let windowAttributes = [
         kAXTitleAttribute, kAXRoleAttribute, kAXSubroleAttribute,
-        kAXPositionAttribute, kAXSizeAttribute, sheetsAttribute
+        kAXPositionAttribute, kAXSizeAttribute, sheetsAttribute, kAXChildrenAttribute
     ]
     private static let sheetAttributes = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute
     ]
     private static let controlAttributes = [
         "AXHidden", kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXTitleAttribute,
-        kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute, "AXPlaceholderValue"
+        kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute, "AXPlaceholderValue",
+        kAXPositionAttribute, kAXSizeAttribute, kAXTitleUIElementAttribute
+    ]
+    private static let controlTreeAttributes = controlAttributes + [
+        kAXVisibleChildrenAttribute, kAXChildrenAttribute
+    ]
+    private static let leafControlRoles: Set<String> = [
+        "AXStaticText", "AXImage", "AXScrollBar", "AXValueIndicator",
+        "AXSplitter", "AXProgressIndicator", "AXIncrementor"
+    ]
+    private static let potentialCustomControlRoles: Set<String> = [
+        "AXGroup", "AXGenericElement", "AXUnknown", "AXOutlineRow", "AXRow", "AXCell"
     ]
     // Keep the first eight fields in the order expected by collectContextLabels.
     private static let contextAttributes = [
@@ -1526,7 +1608,7 @@ private enum AXInspector {
         let windowTitle = window.string(0) ?? ""
 
         // If an attached sheet is active, inspect it as the active surface (including dialog text).
-        let activeSheetEl = window.elements(5).first ?? sheetChild(of: rootWindow)
+        let activeSheetEl = window.elements(5).first ?? sheetChild(in: window.elements(6))
         let sheet = activeSheetEl.map { AXBatch($0, sheetAttributes) }
         let activeRoot = activeSheetEl ?? rootWindow
         let activeRole = sheet?.string(0) ?? window.string(1) ?? ""
@@ -1562,11 +1644,17 @@ private enum AXInspector {
             let el = current.element
             let depth = current.depth
 
-            let node = AXBatch(el, controlAttributes)
+            let fetchChildren = depth < maxTraversalDepth
+            let node = AXBatch(el, fetchChildren ? controlTreeAttributes : controlAttributes)
             if node.bool(0) == true { continue }
 
+            let role = node.string(1) ?? ""
+            let isLeaf = leafControlRoles.contains(role)
+            let prefetchedChildren: [AXUIElement] = (fetchChildren && !isLeaf)
+                ? node.preferredChildren(visibleIndex: 12, allIndex: 13, limit: maxChildrenPerNode)
+                : []
+
             if depth > 0 {
-                let role = node.string(1) ?? ""
                 let title = node.string(4) ?? ""
                 let shortVal = node.shortString(6)
 
@@ -1593,14 +1681,15 @@ private enum AXInspector {
                         return supports
                     }
 
-                    // Gather child text / titleUIElement only when needed for interactive controls.
+                    // Gather child text / titleUIElement from the already-fetched batch without redundant IPC.
                     var extraTexts: [String] = []
                     if title.isEmpty && desc.isEmpty {
-                        if let titleElText = titleText(of: copyElement(el, kAXTitleUIElementAttribute)), !titleElText.isEmpty {
+                        if let titleElText = titleText(of: node.element(11)), !titleElText.isEmpty {
                             extraTexts.append(titleElText)
                         }
-                        if roleClickable || resolveSupportsPress() {
-                            extraTexts.append(contentsOf: immediateStaticTexts(of: el, limit: 4))
+                        if !prefetchedChildren.isEmpty,
+                           (roleClickable || (potentialCustomControlRoles.contains(role) && prefetchedChildren.count <= 8 && resolveSupportsPress())) {
+                            extraTexts.append(contentsOf: immediateStaticTexts(in: prefetchedChildren, limit: 4))
                         }
                     }
 
@@ -1619,7 +1708,7 @@ private enum AXInspector {
                         let supportsPress = resolveSupportsPress()
                         let isDirectlyActionable = roleClickable || supportsPress
                         let subrole = node.string(2) ?? ""
-                        let totalScore = applyRoleHint(
+                        let roleScore = applyRoleHint(
                             baseScore: baseScore,
                             hint: hint,
                             role: role,
@@ -1627,12 +1716,13 @@ private enum AXInspector {
                             supportsPress: supportsPress
                         )
 
-                        if totalScore >= 72 {
+                        if roleScore >= 72 {
                             // If a static text matched during a click request, promote to its pressable parent if available.
                             let resolvedEl: AXUIElement?
                             let resolvedRole: String
                             let resolvedSubrole: String
                             let resolvedPress: Bool
+                            let usedSelfElement: Bool
 
                             if requireActionable && !isDirectlyActionable {
                                 if let parent = findActionableAncestor(of: el, maxHops: 3) {
@@ -1640,54 +1730,60 @@ private enum AXInspector {
                                     resolvedRole = parent.role
                                     resolvedSubrole = parent.subrole
                                     resolvedPress = parent.supportsPress
+                                    usedSelfElement = false
                                 } else {
                                     resolvedEl = nil
                                     resolvedRole = role
                                     resolvedSubrole = subrole
                                     resolvedPress = false
+                                    usedSelfElement = false
                                 }
                             } else {
                                 resolvedEl = el
                                 resolvedRole = role
                                 resolvedSubrole = subrole
                                 resolvedPress = supportsPress
+                                usedSelfElement = true
                             }
 
                             if let targetEl = resolvedEl,
-                               let rawFrame = copyFrame(targetEl),
-                               let visiblePoint = visiblePointOnScreen(for: rawFrame, windowFrame: activeFrame, displays: displays) {
-                                let allLabels = ([title, desc, placeholder, shortVal, help] + extraTexts)
-                                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                    .filter { !$0.isEmpty }
-                                let displayName = [title, desc]
-                                    .first(where: { !$0.isEmpty })
-                                    ?? extraTexts.first
-                                    ?? (!placeholder.isEmpty ? placeholder : nil)
-                                    ?? (!shortVal.isEmpty ? shortVal : nil)
-                                    ?? query
+                               let rawFrame = usedSelfElement ? node.frame(at: 9) : copyFrame(targetEl),
+                               let placement = visiblePlacement(for: rawFrame, windowFrame: activeFrame, displays: displays) {
+                                let finalScore = roleScore + visibilityScoreAdjustment(visibleRatio: placement.visibleRatio)
+                                if finalScore >= 72 {
+                                    let allLabels = ([title, desc, placeholder, shortVal, help] + extraTexts)
+                                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                        .filter { !$0.isEmpty }
+                                    let displayName = [title, desc]
+                                        .first(where: { !$0.isEmpty })
+                                        ?? extraTexts.first
+                                        ?? (!placeholder.isEmpty ? placeholder : nil)
+                                        ?? (!help.isEmpty ? help : nil)
+                                        ?? (!shortVal.isEmpty ? shortVal : nil)
+                                        ?? query
 
-                                candidates.append(AXCandidate(
-                                    element: AXElementBox(raw: targetEl),
-                                    displayName: String(displayName.prefix(64)),
-                                    role: resolvedRole,
-                                    subrole: resolvedSubrole,
-                                    value: shortVal,
-                                    allLabels: allLabels,
-                                    frame: rawFrame,
-                                    targetPoint: visiblePoint,
-                                    windowTitle: windowTitle,
-                                    supportsAXPress: resolvedPress,
-                                    score: totalScore
-                                ))
+                                    candidates.append(AXCandidate(
+                                        element: AXElementBox(raw: targetEl),
+                                        displayName: String(displayName.prefix(64)),
+                                        role: resolvedRole,
+                                        subrole: resolvedSubrole,
+                                        value: shortVal,
+                                        allLabels: allLabels,
+                                        frame: rawFrame,
+                                        targetPoint: placement.point,
+                                        windowTitle: windowTitle,
+                                        supportsAXPress: resolvedPress,
+                                        score: finalScore
+                                    ))
+                                }
                             }
                         }
                     }
                 }
             }
 
-            guard depth < maxTraversalDepth else { continue }
-            let children = copyPreferredChildren(of: el, limit: maxChildrenPerNode)
-            for child in children {
+            guard fetchChildren, !isLeaf else { continue }
+            for child in prefetchedChildren {
                 if queue.count >= maxTraversalNodes * 2 { break }
                 queue.append((child, depth + 1))
             }
@@ -1728,7 +1824,7 @@ private enum AXInspector {
         guard let rootWindow = focusedOrMainWindow(of: axApp) else { return nil }
         let window = AXBatch(rootWindow, windowAttributes)
         guard window.succeeded else { return nil }
-        let activeSheetEl = window.elements(5).first ?? sheetChild(of: rootWindow)
+        let activeSheetEl = window.elements(5).first ?? sheetChild(in: window.elements(6))
         let activeRoot = activeSheetEl ?? rootWindow
         let sheet = activeSheetEl.map { AXBatch($0, sheetAttributes) }
         guard sheet?.succeeded != false else { return nil }
@@ -1743,7 +1839,7 @@ private enum AXInspector {
         guard AXUIElementGetPid(el, &elPID) == .success, elPID == expectedApp.pid else {
             return nil
         }
-        let target = AXBatch(el, controlAttributes + [kAXPositionAttribute, kAXSizeAttribute, kAXTitleUIElementAttribute])
+        let target = AXBatch(el, controlAttributes + [kAXChildrenAttribute])
         guard target.bool(0) != true else { return nil }
         guard target.bool(3) != false else { return nil }
 
@@ -1796,7 +1892,7 @@ private enum AXInspector {
         if let titleElText = titleText(of: target.element(11)), !titleElText.isEmpty {
             freshExtra.append(titleElText)
         }
-        freshExtra.append(contentsOf: immediateStaticTexts(of: el, limit: 4))
+        freshExtra.append(contentsOf: immediateStaticTexts(in: target.elements(12, limit: 8), limit: 4))
         let freshLabels = ([freshTitle, freshDesc, freshPlaceholder, freshVal, freshHelp] + freshExtra)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -2001,8 +2097,10 @@ private enum AXInspector {
     static func findScrollContext(app: FocusedAppInfo, displays: [DisplayDescriptor]) async throws -> AXScrollTarget? {
         let axApp = createAppElement(pid: app.pid)
         guard let rootWindow = focusedOrMainWindow(of: axApp) else { return nil }
-        let activeRoot = copyElementArray(rootWindow, sheetsAttribute).first ?? sheetChild(of: rootWindow) ?? rootWindow
-        guard let winFrame = copyFrame(activeRoot),
+        let rootBatch = AXBatch(rootWindow, [sheetsAttribute, kAXChildrenAttribute, kAXPositionAttribute, kAXSizeAttribute])
+        let activeSheet = rootBatch.elements(0).first ?? sheetChild(in: rootBatch.elements(1))
+        let activeRoot = activeSheet ?? rootWindow
+        guard let winFrame = (activeSheet != nil ? copyFrame(activeRoot) : rootBatch.frame(at: 2)),
               let fallbackPoint = visiblePointOnScreen(for: winFrame, windowFrame: winFrame, displays: displays) else {
             return nil
         }
@@ -2029,7 +2127,13 @@ private enum AXInspector {
             head += 1
             visited += 1
 
-            let scrollNode = AXBatch(el, [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute])
+            let fetchChildren = depth < 8
+            let scrollNode = AXBatch(
+                el,
+                fetchChildren
+                    ? [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+                    : [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute]
+            )
             let role = scrollNode.string(0) ?? ""
             if role == "AXScrollArea" || role == "AXWebArea" {
                 if let frame = scrollNode.frame(at: 1),
@@ -2043,8 +2147,8 @@ private enum AXInspector {
                 }
             }
 
-            guard depth < 8 else { continue }
-            for child in copyPreferredChildren(of: el, limit: 40) {
+            guard fetchChildren else { continue }
+            for child in scrollNode.preferredChildren(visibleIndex: 3, allIndex: 4, limit: 40) {
                 if queue.count >= 400 { break }
                 queue.append((child, depth + 1))
             }
@@ -2176,6 +2280,69 @@ private enum AXInspector {
 
     // MARK: - Scoring & Deduplication
 
+    static func evaluateCandidate(
+        _ spec: AccessibleDesktop.ControlCandidateSpec,
+        query: String,
+        hint: DesktopRequest.ControlHint,
+        windowFrame: Rect2D?,
+        displays: [DisplayDescriptor]
+    ) -> AccessibleDesktop.ControlEvaluation? {
+        guard !spec.isHidden, spec.isEnabled else { return nil }
+        let queryFolded = DesktopRequest.fold(query)
+        let queryTokens = DesktopRequest.tokens(query)
+        guard !queryFolded.isEmpty, !queryTokens.isEmpty else { return nil }
+        guard let frame = spec.frame,
+              let placement = visiblePlacement(for: frame, windowFrame: windowFrame, displays: displays) else {
+            return nil
+        }
+
+        let baseScore = baseMatchScore(
+            queryFolded: queryFolded,
+            queryTokens: queryTokens,
+            title: spec.title,
+            description: spec.description,
+            extraTexts: spec.extraTexts,
+            placeholder: spec.placeholder,
+            value: spec.value,
+            help: spec.help
+        )
+        guard baseScore > 0 else { return nil }
+
+        let roleScore = applyRoleHint(
+            baseScore: baseScore,
+            hint: hint,
+            role: spec.role,
+            subrole: spec.subrole,
+            supportsPress: spec.supportsPress
+        )
+        let finalScore = roleScore + visibilityScoreAdjustment(visibleRatio: placement.visibleRatio)
+        guard finalScore >= 72 else { return nil }
+        return AccessibleDesktop.ControlEvaluation(
+            score: finalScore,
+            targetPoint: placement.point,
+            visibleRatio: placement.visibleRatio
+        )
+    }
+
+    private static let shortcutGlyphs = CharacterSet(charactersIn: "⌘⇧⌥⌃⌫⏎⎋⇥")
+
+    private static func stripShortcutSuffix(_ label: String) -> String? {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix(")"),
+              let openRange = trimmed.range(of: " (", options: .backwards) else {
+            return nil
+        }
+        let inner = String(trimmed[openRange.upperBound..<trimmed.index(before: trimmed.endIndex)])
+        guard !inner.isEmpty else { return nil }
+        let hasShortcutGlyph = inner.unicodeScalars.contains { shortcutGlyphs.contains($0) }
+        let lowerInner = inner.lowercased()
+        let hasModifierWord = lowerInner.contains("cmd") || lowerInner.contains("ctrl")
+            || lowerInner.contains("opt") || lowerInner.contains("shift") || lowerInner.contains("alt")
+        guard hasShortcutGlyph || hasModifierWord else { return nil }
+        let prefix = String(trimmed[..<openRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix.isEmpty ? nil : prefix
+    }
+
     private static func baseMatchScore(
         queryFolded: String,
         queryTokens: [String],
@@ -2188,20 +2355,41 @@ private enum AXInspector {
     ) -> Int {
         let primarySources = [title, description] + extraTexts
         let secondarySources = [placeholder, value]
-        let tertiarySources = [help]
 
         var bestBase = 0
         for src in primarySources where !src.isEmpty {
             bestBase = max(bestBase, matchScore(label: src, queryFolded: queryFolded, queryTokens: queryTokens, exactScore: 100))
         }
+        if !description.isEmpty, let stripped = stripShortcutSuffix(description) {
+            bestBase = max(bestBase, matchScore(label: stripped, queryFolded: queryFolded, queryTokens: queryTokens, exactScore: 98))
+        }
         for src in secondarySources where !src.isEmpty {
             bestBase = max(bestBase, matchScore(label: src, queryFolded: queryFolded, queryTokens: queryTokens, exactScore: 92))
         }
-        for src in tertiarySources where !src.isEmpty {
-            bestBase = max(bestBase, matchScore(label: src, queryFolded: queryFolded, queryTokens: queryTokens, exactScore: 76))
+        if !help.isEmpty {
+            // Icon-only controls commonly leave AXTitle empty and expose their human label via AXDescription or AXHelp.
+            let helpExactScore: Int
+            if title.isEmpty && description.isEmpty {
+                helpExactScore = 94
+            } else if title.isEmpty {
+                helpExactScore = 88
+            } else {
+                helpExactScore = 78
+            }
+            bestBase = max(bestBase, matchScore(label: help, queryFolded: queryFolded, queryTokens: queryTokens, exactScore: helpExactScore))
+            if let stripped = stripShortcutSuffix(help) {
+                bestBase = max(bestBase, matchScore(label: stripped, queryFolded: queryFolded, queryTokens: queryTokens, exactScore: helpExactScore - 2))
+            }
         }
 
         return bestBase
+    }
+
+    private static func visibilityScoreAdjustment(visibleRatio: Double) -> Int {
+        if visibleRatio >= 0.85 { return 0 }
+        if visibleRatio >= 0.50 { return -4 }
+        if visibleRatio >= 0.25 { return -8 }
+        return -14
     }
 
     private static func applyRoleHint(
@@ -2353,10 +2541,6 @@ private enum AXInspector {
         return windows.element(0) ?? windows.element(1)
     }
 
-    private static func sheetChild(of window: AXUIElement) -> AXUIElement? {
-        sheetChild(in: copyElementArray(window, kAXChildrenAttribute))
-    }
-
     private static func sheetChild(in children: [AXUIElement]) -> AXUIElement? {
         children.prefix(12).first { copyString($0, kAXRoleAttribute) == "AXSheet" }
     }
@@ -2429,15 +2613,18 @@ private enum AXInspector {
         return (interArea / minArea) >= 0.65
     }
 
-    private static func visiblePointOnScreen(
+    private static func visiblePlacement(
         for rect: Rect2D,
         windowFrame: Rect2D?,
         displays: [DisplayDescriptor]
-    ) -> Point2D? {
+    ) -> (point: Point2D, visibleRatio: Double)? {
         guard rect.width >= 4, rect.height >= 4,
               rect.x.isFinite, rect.y.isFinite, rect.width.isFinite, rect.height.isFinite else {
             return nil
         }
+
+        let rawArea = rect.width * rect.height
+        guard rawArea > 0, rawArea.isFinite else { return nil }
 
         var visible = rect
         if let win = windowFrame, win.width > 0, win.height > 0 {
@@ -2449,17 +2636,32 @@ private enum AXInspector {
             visible = Rect2D(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
         }
 
+        var bestMatch: (point: Point2D, area: Double)?
         for display in displays {
             let b = display.cgBounds
             let minX = max(visible.minX, b.minX)
             let minY = max(visible.minY, b.minY)
             let maxX = min(visible.maxX, b.maxX)
             let maxY = min(visible.maxY, b.maxY)
-            if maxX - minX >= 4 && maxY - minY >= 4 {
-                return Point2D(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5)
+            let w = maxX - minX
+            let h = maxY - minY
+            if w >= 4 && h >= 4 {
+                let area = w * h
+                if bestMatch == nil || area > bestMatch!.area {
+                    bestMatch = (Point2D(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5), area)
+                }
             }
         }
-        return nil
+        guard let best = bestMatch else { return nil }
+        return (best.point, min(1.0, max(0.0, best.area / rawArea)))
+    }
+
+    private static func visiblePointOnScreen(
+        for rect: Rect2D,
+        windowFrame: Rect2D?,
+        displays: [DisplayDescriptor]
+    ) -> Point2D? {
+        visiblePlacement(for: rect, windowFrame: windowFrame, displays: displays)?.point
     }
 
     // An absent focus is normal. A failed batch must not pass as an empty set of safety labels.
@@ -2500,7 +2702,13 @@ private enum AXInspector {
             let (el, depth) = queue[head]
             head += 1
             visited += 1
-            let attributes = AXBatch(el, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXSubroleAttribute])
+            let fetchChildren = depth < 9
+            let attributes = AXBatch(
+                el,
+                fetchChildren
+                    ? [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXSubroleAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+                    : [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXSubroleAttribute]
+            )
             let role = attributes.string(0) ?? ""
             if role == "AXStaticText" || role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" {
                 let val = attributes.shortString(1)
@@ -2511,8 +2719,8 @@ private enum AXInspector {
                     texts.append(text)
                 }
             }
-            guard depth < 9 else { continue }
-            for child in copyPreferredChildren(of: el, limit: 24) {
+            guard fetchChildren else { continue }
+            for child in attributes.preferredChildren(visibleIndex: 5, allIndex: 6, limit: 24) {
                 queue.append((child, depth + 1))
             }
         }
@@ -2596,7 +2804,13 @@ private enum AXInspector {
                 head += 1
                 visited += 1
 
-                let node = AXBatch(current.element, ["AXHidden", kAXRoleAttribute])
+                let fetchChildren = current.depth < 3
+                let node = AXBatch(
+                    current.element,
+                    fetchChildren
+                        ? ["AXHidden", kAXRoleAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+                        : ["AXHidden", kAXRoleAttribute]
+                )
                 if node.bool(0) == true { continue }
                 let role = node.string(1) ?? ""
 
@@ -2613,10 +2827,10 @@ private enum AXInspector {
                     }
                 }
 
-                guard current.depth < 3 else { continue }
+                guard fetchChildren else { continue }
                 if leafRoles.contains(role) { continue }
                 let childLimit = (role == "AXMenu") ? 32 : 16
-                for child in copyPreferredChildren(of: current.element, limit: childLimit) {
+                for child in node.preferredChildren(visibleIndex: 2, allIndex: 3, limit: childLimit) {
                     if queue.count >= 80 { break }
                     queue.append((child, current.depth + 1, current.fromShownMenu && role == "AXMenu"))
                 }
@@ -2652,7 +2866,12 @@ private enum AXInspector {
                 let depth = current.depth
 
                 if depth > 0, let activeRoot, CFEqual(el, activeRoot) { continue }
-                let node = AXBatch(el, ["AXHidden", kAXRoleAttribute, "AXShownMenuUIElement"])
+                let node = AXBatch(
+                    el,
+                    depth <= maxDepth
+                        ? ["AXHidden", kAXRoleAttribute, "AXShownMenuUIElement", kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+                        : ["AXHidden", kAXRoleAttribute, "AXShownMenuUIElement"]
+                )
                 if depth > 0 && node.bool(0) == true { continue }
 
                 let role = node.string(1) ?? ""
@@ -2692,12 +2911,10 @@ private enum AXInspector {
 
                 let children: [AXUIElement]
                 if depth == 0 {
-                    let direct = copyElementArray(el, kAXChildrenAttribute)
-                    children = direct.isEmpty
-                        ? Array(copyElementArray(el, kAXVisibleChildrenAttribute).prefix(childLimit))
-                        : Array(direct.prefix(childLimit))
+                    let direct = node.elements(4, limit: childLimit)
+                    children = direct.isEmpty ? node.elements(3, limit: childLimit) : direct
                 } else {
-                    children = copyPreferredChildren(of: el, limit: childLimit)
+                    children = node.preferredChildren(visibleIndex: 3, allIndex: 4, limit: childLimit)
                 }
 
                 for child in children {
@@ -2723,7 +2940,13 @@ private enum AXInspector {
             let (el, depth) = queue[head]
             head += 1
             visited += 1
-            let attributes = AXBatch(el, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXSubroleAttribute])
+            let fetchChildren = depth < 5
+            let attributes = AXBatch(
+                el,
+                fetchChildren
+                    ? [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXSubroleAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+                    : [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXSubroleAttribute]
+            )
             if attributes.string(0) == "AXStaticText" {
                 let val = attributes.shortString(1)
                 let title = attributes.string(2) ?? ""
@@ -2732,17 +2955,17 @@ private enum AXInspector {
                     texts.append(text)
                 }
             }
-            guard depth < 5 else { continue }
-            for child in copyPreferredChildren(of: el, limit: 16) {
+            guard fetchChildren else { continue }
+            for child in attributes.preferredChildren(visibleIndex: 4, allIndex: 5, limit: 16) {
                 queue.append((child, depth + 1))
             }
         }
         return texts
     }
 
-    private static func immediateStaticTexts(of element: AXUIElement, limit: Int) -> [String] {
+    private static func immediateStaticTexts(in children: [AXUIElement], limit: Int) -> [String] {
         var out: [String] = []
-        for child in copyElementArray(element, kAXChildrenAttribute).prefix(8) {
+        for child in children.prefix(8) {
             let attributes = AXBatch(child, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXSubroleAttribute])
             if attributes.string(0) == "AXStaticText" {
                 let text = attributes.shortString(1)
@@ -2766,16 +2989,27 @@ private enum AXInspector {
             let (el, depth) = queue[head]
             head += 1
             visited += 1
+            let fetchChildren = depth < 3
             if depth > 0 {
-                let attributes = AXBatch(el, [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute])
+                let attributes = AXBatch(
+                    el,
+                    fetchChildren
+                        ? [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+                        : [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute]
+                )
                 let role = attributes.string(0) ?? ""
                 if role != "AXScrollBar" && role != "AXValueIndicator", let frame = attributes.frame(at: 1) {
                     samples.append((AXElementBox(raw: el), Point2D(x: frame.x, y: frame.y)))
                 }
-            }
-            guard depth < 3 else { continue }
-            for child in copyPreferredChildren(of: el, limit: 10) {
-                queue.append((child, depth + 1))
+                guard fetchChildren else { continue }
+                for child in attributes.preferredChildren(visibleIndex: 3, allIndex: 4, limit: 10) {
+                    queue.append((child, depth + 1))
+                }
+            } else {
+                let batch = AXBatch(el, [kAXVisibleChildrenAttribute, kAXChildrenAttribute])
+                for child in batch.preferredChildren(visibleIndex: 0, allIndex: 1, limit: 10) {
+                    queue.append((child, depth + 1))
+                }
             }
         }
         return samples
@@ -2789,7 +3023,13 @@ private enum AXInspector {
             let (el, depth) = queue[head]
             head += 1
             visited += 1
-            let group = AXBatch(el, [kAXRoleAttribute, kAXTabsAttribute])
+            let fetchChildren = depth < 5
+            let group = AXBatch(
+                el,
+                fetchChildren
+                    ? [kAXRoleAttribute, kAXTabsAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+                    : [kAXRoleAttribute, kAXTabsAttribute]
+            )
             if group.string(0) == "AXTabGroup" {
                 for tab in group.elements(1).prefix(32) {
                     let attributes = AXBatch(tab, [
@@ -2804,8 +3044,8 @@ private enum AXInspector {
                     }
                 }
             }
-            guard depth < 5 else { continue }
-            for child in copyPreferredChildren(of: el, limit: 20) {
+            guard fetchChildren else { continue }
+            for child in group.preferredChildren(visibleIndex: 2, allIndex: 3, limit: 20) {
                 queue.append((child, depth + 1))
             }
         }
@@ -2837,14 +3077,6 @@ private enum AXInspector {
         guard let appEl = copyElement(system, kAXFocusedApplicationAttribute) else { return nil }
         var pid: pid_t = 0
         return AXUIElementGetPid(appEl, &pid) == .success ? pid : nil
-    }
-
-    private static func copyPreferredChildren(of element: AXUIElement, limit: Int) -> [AXUIElement] {
-        let visible = copyElementArray(element, kAXVisibleChildrenAttribute)
-        if !visible.isEmpty {
-            return Array(visible.prefix(limit))
-        }
-        return Array(copyElementArray(element, kAXChildrenAttribute).prefix(limit))
     }
 
     private static func copyElement(_ element: AXUIElement, _ attr: String) -> AXUIElement? {
@@ -2934,6 +3166,12 @@ private extension AXBatch {
               Int(exactly: origin.x.rounded()) != nil, Int(exactly: origin.y.rounded()) != nil,
               Int(exactly: size.width.rounded()) != nil, Int(exactly: size.height.rounded()) != nil else { return nil }
         return Rect2D(x: Double(origin.x), y: Double(origin.y), width: Double(size.width), height: Double(size.height))
+    }
+
+    func preferredChildren(visibleIndex: Int, allIndex: Int, limit: Int) -> [AXUIElement] {
+        let visible = elements(visibleIndex, limit: limit)
+        if !visible.isEmpty { return visible }
+        return elements(allIndex, limit: limit)
     }
 }
 
