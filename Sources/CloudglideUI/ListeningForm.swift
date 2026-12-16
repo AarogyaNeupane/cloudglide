@@ -2,6 +2,7 @@ import Combine
 import CryptoKit
 import Darwin
 import MetalKit
+import os
 import SwiftUI
 
 /// Mirrors the Metal constant buffer. The two arrays begin at bytes 0 and 112
@@ -177,14 +178,18 @@ package struct ListeningForm: View, Animatable {
             }
         }
         .frame(width: MarkFrame.size.width, height: MarkFrame.size.height)
-        .task { film.renderer = await FilmRenderer.shared.value }
+        .task {
+            if film.renderer == nil {
+                film.renderer = await FilmRenderer.shared.value
+            }
+        }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }
 
 @MainActor private final class FilmState: ObservableObject {
-    @Published var renderer: FilmRenderer?
+    @Published var renderer: FilmRenderer? = FilmRenderer.cached
     @Published var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     var laneOrigin: Double?
 }
@@ -215,7 +220,13 @@ private struct FilmInputs: Equatable {
 
 /// Only the ink is shaded. Devices without Metal keep the same animated silhouette.
 private final class FilmRenderer: @unchecked Sendable {
-    static let shared = Task.detached(priority: .userInitiated) { try? FilmRenderer() }
+    private static let cachedLock = OSAllocatedUnfairLock<FilmRenderer?>(initialState: nil)
+    static var cached: FilmRenderer? { cachedLock.withLock { $0 } }
+    static let shared = Task.detached(priority: .userInitiated) {
+        let renderer = try? FilmRenderer()
+        if let renderer { cachedLock.withLock { $0 = renderer } }
+        return renderer
+    }
     let device: any MTLDevice
     let queue: any MTLCommandQueue
     let pipeline: any MTLRenderPipelineState
@@ -286,7 +297,10 @@ private final class FilmRenderer: @unchecked Sendable {
 
     @MainActor func draw(_ frame: MarkFrame, in view: MTKView) {
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
-              let buffer = queue.makeCommandBuffer(), let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+              let buffer = queue.makeCommandBuffer() else { return }
+        // The full-screen triangle writes every pixel in filmInk (blending disabled), so TBDR needs no tile clear.
+        pass.colorAttachments[0].loadAction = .dontCare
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.setRenderPipelineState(pipeline)
         var material = frame.material
         encoder.setFragmentBytes(&material, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
@@ -398,9 +412,18 @@ private struct FilmView: NSViewRepresentable {
     }
 
     final class Surface: MTKView, MTKViewDelegate {
+        private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         var configuration: FilmView? {
             didSet {
-                if oldValue?.inputs != configuration?.inputs { updatePlayback() }
+                guard let next = configuration?.inputs, oldValue?.inputs != next else { return }
+                if let previous = oldValue?.inputs,
+                   previous.idle == next.idle,
+                   previous.reduced == next.reduced {
+                    // During active animations the display link already draws the updated inputs on the next tick.
+                    if enableSetNeedsDisplay { needsDisplay = true }
+                    return
+                }
+                updatePlayback()
             }
         }
 
@@ -426,6 +449,7 @@ private struct FilmView: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let window {
+                lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
                 for name in Self.windowEvents {
                     NotificationCenter.default.addObserver(self, selector: #selector(windowChanged(_:)), name: name, object: window)
                 }
@@ -438,7 +462,12 @@ private struct FilmView: NSViewRepresentable {
         @objc private func windowChanged(_ notification: Notification) { updatePlayback() }
 
         @objc nonisolated private func powerStateChanged(_ notification: Notification) {
-            Task { @MainActor [weak self] in self?.updatePlayback() }
+            let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lowPowerMode = lowPower
+                self.updatePlayback()
+            }
         }
 
         override func viewDidHide() {
@@ -459,7 +488,7 @@ private struct FilmView: NSViewRepresentable {
             }
             let rate = ListeningForm.targetFrameRate(
                 idle: inputs.idle, reducedMotion: inputs.reduced,
-                lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                lowPowerMode: lowPowerMode,
                 displayMaxFPS: window.screen?.maximumFramesPerSecond ?? 60
             )
             if rate == 0 {

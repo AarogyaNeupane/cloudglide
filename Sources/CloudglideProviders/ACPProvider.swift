@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import Dispatch
+import Darwin
 import os
 import CloudglideCore
 
@@ -11,14 +12,32 @@ private final class ACPProcessHandle: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
     private var process: Process?
     private var stdinHandle: FileHandle?
-    private var stdoutSource: DispatchSourceRead?
+    private var stdoutReadSource: DispatchSourceRead?
 
-    func attach(process: Process, stdin: FileHandle, readSource: DispatchSourceRead) {
+    func attach(process: Process, stdin: FileHandle, stdout: FileHandle) -> AsyncStream<Data> {
+        // Dispatch serializes events from this source. A single consumer preserves their order
+        // across the actor boundary, including the last bytes before EOF.
+        let (chunks, output) = AsyncStream<Data>.makeStream()
+        let source = DispatchSource.makeReadSource(fileDescriptor: stdout.fileDescriptor, queue: .global(qos: .userInitiated))
+        source.setEventHandler { [weak source] in
+            let chunk = stdout.availableData
+            if chunk.isEmpty {
+                source?.cancel()
+            } else {
+                output.yield(chunk)
+            }
+        }
+        source.setCancelHandler {
+            try? stdout.close()
+            output.finish()
+        }
         lock.withLock {
             self.process = process
             self.stdinHandle = stdin
-            self.stdoutSource = readSource
+            self.stdoutReadSource = source
         }
+        source.resume()
+        return chunks
     }
 
     var isRunning: Bool {
@@ -33,9 +52,9 @@ private final class ACPProcessHandle: @unchecked Sendable {
 
     func tearDown() {
         let (proc, src, stdin) = lock.withLock {
-            let r = (process, stdoutSource, stdinHandle)
+            let r = (process, stdoutReadSource, stdinHandle)
             process = nil
-            stdoutSource = nil
+            stdoutReadSource = nil
             stdinHandle = nil
             return r
         }
@@ -43,6 +62,9 @@ private final class ACPProcessHandle: @unchecked Sendable {
         try? stdin?.close()
         if let proc, proc.isRunning {
             proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(300)) {
+                if proc.isRunning { _ = Darwin.kill(proc.processIdentifier, SIGKILL) }
+            }
         }
     }
 
@@ -69,7 +91,7 @@ public actor ACPPersistentSession {
     private let authenticateMethodID: String?
 
     private let handle = ACPProcessHandle()
-    private var stdoutBuffer = Data()
+    private var stdoutFramer = JSONLLineFramer()
     private var sessionID: String?
     private var supportsImages: Bool = true
     private var processGeneration = 0
@@ -112,10 +134,11 @@ public actor ACPPersistentSession {
         processGeneration &+= 1
         failAllPending(ProviderError.cancelled)
         handle.tearDown()
-        stdoutBuffer = Data()
+        stdoutFramer.reset()
         sessionID = nil
         activePromptRequestID = nil
         activeCollectedText = ""
+        activeOnDelta = nil
         turnsOnCurrentSession = 0
     }
 
@@ -127,6 +150,7 @@ public actor ACPPersistentSession {
                 "params": ["sessionId": sid]
             ])
         }
+        activeOnDelta = nil
         if let reqID = activePromptRequestID, let cont = pendingRPC.removeValue(forKey: reqID) {
             activePromptRequestID = nil
             cont.resume(throwing: CancellationError())
@@ -217,9 +241,9 @@ public actor ACPPersistentSession {
 
     private static func parseUsage(from result: [String: Any]) -> TokenUsage? {
         guard let u = result["usage"] as? [String: Any] else { return nil }
-        let input = (u["inputTokens"] as? Int) ?? (u["input_tokens"] as? Int) ?? 0
-        let cached = (u["cachedReadTokens"] as? Int) ?? (u["cached_input_tokens"] as? Int) ?? 0
-        let output = (u["outputTokens"] as? Int) ?? (u["output_tokens"] as? Int) ?? 0
+        let input = (u["inputTokens"] as? NSNumber)?.intValue ?? (u["input_tokens"] as? NSNumber)?.intValue ?? 0
+        let cached = (u["cachedReadTokens"] as? NSNumber)?.intValue ?? (u["cached_input_tokens"] as? NSNumber)?.intValue ?? 0
+        let output = (u["outputTokens"] as? NSNumber)?.intValue ?? (u["output_tokens"] as? NSNumber)?.intValue ?? 0
         if input == 0 && output == 0 { return nil }
         return TokenUsage(inputTokens: input, cachedInputTokens: cached, outputTokens: output)
     }
@@ -248,83 +272,83 @@ public actor ACPPersistentSession {
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
         proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe
-        proc.standardError = stderrPipe
+        proc.standardError = FileHandle.nullDevice
 
         try Task.checkCancellation()
         try CancellableProcess.prepareInput(stdinPipe)
         try proc.run()
-        stdoutBuffer = Data()
+        stdoutFramer.reset()
 
-        stderrPipe.fileHandleForReading.readabilityHandler = { h in
-            _ = h.availableData
-        }
-
-        let outFD = stdoutPipe.fileHandleForReading.fileDescriptor
-        let source = DispatchSource.makeReadSource(fileDescriptor: outFD, queue: DispatchQueue.global(qos: .userInitiated))
         let generation = processGeneration
-        source.setEventHandler { [weak self] in
-            let chunk = stdoutPipe.fileHandleForReading.availableData
-            Task { [weak self] in
+        let chunks = handle.attach(
+            process: proc,
+            stdin: stdinPipe.fileHandleForWriting,
+            stdout: stdoutPipe.fileHandleForReading
+        )
+        Task { [weak self] in
+            for await chunk in chunks {
                 await self?.handleStdoutChunk(chunk, generation: generation)
             }
-        }
-        source.setCancelHandler {
-            try? stdoutPipe.fileHandleForReading.close()
-            try? stderrPipe.fileHandleForReading.close()
-        }
-        handle.attach(process: proc, stdin: stdinPipe.fileHandleForWriting, readSource: source)
-        source.resume()
-
-        // 1. initialize
-        let initID = allocateRequestID()
-        let initBox = try await sendPreparedRequest(
-            id: initID,
-            method: "initialize",
-            request: [
-                "jsonrpc": "2.0",
-                "id": initID,
-                "method": "initialize",
-                "params": [
-                    "protocolVersion": 1,
-                    "clientCapabilities": [
-                        "fs": ["readTextFile": false, "writeTextFile": false],
-                        "terminal": false
-                    ],
-                    "clientInfo": ["name": "cloudglide", "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"]
-                ]
-            ],
-            timeoutSeconds: 12.0
-        )
-
-        if let agentCaps = initBox.value["agentCapabilities"] as? [String: Any],
-           let promptCaps = agentCaps["promptCapabilities"] as? [String: Any],
-           let imgFlag = promptCaps["image"] as? Bool {
-            self.supportsImages = imgFlag
-        } else {
-            self.supportsImages = true
+            await self?.handleStdoutChunk(Data(), generation: generation)
         }
 
-        // 2. Optional authenticate (e.g. Cursor ACP requires `authenticate` with methodId "cursor_login")
-        if let authMethod = authenticateMethodID, !authMethod.isEmpty {
-            let authID = allocateRequestID()
-            _ = try await sendPreparedRequest(
-                id: authID,
-                method: "authenticate",
+        do {
+            // 1. initialize
+            let initID = allocateRequestID()
+            let initBox = try await sendPreparedRequest(
+                id: initID,
+                method: "initialize",
                 request: [
                     "jsonrpc": "2.0",
-                    "id": authID,
-                    "method": "authenticate",
-                    "params": ["methodId": authMethod]
+                    "id": initID,
+                    "method": "initialize",
+                    "params": [
+                        "protocolVersion": 1,
+                        "clientCapabilities": [
+                            "fs": ["readTextFile": false, "writeTextFile": false],
+                            "terminal": false
+                        ],
+                        "clientInfo": ["name": "cloudglide", "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"]
+                    ]
                 ],
                 timeoutSeconds: 12.0
             )
-        }
+            guard generation == processGeneration else { throw ProviderError.cancelled }
 
-        // 3. session/new + optional mode & model selection
-        try await startFreshSession()
+            if let agentCaps = initBox.value["agentCapabilities"] as? [String: Any],
+               let promptCaps = agentCaps["promptCapabilities"] as? [String: Any],
+               let imgFlag = promptCaps["image"] as? Bool {
+                self.supportsImages = imgFlag
+            } else {
+                self.supportsImages = true
+            }
+
+            // 2. Optional authenticate (e.g. Cursor ACP requires `authenticate` with methodId "cursor_login")
+            if let authMethod = authenticateMethodID, !authMethod.isEmpty {
+                let authID = allocateRequestID()
+                _ = try await sendPreparedRequest(
+                    id: authID,
+                    method: "authenticate",
+                    request: [
+                        "jsonrpc": "2.0",
+                        "id": authID,
+                        "method": "authenticate",
+                        "params": ["methodId": authMethod]
+                    ],
+                    timeoutSeconds: 12.0
+                )
+                guard generation == processGeneration else { throw ProviderError.cancelled }
+            }
+
+            // 3. session/new + optional mode & model selection
+            try await startFreshSession()
+            guard generation == processGeneration else { throw ProviderError.cancelled }
+        } catch {
+            if generation == processGeneration { shutdown() }
+            throw error
+        }
     }
 
     private func startFreshSession() async throws {
@@ -470,7 +494,17 @@ public actor ACPPersistentSession {
 
     private func timeoutRPCIfNeeded(id: Int, method: String) {
         if let cont = pendingRPC.removeValue(forKey: id) {
-            if activePromptRequestID == id { activePromptRequestID = nil }
+            if activePromptRequestID == id {
+                activePromptRequestID = nil
+                activeOnDelta = nil
+                if let sid = sessionID {
+                    try? writeJSONLine([
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": ["sessionId": sid]
+                    ])
+                }
+            }
             cont.resume(throwing: ProviderError.processFailed(-1, "ACP \(method) timed out"))
         }
     }
@@ -478,21 +512,23 @@ public actor ACPPersistentSession {
     private func handleStdoutChunk(_ chunk: Data, generation: Int) {
         guard generation == processGeneration else { return }
         if chunk.isEmpty {
+            if let trailing = stdoutFramer.finish() { dispatchJSONLine(trailing) }
             failAllPending(ProviderError.processFailed(-1, "ACP agent disconnected"))
             handle.tearDown()
             sessionID = nil
             return
         }
-        stdoutBuffer.append(chunk)
-        while let nl = stdoutBuffer.firstIndex(of: 0x0A) {
-            let lineData = stdoutBuffer.subdata(in: stdoutBuffer.startIndex..<nl)
-            stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...nl)
-            guard !lineData.isEmpty,
-                  let msg = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                continue
-            }
-            dispatchMessage(msg)
+        for line in stdoutFramer.append(chunk) {
+            dispatchJSONLine(line)
         }
+    }
+
+    private func dispatchJSONLine(_ lineData: Data) {
+        guard !lineData.isEmpty,
+              let msg = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+            return
+        }
+        dispatchMessage(msg)
     }
 
     private func dispatchMessage(_ msg: [String: Any]) {
@@ -843,21 +879,30 @@ public final class ACPProvider: ModelProvider, Sendable {
         guard FileManager.default.isExecutableFile(atPath: commandPath) else {
             throw ProviderError.binaryNotFound(commandPath)
         }
-        let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
+        let (deltas, input) = AsyncStream<String>.makeStream()
+        async let delivery: Void = Self.deliver(deltas, to: onChunk)
+        defer { input.finish() }
         let result = try await persistentSession.promptWithUsage(
             systemInstructions: DecisionPrompt.buildSystemInstructions(),
             userPrompt: DecisionPrompt.buildUserPrompt(context: context),
             imageBase64: context.frame.jpegData.base64EncodedString(),
-            onDelta: { delta in
-                let chunks = parserLock.withLock { $0.feed(delta) }
-                guard !chunks.isEmpty else { return }
-                Task {
-                    for chunk in chunks {
-                        await onChunk(chunk)
-                    }
-                }
-            }
+            onDelta: { input.yield($0) }
         )
+        input.finish()
+        await delivery
         return try DecisionPrompt.parseDecision(from: result.text, usage: result.usage)
+    }
+
+    private static func deliver(
+        _ deltas: AsyncStream<String>,
+        to onChunk: @Sendable (StreamingDecisionChunk) async -> Void
+    ) async {
+        var parser = StreamingDecisionParser()
+        for await delta in deltas {
+            for chunk in parser.feed(delta) {
+                guard !Task.isCancelled else { return }
+                await onChunk(chunk)
+            }
+        }
     }
 }

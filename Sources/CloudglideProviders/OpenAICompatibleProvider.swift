@@ -149,6 +149,8 @@ public final class OpenAICompatibleProvider: ModelProvider, Sendable {
         var request = URLRequest(url: endpoint, timeoutInterval: 40)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(DirectAPIHTTP.userAgent, forHTTPHeaderField: "User-Agent")
         if let apiKey, !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
@@ -174,7 +176,11 @@ public final class OpenAICompatibleProvider: ModelProvider, Sendable {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let result: (Data, Int)
         do { result = try await transport(request) }
-        catch {
+        catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch {
             try Task.checkCancellation()
             throw Failure.unavailable
         }
@@ -188,28 +194,38 @@ public final class OpenAICompatibleProvider: ModelProvider, Sendable {
         }
     }
 
-    static func parseCompletion(_ data: Data) throws -> ModelDecision {
+    package static func parseCompletion(_ data: Data) throws -> ModelDecision {
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = obj["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any] else {
             throw ProviderError.invalidResponse("Missing completion message")
         }
-        let blocks = message["content"] as? [[String: Any]]
-        let content = message["content"] as? String ?? blocks?.compactMap { block -> String? in
-            guard block["type"] as? String == "text", block["thought"] as? Bool != true else { return nil }
-            return block["text"] as? String
-        }.joined() ?? ""
+        let content: String
+        if let contentString = message["content"] as? String {
+            content = contentString
+        } else if let blocks = message["content"] as? [[String: Any]] {
+            content = blocks.compactMap { block -> String? in
+                guard block["type"] as? String == "text", block["thought"] as? Bool != true else { return nil }
+                return block["text"] as? String
+            }.joined()
+        } else {
+            content = ""
+        }
         guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ProviderError.invalidResponse("Missing choices[0].message.content")
         }
 
         var usage: TokenUsage?
         if let u = obj["usage"] as? [String: Any] {
+            let details = u["prompt_tokens_details"] as? [String: Any]
+            let cached = (details?["cached_tokens"] as? NSNumber)?.intValue
+                ?? (u["cached_tokens"] as? NSNumber)?.intValue
+                ?? 0
             usage = TokenUsage(
-                inputTokens: (u["prompt_tokens"] as? Int) ?? 0,
-                cachedInputTokens: 0,
-                outputTokens: (u["completion_tokens"] as? Int) ?? 0,
-                estimatedCostUSD: nil
+                inputTokens: (u["prompt_tokens"] as? NSNumber)?.intValue ?? 0,
+                cachedInputTokens: cached,
+                outputTokens: (u["completion_tokens"] as? NSNumber)?.intValue ?? 0,
+                estimatedCostUSD: (u["cost"] as? NSNumber)?.doubleValue
             )
         }
         return try DecisionPrompt.parseDecision(from: content, usage: usage)

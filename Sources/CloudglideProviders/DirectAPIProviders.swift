@@ -183,7 +183,7 @@ public enum DirectAPIError: UserFacingProviderError, Equatable, Sendable {
     }
 }
 
-enum DirectAPIHTTP {
+package enum DirectAPIHTTP {
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
         func urlSession(
             _ session: URLSession,
@@ -197,7 +197,7 @@ enum DirectAPIHTTP {
         }
     }
 
-    private static let session: URLSession = {
+    package static func makeSessionConfiguration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -206,15 +206,30 @@ enum DirectAPIHTTP {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
         config.waitsForConnectivity = false
-        return URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
-    }()
-
-    static var userAgent: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-        return "Cloudglide/\(version) (macOS)"
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 120
+        return config
     }
 
-    static func send(_ request: URLRequest) async throws -> (Data, Int) {
+    package static func makeSession(configuration: URLSessionConfiguration = makeSessionConfiguration()) -> URLSession {
+        URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
+    }
+
+    /// Single process-wide persistent session reused across all direct API providers so
+    /// HTTP/2 and HTTP/3 connections stay warm without per-request TLS 1.3 handshakes.
+    package static let sharedSession: URLSession = makeSession()
+
+    package static let userAgent: String = {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        return "Cloudglide/\(version) (macOS)"
+    }()
+
+    package static func send(_ request: URLRequest) async throws -> (Data, Int) {
+        try await send(request, using: sharedSession)
+    }
+
+    package static func send(_ request: URLRequest, using session: URLSession) async throws -> (Data, Int) {
         let (data, response) = try await session.data(for: request)
         return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
@@ -487,6 +502,7 @@ public final class OpenRouterProvider: ModelProvider, Sendable {
             text = contentString
         } else if let contentParts = message["content"] as? [[String: Any]] {
             text = contentParts.compactMap { part -> String? in
+                if (part["thought"] as? Bool) == true { return nil }
                 if let partType = part["type"] as? String, partType != "text" {
                     return nil
                 }
