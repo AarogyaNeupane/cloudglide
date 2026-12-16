@@ -1,5 +1,9 @@
 import Foundation
 import AppKit
+import Darwin
+#if canImport(Metal)
+import Metal
+#endif
 import CloudglideCore
 import CloudglideProviders
 import CloudglideMacOS
@@ -73,7 +77,7 @@ struct CloudglideCLI {
 
         Usage:
           cloudglide [gui]                                       Launch standalone Liquid Glass floating island
-          cloudglide doctor                                      Verify permissions, displays, STT, and model providers
+          cloudglide doctor                                      Inspect hardware, runtime, permissions, displays, STT, and providers
           cloudglide voice-test <audio-file>                     Benchmark local Cohere STT on an audio file
           cloudglide run --share-screen --prompt "<text>"        Run one real desktop turn from the CLI
           cloudglide demo --share-screen [--model <slug>]        Run reproducible reversible macOS end-to-end demo
@@ -85,9 +89,10 @@ struct CloudglideCLI {
           cloudglide memory clear <scope>                        Clear preference or global memory scope
 
         Options:
-          --share-screen   Required for CLI run, demo, and benchmark to authorize sending desktop data to the model provider
-          --provider <id>  Select a model provider (gui, run)
-          --model <slug>   Select a model slug (gui, run, demo)
+          --share-screen                    Authorize desktop sharing with the provider (required for run, demo, benchmark)
+          --provider <id>                   Select a model provider (gui, run)
+          --model <slug>                    Select a model slug (gui, run, demo)
+          --effort <low|medium|high|ultra>  Set Codex reasoning effort (gui, run)
         """)
     }
 
@@ -116,16 +121,17 @@ struct CloudglideCLI {
     private static func makeDelegate(args: [String]) -> CloudglideAppDelegate {
         let preferredProvider = nonEmpty(flagValue("--provider", in: args) ?? UserDefaults.standard.string(forKey: "provider"))
         let preferredModel = nonEmpty(flagValue("--model", in: args) ?? UserDefaults.standard.string(forKey: "model"))
-        let savedCustomACP = UserDefaults.standard.string(forKey: "customACPCommand") ?? ""
+        let effort = resolvedCodexEffort(in: args)
         let provider: any ModelProvider
-        if let preferredProvider {
+        if let preferredProvider, preferredProvider != "codex-subscription" {
+            let savedCustomACP = UserDefaults.standard.string(forKey: "customACPCommand") ?? ""
             provider = ProviderRegistry.makeProvider(
                 id: preferredProvider,
                 model: preferredModel,
                 customACPCommand: savedCustomACP
             )
         } else {
-            provider = CodexSubscriptionProvider(model: preferredModel ?? "gpt-6.2-sol", reasoningEffort: "low")
+            provider = CodexSubscriptionProvider(model: preferredModel ?? "gpt-6.2-sol", reasoningEffort: effort)
         }
 
         let memoryStore: MemoryStore
@@ -141,8 +147,78 @@ struct CloudglideCLI {
 
     // MARK: - Doctor
 
+    private static func sysctlString(_ name: String) -> String {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "unavailable" }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname(name, &bytes, &size, nil, 0) == 0 else { return "unavailable" }
+        return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+    }
+
+    private static func coreCount(_ name: String) -> Int32? {
+        var count: Int32 = 0
+        var size = MemoryLayout.size(ofValue: count)
+        guard sysctlbyname(name, &count, &size, nil, 0) == 0, count > 0 else { return nil }
+        return count
+    }
+
+    private static func gigabytes(_ bytes: UInt64) -> String {
+        "\(fmt(Double(bytes) / 1_073_741_824)) GB"
+    }
+
+    private static func metalSummary() -> String {
+        #if canImport(Metal)
+        if let device = MTLCreateSystemDefaultDevice() {
+            return "\(device.name), unified memory: \(device.hasUnifiedMemory ? "yes" : "no"), "
+                + "recommended max working set: \(gigabytes(device.recommendedMaxWorkingSetSize))"
+        }
+        #endif
+        return "unavailable"
+    }
+
+    private static func vocabularySummary(_ raw: String) -> String {
+        var seen = Set<String>()
+        var preview: [String] = []
+        for part in raw.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isNewline }) {
+            let term = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty, seen.insert(term.folding(options: .caseInsensitive, locale: nil)).inserted else { continue }
+            if preview.count < 6 { preview.append(term) }
+        }
+        guard !seen.isEmpty else { return "none (0 custom terms)" }
+        let suffix = seen.count > preview.count ? ", …" : ""
+        return "\(seen.count) custom \(seen.count == 1 ? "term" : "terms") (\(preview.joined(separator: ", "))\(suffix))"
+    }
+
+    private static func printHardwareAndRuntime() {
+        let process = ProcessInfo.processInfo
+        let cpu = sysctlString("machdep.cpu.brand_string")
+        let model = sysctlString("hw.model")
+        var cores = "\(process.activeProcessorCount) active cores"
+        if let performance = coreCount("hw.perflevel0.physicalcpu"),
+           let efficiency = coreCount("hw.perflevel1.physicalcpu") {
+            cores += " (\(performance) P-cores, \(efficiency) E-cores)"
+        }
+        let defaults = UserDefaults.standard
+        let mode = VoiceHotkeyMode(rawValue: defaults.string(forKey: "voiceHotkeyMode") ?? "") ?? .hybrid
+        let effort = normalizedCodexEffort(defaults.string(forKey: "codexReasoningEffort"))
+        let fastActions = defaults.object(forKey: "fastLocalActionsEnabled") as? Bool ?? true
+        let vocabulary = defaults.string(forKey: "customVoiceVocabulary") ?? ""
+
+        print("Hardware & Runtime:")
+        print("  Machine / CPU          : \(cpu) (\(model)), \(cores)")
+        print("  macOS                  : \(process.operatingSystemVersionString)")
+        print("  Physical RAM           : \(gigabytes(process.physicalMemory))")
+        print("  Metal GPU              : \(metalSummary())")
+        print("  Voice Trigger Mode     : \(mode.rawValue)")
+        print("  Codex Reasoning Effort : \(effort)")
+        print("  Fast Local Actions     : \(fastActions ? "ENABLED" : "DISABLED")")
+        print("  Custom Vocabulary      : \(vocabularySummary(vocabulary))")
+    }
+
     static func runDoctor() async {
         print("=== Cloudglide Doctor ===")
+        printHardwareAndRuntime()
+        print()
         let perms = PermissionsManager.currentStatus()
         let processIdentity = Bundle.main.bundleIdentifier ?? "unbundled CLI"
         print("macOS Permissions (current process: \(processIdentity)):")
@@ -254,13 +330,23 @@ struct CloudglideCLI {
 
     static func runSingleInstruction(args: [String]) async {
         guard let prompt = flagValue("--prompt", in: args), !prompt.isEmpty else {
-            fputs("Usage: cloudglide run --share-screen --prompt \"<instruction>\" [--provider <id>] [--model <slug>]\n", stderr)
+            fputs("Usage: cloudglide run --share-screen --prompt \"<instruction>\" [--provider <id>] [--model <slug>] [--effort <low|medium|high|ultra>]\n", stderr)
             exit(2)
         }
         requireScreenShareConsent(command: "run", args: args)
-        let preferredProvider = flagValue("--provider", in: args)
-        let preferredModel = flagValue("--model", in: args)
-        let (provider, _) = await ProviderRegistry.selectBestProvider(preferredID: preferredProvider, preferredModel: preferredModel)
+        let preferredProvider = nonEmpty(flagValue("--provider", in: args))
+        let preferredModel = nonEmpty(flagValue("--model", in: args))
+        let effort = resolvedCodexEffort(in: args)
+        let (selected, _) = await ProviderRegistry.selectBestProvider(preferredID: preferredProvider, preferredModel: preferredModel)
+        let provider: any ModelProvider
+        if selected.capabilities.providerID == "codex-subscription" {
+            provider = CodexSubscriptionProvider(
+                model: preferredModel ?? (selected as? CodexSubscriptionProvider)?.model ?? selected.capabilities.defaultModel,
+                reasoningEffort: effort
+            )
+        } else {
+            provider = selected
+        }
         guard let mem = try? MemoryStore() else { exit(1) }
 
         let screen = ScreenCaptureService()
@@ -603,7 +689,7 @@ struct CloudglideCLI {
     }
 
     private static let valueFlags: Set<String> = [
-        "--prompt", "--provider", "--model", "--samples", "--after-restart"
+        "--prompt", "--provider", "--model", "--effort", "--samples", "--after-restart"
     ]
 
     private static func isGUILaunchArg(_ arg: String) -> Bool {
@@ -612,7 +698,21 @@ struct CloudglideCLI {
             || arg.hasPrefix("-Apple")
             || arg == "--provider"
             || arg == "--model"
+            || arg == "--effort"
             || arg == "--after-restart"
+    }
+
+    private static func normalizedCodexEffort(_ raw: String?) -> String {
+        let effort = nonEmpty(raw)?.lowercased() ?? "low"
+        switch effort {
+        case "low", "medium", "high", "ultra": return effort
+        default: return "low"
+        }
+    }
+
+    private static func resolvedCodexEffort(in args: [String]) -> String {
+        normalizedCodexEffort(nonEmpty(flagValue("--effort", in: args))
+            ?? UserDefaults.standard.string(forKey: "codexReasoningEffort"))
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

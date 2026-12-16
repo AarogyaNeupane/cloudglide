@@ -431,9 +431,11 @@ private enum Microbench {
         ]
         let predictor = SpeculativeIntentPredictor()
         print("Core latency | \(commands.count) English and Spanish commands | warm averages")
-        calls("SpeculativeIntentPredictor.predict", commands) { predictor.predict($0) != nil }
-        calls("LocalIntent.parse", commands) { LocalIntent.parse($0) != nil }
-        calls("DesktopRequest.parse", commands) { DesktopRequest.parse($0) != nil }
+        try calls("SpeculativeIntentPredictor.predict", commands) { predictor.predict($0) != nil }
+        try calls("LocalIntent.parse", commands) { LocalIntent.parse($0) != nil }
+        try calls("DesktopRequest.parse", commands) { DesktopRequest.parse($0) != nil }
+        try windowRequests()
+        try safetyPolicy()
         let drawJSON = drawing()
         let short = #"{"statusLabel":"Opening Notes","actions":[{"kind":"openApp","appName":"Notes","reason":"Open the notes window"}],"spokenReply":"","needsVerification":true,"done":false}"#
         for json in [drawJSON, short] {
@@ -442,23 +444,109 @@ private enum Microbench {
         try parseBench(drawJSON, label: "12.4 KB drawPath")
         try parseBench(short, label: "168 B short")
         try await database(path: scratch.appendingPathComponent("latency.sqlite3").path)
-        calls("MemoryStore.containsLikelySecret (benign)", commands) { MemoryStore.containsLikelySecret($0) != nil }
+        try calls("MemoryStore.containsLikelySecret (benign)", commands) { MemoryStore.containsLikelySecret($0) != nil }
         try await turns()
     }
 
-    private static func calls(_ name: String, _ texts: [String], _ test: (String) -> Bool) {
+    private static func calls<Input>(
+        _ name: String, _ inputs: [Input], expectedMatches: Int? = nil, summary: String? = nil,
+        _ test: (Input) -> Bool
+    ) throws {
         let rounds = 1_000
+        var matches = 0
+        for input in inputs where test(input) { matches += 1 }
+        if let expectedMatches, matches != expectedMatches {
+            throw mismatch("\(name) expected \(expectedMatches) matches, got \(matches)")
+        }
         var hits = 0
-        for text in texts where test(text) { hits += 1 }
         let start = MonotonicClock.nowMs()
         for _ in 0..<rounds {
-            for text in texts where test(text) { hits += 1 }
+            for input in inputs where test(input) { hits += 1 }
         }
-        let micros = (MonotonicClock.nowMs() - start) * 1_000 / Double(rounds * texts.count)
-        print("\(name)  \(number(micros)) µs/call  (\(hits / (rounds + 1)) matches/corpus)")
+        let micros = (MonotonicClock.nowMs() - start) * 1_000 / Double(rounds * inputs.count)
+        guard hits == matches * rounds else { throw mismatch("\(name) repeat count") }
+        let details = summary ?? "\(matches)/\(inputs.count) matches"
+        print("\(name)  \(rate(micros))  (\(details))")
     }
 
     private static func number(_ value: Double) -> String { String(format: "%.3f", value) }
+
+    private static func rate(_ micros: Double) -> String {
+        let ops = micros > 0
+            ? (1_000_000 / micros).formatted(.number.locale(Locale(identifier: "en_US")).precision(.fractionLength(0)))
+            : "n/a"
+        return "\(number(micros)) µs/call  \(ops) ops/sec"
+    }
+
+    private static func windowRequests() throws {
+        let fixtures: [(text: String, expected: WindowRequest?)] = [
+            ("Close this window", .close),
+            ("Please minimize the active window", .minimize),
+            ("Minimize current window", .minimize),
+            ("Close frontmost window", .close),
+            ("Cierra esta ventana", .close),
+            ("Minimiza la ventana actual", .minimize),
+            ("Por favor cierra la ventana", .close),
+            ("¿Me puedes minimizar esta ventana?", .minimize),
+            ("Don't close this window", nil),
+            ("No cierres esta ventana", nil),
+            ("Close this window and open Safari", nil),
+            ("Cierra esta ventana y abre Notas", nil),
+            ("Close Safari window", nil),
+            ("When finished close this window", nil),
+            ("Close all windows", nil),
+            ("Close window; echo hi", nil)
+        ]
+        for (text, expected) in fixtures {
+            guard WindowRequest.parse(text) == expected else { throw mismatch("WindowRequest.parse '\(text)'") }
+        }
+        try calls("WindowRequest.parse", fixtures.map(\.text), expectedMatches: fixtures.compactMap(\.expected).count) {
+            WindowRequest.parse($0) != nil
+        }
+    }
+
+    private static func safetyPolicy() throws {
+        typealias Fixture = (action: DesktopAction, app: String, bundleID: String, instruction: String, expected: ActionRiskTier)
+        let policy = SafetyPolicy()
+        let ring = ScreenAnnotation(id: "ring", kind: .targetRing, point: Point2D(x: 40, y: 50))
+        let click = DesktopAction(id: "click", kind: .click, x: 40, y: 50, reason: "Click the button")
+        let enter = DesktopAction(id: "return", kind: .pressKey, key: "Return")
+        let fixtures: [Fixture] = [
+            (DesktopAction(id: "move", kind: .move, x: 40, y: 50), "Safari", "com.apple.Safari", "", .safe),
+            (DesktopAction(id: "annotate", kind: .annotate, annotation: ring), "Safari", "com.apple.Safari", "", .safe),
+            (click, "Safari", "com.apple.Safari", "", .reversible),
+            (click, "1Password", "com.1password.1password", "", .forbidden),
+            (DesktopAction(id: "open", kind: .openApp, appName: "Keychain Access"),
+             "Finder", "com.apple.finder", "", .forbidden),
+            (DesktopAction(id: "trash", kind: .pressKey, key: "Backspace", modifiers: ["Cmd"]),
+             "Finder", "com.apple.finder", "", .consequential),
+            (DesktopAction(id: "type", kind: .typeText, text: "rm -rf /tmp/demo"),
+             "Terminal", "com.apple.Terminal", "", .consequential),
+            (DesktopAction(id: "delete", kind: .click, x: 40, y: 50, reason: "Click Delete permanently"),
+             "Safari", "com.apple.Safari", "", .consequential),
+            (enter, "Slack", "com.tinyspeck.slackmacgap", "Send this message now", .reversible),
+            (enter, "Slack", "com.tinyspeck.slackmacgap", "Only draft hello, don't send", .consequential),
+            (enter, "Mail", "com.apple.mail", "Send this email", .consequential)
+        ]
+        func assess(_ fixture: Fixture) -> ActionRiskTier {
+            policy.assess(action: fixture.action, targetApp: fixture.app, bundleID: fixture.bundleID,
+                          userInstruction: fixture.instruction).tier
+        }
+        var counts: [ActionRiskTier: Int] = [:]
+        for fixture in fixtures {
+            let tier = assess(fixture)
+            guard tier == fixture.expected else {
+                throw mismatch("SafetyPolicy.assess \(fixture.action.id) in \(fixture.app) '\(fixture.instruction)' "
+                    + "expected \(fixture.expected.rawValue), got \(tier.rawValue)")
+            }
+            counts[tier, default: 0] += 1
+        }
+        let tiers: [ActionRiskTier] = [.safe, .reversible, .consequential, .forbidden]
+        let breakdown = tiers.map { "\($0.rawValue)=\(counts[$0, default: 0])" }.joined(separator: ", ")
+        try calls("SafetyPolicy.assess", fixtures, expectedMatches: fixtures.count, summary: "\(fixtures.count) cases, \(breakdown)") {
+            assess($0) == $0.expected
+        }
+    }
 
     // 25 strokes of 27 three-digit point pairs give the baseline's 12,441 bytes.
     private static func drawing() -> String {
@@ -512,8 +600,8 @@ private enum Microbench {
         }
         let ms = (MonotonicClock.nowMs() - start) / Double(rounds)
         guard emitted == chunks.count * rounds else { throw mismatch("repeat count") }
-        print("StreamingDecisionParser.feed  \(bytes.count) B / \(width) B (\(deltas.count) deltas)  "
-            + "\(number(ms)) ms/stream  \(number(ms * 1_000 / Double(deltas.count))) µs/delta  "
+        print("StreamingDecisionParser.feed  \(bytes.count) B / \(width) B (\(deltas.count) deltas, one per call)  "
+            + "\(number(ms)) ms/stream  \(rate(ms * 1_000 / Double(deltas.count)))  "
             + "\(number(Double(bytes.count) / (ms * 1_000))) MB/s  parity OK")
     }
 
@@ -528,7 +616,7 @@ private enum Microbench {
         let ms = (MonotonicClock.nowMs() - start) / Double(rounds)
         guard actionCount >= rounds else { throw mismatch("parseBench \(label)") }
         print("DecisionPrompt.parseDecision  \(label) (\(json.utf8.count) B)  "
-            + "\(number(ms)) ms/parse  \(number(Double(json.utf8.count) / (ms * 1_000))) MB/s")
+            + "\(number(ms)) ms/parse  \(rate(ms * 1_000))  \(number(Double(json.utf8.count) / (ms * 1_000))) MB/s")
     }
 
     // Parsing generates a different UUID for each action and annotation.
@@ -580,7 +668,7 @@ private enum Microbench {
         for i in 0..<rounds { total += try await operation(i) }
         let us = (MonotonicClock.nowMs() - start) * 1_000 / Double(rounds)
         guard total > 0 else { throw mismatch(name) }
-        print("MemoryStore.\(name)  \(number(us)) µs/op")
+        print("MemoryStore.\(name)  \(rate(us))")
     }
 
     private static func turns() async throws {
@@ -612,9 +700,13 @@ private enum Microbench {
             parallel.append(result.start)
             cached.append(result.cached)
         }
-        print("TurnEngine to first decision (median, 40 ms capture + 40 ms simulated busy store)  "
-            + "\(number(percentile(sequential, 0.5))) ms sequential  \(number(percentile(parallel, 0.5))) ms overlapped")
-        print("TurnEngine cached step (instant frames)  \(number(percentile(cached, 0.5))) ms/step  "
+        print("TurnEngine to first decision (median, 40 ms capture + 40 ms simulated busy store)")
+        for (mode, samples) in [("sequential", sequential), ("overlapped", parallel)] {
+            let ms = percentile(samples, 0.5)
+            print("  \(number(ms)) ms \(mode)  \(rate(ms * 1_000))")
+        }
+        let cachedMs = percentile(cached, 0.5)
+        print("TurnEngine cached step (instant frames)  \(number(cachedMs)) ms/step  \(rate(cachedMs * 1_000))  "
             + "3 decisions, 1 context read, 1 history read")
     }
 }
