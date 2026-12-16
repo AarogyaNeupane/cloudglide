@@ -112,7 +112,11 @@ public struct SpeechVADEngine: Sendable {
     /// Equal to the retained acoustic tail, so the candidate is the same prefix `finishUtterance` trims to.
     public static let endpointCandidateSilenceFrames: Int = maxTrailingSilenceSamples / frameSamples
 
-    private static let previewIntervalFrames: Int = 95     // 950 ms between partial previews
+    /// First partial preview fires sooner to give speculative prewarming a ~300 ms head start,
+    /// while subsequent previews keep the 950 ms cadence to protect GPU decode budget.
+    public static let firstPreviewFrames: Int = 65         // 650 ms into speech for first partial preview
+    public static let previewIntervalFrames: Int = 95      // 950 ms between subsequent partial previews
+    private static let minPreviewVoicedFrames: Int = 20    // 200 ms of voiced speech before emitting a preview
     private static let maxPreviewTrailingSilenceFrames: Int = 2
     private static let noiseWindowFrames: Int = 30         // 300 ms rolling minimum window during speech
 
@@ -385,8 +389,12 @@ public struct SpeechVADEngine: Sendable {
             }
         }
 
+        let requiredPreviewFrames = lastPreviewAudioFrames == 0
+            ? Self.firstPreviewFrames
+            : Self.previewIntervalFrames
         if triggered,
-           activeSpeechFrames - lastPreviewAudioFrames >= Self.previewIntervalFrames,
+           voicedFrames >= Self.minPreviewVoicedFrames,
+           activeSpeechFrames - lastPreviewAudioFrames >= requiredPreviewFrames,
            trailingSilenceFrames < Self.maxPreviewTrailingSilenceFrames,
            framesSinceStrongSpeech < 25 {
             lastPreviewAudioFrames = activeSpeechFrames
@@ -406,6 +414,7 @@ public struct SpeechVADEngine: Sendable {
         } else if triggered, !endpointCandidateOpen,
                   trailingSilenceFrames == Self.endpointCandidateSilenceFrames,
                   trailingSilenceFrames < endpointSilenceFrames,
+                  silenceBreakVoicedFrames == 0,
                   framesSinceStrongSpeech + framesUntilSilenceEndpoint() <= Self.maxNoStrongVoiceFrames,
                   speechSamples.count < Self.maxUtteranceSamples {
             endpointCandidateOpen = true
@@ -415,12 +424,20 @@ public struct SpeechVADEngine: Sendable {
 
         // End speech cleanly on natural silence OR if 750 ms pass without genuine strong speech
         // (breaks elevated room/fan/chatter deadlocks without cutting real mid-sentence pauses).
-        let reachedSilenceEndpoint = triggered && trailingSilenceFrames >= endpointSilenceFrames
+        // Defer the silence endpoint while sustained speech resumption is being confirmed so a
+        // speaker resuming right near the 420/560 ms boundary is never cut mid-syllable.
+        let reachedSilenceEndpoint = triggered
+            && trailingSilenceFrames >= endpointSilenceFrames
+            && silenceBreakVoicedFrames == 0
         let reachedNoiseDeadlockBreaker = triggered && framesSinceStrongSpeech >= Self.maxNoStrongVoiceFrames
 
         if reachedSilenceEndpoint || reachedNoiseDeadlockBreaker || speechSamples.count >= Self.maxUtteranceSamples {
             let preferStrongTrim = reachedNoiseDeadlockBreaker && !reachedSilenceEndpoint
-            if let completed = finishUtterance(extraSamples: [], preferStrongTrim: preferStrongTrim) {
+            if let completed = finishUtterance(
+                extraSamples: [],
+                preferStrongTrim: preferStrongTrim,
+                retainTailInLeadIn: true
+            ) {
                 events.append(completed)
             }
         }
@@ -439,16 +456,33 @@ public struct SpeechVADEngine: Sendable {
     }
 
     public mutating func finishUtterance(extraSamples: [Float] = [], preferStrongTrim: Bool = false) -> Event? {
+        finishUtterance(extraSamples: extraSamples, preferStrongTrim: preferStrongTrim, retainTailInLeadIn: false)
+    }
+
+    private mutating func finishUtterance(
+        extraSamples: [Float],
+        preferStrongTrim: Bool,
+        retainTailInLeadIn: Bool
+    ) -> Event? {
         guard inSpeech else { return nil }
         appendSpeech(extraSamples[...])
         let voiceEndMs = preferStrongTrim ? lastStrongVoiceAtMs : lastVoiceAtMs
         let trimAnchor = preferStrongTrim ? lastStrongVoiceSampleCount : lastVoiceSampleCount
         let end = triggered ? min(speechSamples.count, trimAnchor + Self.maxTrailingSilenceSamples) : 0
-        return completeUtterance(end: end, voiceEndMs: voiceEndMs)
+        return completeUtterance(end: end, voiceEndMs: voiceEndMs, retainTailInLeadIn: retainTailInLeadIn)
     }
 
-    private mutating func completeUtterance(end: Int, voiceEndMs: Double) -> Event? {
+    private mutating func completeUtterance(
+        end: Int,
+        voiceEndMs: Double,
+        retainTailInLeadIn: Bool = false
+    ) -> Event? {
         let captured = Array(speechSamples.prefix(end))
+        if retainTailInLeadIn, end < speechSamples.count {
+            leadIn.removeAll()
+            let tailStart = max(end, speechSamples.count - Self.leadInSamples)
+            leadIn.append(speechSamples[tailStart..<speechSamples.count])
+        }
         resetUtterance()
         guard !captured.isEmpty else { return nil }
         return .utteranceCompleted(samples: captured, voiceEndMs: voiceEndMs)
@@ -470,27 +504,50 @@ public struct SpeechVADEngine: Sendable {
         let frameWidth = max(1, sampleRate / 100)
         let frames = (samples.count + frameWidth - 1) / frameWidth
 
-        // Sanitize non-finite samples and inspect global / split means in one pass.
+        // Sanitize non-finite samples and inspect global / split means with a vDSP fast path.
+        // Any NaN or +/-inf in either half propagates to a non-finite vDSP_meanv result, triggering
+        // the exact scalar sanitization fallback only when corrupt samples are actually present.
         var clean = samples
         var hasNonFinite = false
-        var firstHalfSum = 0.0
-        var secondHalfSum = 0.0
         let midpoint = clean.count / 2
+        var globalMean = 0.0
+        var firstMean = 0.0
+        var secondMean = 0.0
         clean.withUnsafeMutableBufferPointer { buffer in
             let data = buffer.baseAddress!
-            for i in 0..<buffer.count {
-                let raw = data[i]
-                if raw.isFinite {
-                    if i < midpoint { firstHalfSum += Double(raw) } else { secondHalfSum += Double(raw) }
-                } else {
-                    data[i] = 0
-                    hasNonFinite = true
+            var fastMeanValid = false
+            #if canImport(Accelerate)
+            if buffer.count >= 2 {
+                var m1: Float = 0
+                var m2: Float = 0
+                vDSP_meanv(data, 1, &m1, vDSP_Length(midpoint))
+                vDSP_meanv(data + midpoint, 1, &m2, vDSP_Length(buffer.count - midpoint))
+                if m1.isFinite && m2.isFinite {
+                    firstMean = Double(m1)
+                    secondMean = Double(m2)
+                    globalMean = (firstMean * Double(midpoint) + secondMean * Double(buffer.count - midpoint))
+                        / Double(buffer.count)
+                    fastMeanValid = true
                 }
             }
+            #endif
+            if !fastMeanValid {
+                var firstHalfSum = 0.0
+                var secondHalfSum = 0.0
+                for i in 0..<buffer.count {
+                    let raw = data[i]
+                    if raw.isFinite {
+                        if i < midpoint { firstHalfSum += Double(raw) } else { secondHalfSum += Double(raw) }
+                    } else {
+                        data[i] = 0
+                        hasNonFinite = true
+                    }
+                }
+                globalMean = (firstHalfSum + secondHalfSum) / Double(buffer.count)
+                firstMean = midpoint > 0 ? firstHalfSum / Double(midpoint) : globalMean
+                secondMean = (buffer.count - midpoint) > 0 ? secondHalfSum / Double(buffer.count - midpoint) : globalMean
+            }
         }
-        let globalMean = (firstHalfSum + secondHalfSum) / Double(clean.count)
-        let firstMean = midpoint > 0 ? firstHalfSum / Double(midpoint) : globalMean
-        let secondMean = (clean.count - midpoint) > 0 ? secondHalfSum / Double(clean.count - midpoint) : globalMean
         let hasSlowDrift = clean.count >= frameWidth * 4 && abs(secondMean - firstMean) > 0.002
 
         var rms = [Float](repeating: 0, count: frames)
@@ -540,28 +597,72 @@ public struct SpeechVADEngine: Sendable {
         }
 
         // Speech activity boundary detection (preserves pure-silence warmup clips intact).
-        let activityFloor = min(0.006, max(0.002, overallPeak * 0.03))
+        // Estimate the reference peak from the 90th percentile of non-silent frames so an isolated
+        // keyboard/mouse click never raises `activityFloor` above genuine whisper-level speech.
+        var nonSilentPeaks: [Float] = []
+        nonSilentPeaks.reserveCapacity(frames)
+        for frame in 0..<frames where framePeaks[frame] >= 0.005 {
+            nonSilentPeaks.append(framePeaks[frame])
+        }
+        let referencePeak: Float
+        if nonSilentPeaks.count >= 5 {
+            nonSilentPeaks.sort()
+            referencePeak = nonSilentPeaks[Int(Double(nonSilentPeaks.count - 1) * 0.90)]
+        } else {
+            referencePeak = overallPeak
+        }
+
+        let activityFloor = min(0.006, max(0.002, referencePeak * 0.03))
         var firstActive: Int?
         var lastActive: Int?
+        var activePeaks: [Float] = []
+        activePeaks.reserveCapacity(frames)
         for frame in 0..<frames {
             if framePeaks[frame] >= 0.015 || rms[frame] >= activityFloor {
                 if firstActive == nil { firstActive = frame }
                 lastActive = frame
+                activePeaks.append(framePeaks[frame])
             }
         }
         guard let first = firstActive, let last = lastActive else {
             return (!hasNonFinite && !hasSlowDrift && abs(globalMean) <= 1e-5) ? samples : clean
         }
 
+        // Compute impulse-immune speech peak (90th percentile of active frame peaks) and speech RMS
+        // (excluding isolated click/transient outlier frames) so a single 10-20 ms keyboard or mouse
+        // click never disables quiet-speech AGC.
+        let speechPeak: Float
+        if activePeaks.count >= 5 {
+            activePeaks.sort()
+            speechPeak = activePeaks[Int(Double(activePeaks.count - 1) * 0.90)]
+        } else {
+            speechPeak = overallPeak
+        }
+        let impulseCeiling = max(speechPeak * 2.5, speechPeak + 0.08)
+
         var activeEnergy = 0.0
         var activeCount = 0
+        var trimmedEnergy = 0.0
+        var trimmedCount = 0
         for frame in first...last where framePeaks[frame] >= 0.015 || rms[frame] >= activityFloor {
             let count = min(frameWidth, clean.count - frame * frameWidth)
             let level = Double(rms[frame])
-            activeEnergy += level * level * Double(count)
+            let frameEnergy = level * level * Double(count)
+            activeEnergy += frameEnergy
             activeCount += count
+            if framePeaks[frame] <= impulseCeiling {
+                trimmedEnergy += frameEnergy
+                trimmedCount += count
+            }
         }
-        let activeRMS = activeCount > 0 ? Float(sqrt(activeEnergy / Double(activeCount))) : 0
+        let speechRMS: Float
+        if trimmedCount > 0 {
+            speechRMS = Float(sqrt(trimmedEnergy / Double(trimmedCount)))
+        } else if activeCount > 0 {
+            speechRMS = Float(sqrt(activeEnergy / Double(activeCount)))
+        } else {
+            speechRMS = 0
+        }
 
         if trimSilence {
             let margin = Int(Double(max(0, sampleRate)) * 0.12)
@@ -572,7 +673,7 @@ public struct SpeechVADEngine: Sendable {
             }
         }
 
-        // Peak-safe AGC for quiet speech + smooth C1 soft limiter for hot signals.
+        // Impulse-immune AGC for quiet speech + smooth C1 soft limiter for hot signals and clicks.
         clean.withUnsafeMutableBufferPointer { buffer in
             let data = buffer.baseAddress!
             var peak: Float = 0
@@ -583,10 +684,10 @@ public struct SpeechVADEngine: Sendable {
             #endif
 
             var gain: Float = 1
-            if peak > 0.95 {
+            if speechPeak > 0.95 {
                 gain = 0.95 / peak
-            } else if peak >= 0.015 && peak < 0.55 && activeRMS >= 0.004 && activeRMS < 0.075 {
-                let candidate = min(6.0, 0.095 / activeRMS, 0.88 / peak)
+            } else if speechPeak >= 0.015 && speechPeak < 0.55 && speechRMS >= 0.004 && speechRMS < 0.075 {
+                let candidate = min(6.0, 0.095 / speechRMS, 0.88 / speechPeak)
                 if candidate > 1.05 { gain = candidate }
             }
 
@@ -599,14 +700,31 @@ public struct SpeechVADEngine: Sendable {
             }
 
             let effectivePeak = peak * gain
-            guard effectivePeak > 0.88 else { return }
-            let limit = Float(0.98).nextDown
-            for i in 0..<buffer.count {
-                let magnitude = abs(data[i])
-                if magnitude > 0.85 {
-                    let limited = 0.85 + 0.13 * tanhf((magnitude - 0.85) / 0.13)
-                    data[i] = copysignf(min(limit, limited), data[i])
+            let triggerPeak: Float = gain > 1 ? 0.78 : 0.88
+            guard effectivePeak > triggerPeak else { return }
+            let knee: Float = gain > 1 ? 0.78 : 0.85
+            let headroom: Float = gain > 1 ? 0.10 : 0.13
+            let limit = (gain > 1 ? Float(0.88) : Float(0.98)).nextDown
+            // Skip frames whose peak stays below the knee so isolated clicks only touch their own frame.
+            var start = 0
+            while start < buffer.count {
+                let count = min(frameWidth, buffer.count - start)
+                var chunkPeak: Float = 0
+                #if canImport(Accelerate)
+                vDSP_maxmgv(data + start, 1, &chunkPeak, vDSP_Length(count))
+                #else
+                for i in start..<(start + count) { chunkPeak = max(chunkPeak, abs(data[i])) }
+                #endif
+                if chunkPeak > knee {
+                    for i in start..<(start + count) {
+                        let magnitude = abs(data[i])
+                        if magnitude > knee {
+                            let limited = knee + headroom * tanhf((magnitude - knee) / headroom)
+                            data[i] = copysignf(min(limit, limited), data[i])
+                        }
+                    }
                 }
+                start += count
             }
         }
         return clean

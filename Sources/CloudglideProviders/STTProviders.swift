@@ -507,6 +507,7 @@ public actor CohereSTTProvider: STTProvider {
         let loaded = try ensureRuntime()
         let modelID = activeOption.id
         let options = options(for: loaded, languageHint: languageHint)
+        let postVocabulary = (!loaded.supportsVocabulary && !vocabularyTerms.isEmpty) ? vocabularyTerms : []
         if streamActive { await resetSession(loaded) }
         let (text, timings) = try await compute(loaded) { runtime, flag in
             let pcm = Self.preconditionPCM(samples)
@@ -518,7 +519,11 @@ public actor CohereSTTProvider: STTProvider {
             guard let raw = transcribe_full_text(runtime.session) else {
                 throw ProviderError.invalidResponse("Missing transcription result.")
             }
-            return (Self.filterHallucinations(String(cString: raw)), runtime.timings())
+            let filtered = Self.filterHallucinations(String(cString: raw))
+            let corrected = postVocabulary.isEmpty
+                ? filtered
+                : Self.correctVocabularyTerms(filtered, vocabulary: postVocabulary)
+            return (corrected, runtime.timings())
         }
         lastTimings = timings
         return STTResult(text: text, latencyMs: MonotonicClock.nowMs() - start,
@@ -596,6 +601,7 @@ public actor CohereSTTProvider: STTProvider {
             throw ProviderError.invalidResponse("No active speech stream.")
         }
         let modelID = activeOption.id
+        let postVocabulary = (!loaded.supportsVocabulary && !vocabularyTerms.isEmpty) ? vocabularyTerms : []
         do {
             let (text, timings) = try await compute(loaded) { runtime, flag in
                 var update = transcribe_stream_update()
@@ -603,7 +609,11 @@ public actor CohereSTTProvider: STTProvider {
                 let status = transcribe_stream_finalize(runtime.session, &update)
                 try runtime.check(status, flag)
                 let snapshot = try runtime.snapshot(update)
-                return (Self.filterHallucinations(snapshot.fullText), runtime.timings())
+                let filtered = Self.filterHallucinations(snapshot.fullText)
+                let corrected = postVocabulary.isEmpty
+                    ? filtered
+                    : Self.correctVocabularyTerms(filtered, vocabulary: postVocabulary)
+                return (corrected, runtime.timings())
             }
             streamStartedAt = nil
             lastTimings = timings
@@ -785,8 +795,22 @@ extension CohereSTTProvider {
     }
 
     private static let controlTokenRegex = try! NSRegularExpression(pattern: #"<\|[\s\S]*?\|>"#)
+    private static let nonSpeechInnerPattern =
+        #"(?:blank[ _-]+audio|silence|no[ _-]+speech|inaudible(?:[ _-]+speech)?|speaking[ _-]+(?:in[ _-]+)?foreign[ _-]+language|foreign[ _-]+language|(?:background|soft|upbeat)[ _-]+music|music(?:[ _-]+playing)?|applause|clapping|cheering|laughter|laughing|noise|(?:background|ambient|static)[ _-]+noise|sound|audio|unintelligible|indistinct(?:[ _-]+chatter)?|crosstalk|static|muffled|cough|coughing|sigh|sighing|breath|breathing|humming|typing|clicking)"#
+    private static let nonSpeechTagPattern =
+        #"(?:\[\s*"# + nonSpeechInnerPattern + #"\.?\s*\]|\(\s*"# + nonSpeechInnerPattern + #"\.?\s*\))"#
     private static let nonSpeechTagRegex = try! NSRegularExpression(
-        pattern: #"(?i)(?:\[\s*|\(\s*)(?:blank[ _]+audio|silence|no[ _]+speech|inaudible|music|applause|laughter|noise|sound|audio|unintelligible|crosstalk|static|cough|sigh|breath|background[ _]+noise)\s*[\])]|[♪♫]"#
+        pattern: #"(?i)"# + nonSpeechTagPattern + #"|[♪♫]"#
+    )
+    private static let trailingHallucinationPhrase =
+        #"(?:thank you for watching|thanks for watching|please subscribe|thanks for listening|thank you for listening)"#
+    private static let trailingTaggedHallucinationRegex = try! NSRegularExpression(
+        pattern: #"(?i)\s*(?:(?:<\|[^|]*\|>|"# + nonSpeechTagPattern + #"|\.{2,}|…)\s*)+"#
+            + trailingHallucinationPhrase
+            + #"(?:\s*(?:[.!]|<\|[^|]*\|>|"# + nonSpeechTagPattern + #"))*\s*$"#
+    )
+    private static let trailingSentenceHallucinationRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?<=[.!?])\s+"# + trailingHallucinationPhrase + #"[.!]*$"#
     )
 
     private static func replacing(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
@@ -795,7 +819,58 @@ extension CohereSTTProvider {
     }
 
     private static func stripControlTokens(_ text: String) -> String {
-        replacing(controlTokenRegex, in: text, with: " ")
+        guard text.utf8.contains(UInt8(ascii: "<")) else { return text }
+        return replacing(controlTokenRegex, in: text, with: " ")
+    }
+
+    private static let trimCharacterSet = CharacterSet.punctuationCharacters.union(.whitespaces)
+
+    private static func containsASCIICaseInsensitive(_ text: String, _ needleLowerASCII: StaticString) -> Bool {
+        let haystack = text.utf8
+        let needleLen = needleLowerASCII.utf8CodeUnitCount
+        guard haystack.count >= needleLen, needleLen > 0 else { return false }
+        return needleLowerASCII.withUTF8Buffer { needle in
+            let first = needle[0]
+            let firstUpper = first &- 32
+            var i = haystack.startIndex
+            let limit = haystack.index(haystack.endIndex, offsetBy: -(needleLen - 1))
+            while i < limit {
+                let b = haystack[i]
+                if b == first || b == firstUpper {
+                    var j = 1
+                    var h = haystack.index(after: i)
+                    var matched = true
+                    while j < needleLen {
+                        let hb = haystack[h]
+                        let lowered = (hb >= 65 && hb <= 90) ? (hb | 0x20) : hb
+                        if lowered != needle[j] {
+                            matched = false
+                            break
+                        }
+                        j += 1
+                        h = haystack.index(after: h)
+                    }
+                    if matched { return true }
+                }
+                i = haystack.index(after: i)
+            }
+            return false
+        }
+    }
+
+    private static func containsTrailingHallucinationKeyword(_ text: String) -> Bool {
+        containsASCIICaseInsensitive(text, "watching")
+            || containsASCIICaseInsensitive(text, "subscribe")
+            || containsASCIICaseInsensitive(text, "listening")
+    }
+
+    private static func mayContainNonSpeechTag(_ text: String) -> Bool {
+        for byte in text.utf8 {
+            if byte == UInt8(ascii: "[") || byte == UInt8(ascii: "(") || byte == 0xE2 {
+                return true
+            }
+        }
+        return false
     }
 
     private static func collapseWhitespace(_ text: String) -> String {
@@ -837,12 +912,25 @@ extension CohereSTTProvider {
     }
 
     public static func filterHallucinations(_ text: String) -> String {
-        let clean = collapseWhitespace(replacing(nonSpeechTagRegex, in: stripControlTokens(text), with: " "))
+        let hasTrailingKeyword = containsTrailingHallucinationKeyword(text)
+        var working = text
+        if hasTrailingKeyword {
+            working = replacing(trailingTaggedHallucinationRegex, in: working, with: "")
+        }
+        let noControls = stripControlTokens(working)
+        let noTags = mayContainNonSpeechTag(noControls)
+            ? replacing(nonSpeechTagRegex, in: noControls, with: " ")
+            : noControls
+        var clean = collapseWhitespace(noTags)
+        if hasTrailingKeyword && !clean.isEmpty {
+            clean = replacing(trailingSentenceHallucinationRegex, in: clean, with: "")
+        }
         guard clean.contains(where: { $0.isLetter || $0.isNumber }) else { return "" }
 
-        let normalized = clean.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        let normalized = clean.lowercased().trimmingCharacters(in: trimCharacterSet)
         switch normalized {
-        case "thank you for watching", "thanks for watching", "please subscribe", "subscribe", "amara.org":
+        case "thank you for watching", "thanks for watching", "please subscribe", "subscribe",
+             "amara.org", "thank you for listening", "thanks for listening":
             return ""
         default:
             break
@@ -851,12 +939,350 @@ extension CohereSTTProvider {
             return ""
         }
 
-        // Only discard loops that account for the entire utterance.
+        // Only discard phantom loops that account for the entire utterance, while preserving
+        // legitimate two-repeat commands such as "scroll down scroll down" or "zoom in zoom in".
         let words = normalized.split { !$0.isLetter && !$0.isNumber }
         if words.count >= 5, words.allSatisfy({ $0 == words[0] }) { return "" }
-        if words.count >= 6, words.count.isMultiple(of: 2),
-           words.indices.allSatisfy({ words[$0] == words[$0 % 2] }) { return "" }
+        if words.count >= 6, words.indices.allSatisfy({ words[$0] == words[$0 % 2] }) { return "" }
+        if words.count >= 9, words.indices.allSatisfy({ words[$0] == words[$0 % 3] }) { return "" }
         return clean
+    }
+
+    // MARK: - Context-aware vocabulary correction
+
+    private struct NormalizedVocabularyEntry {
+        let original: String
+        let collapsed: [UInt32]
+    }
+
+    private struct TranscriptToken {
+        let range: Range<String.Index>
+        let lower: String
+        let scalars: [UInt32]
+        let joinedByWhitespaceOnly: Bool
+    }
+
+    private static let singleWordCommandVerbs: Set<String> = [
+        "open", "launch", "focus", "close", "quit", "abre", "cierra"
+    ]
+
+    private static let leadingGlueWords: Set<String> = [
+        "a", "an", "the", "to", "in", "on", "at", "of", "by", "my", "no", "or", "and",
+        "el", "la", "los", "las", "un", "una", "de", "en", "al", "su", "mi", "tu", "y", "o"
+    ]
+
+    private static let trailingGlueWords: Set<String> = [
+        "and", "or", "to", "in", "on", "at", "of", "by", "for", "with", "the",
+        "now", "then", "please", "de", "en", "el", "la", "con", "por", "para"
+    ]
+
+    // Common desktop/dictionary words that must never be fuzzy-mutated into a different app name.
+    private static let protectedCommonWords: Set<String> = [
+        "about", "above", "account", "after", "again", "ahead", "always", "another", "apple",
+        "archive", "article", "audio", "below", "black", "block", "border", "branch", "browser",
+        "button", "camera", "channel", "chart", "check", "click", "client", "clock", "close",
+        "cloud", "command", "comment", "commit", "company", "contact", "content", "current",
+        "default", "desktop", "details", "dialog", "dinner", "display", "document", "documents",
+        "draft", "drawer", "element", "email", "evening", "every", "example", "feature", "file",
+        "files", "first", "focus", "folder", "folders", "footer", "front", "gallery", "general",
+        "ghost", "glide", "header", "hello", "history", "image", "inbox", "invoice", "journal",
+        "letter", "library", "light", "links", "meeting", "message", "modal", "monitor", "morning",
+        "music", "network", "never", "night", "notes", "nothing", "other", "package", "pages",
+        "panel", "payment", "photo", "picture", "please", "podcast", "popup", "power", "printer",
+        "private", "problem", "process", "product", "profile", "program", "project", "receipt",
+        "records", "report", "request", "results", "reviews", "right", "running", "sandbox",
+        "scale", "scanner", "scope", "score", "screen", "search", "second", "section", "server",
+        "service", "session", "setting", "settings", "shape", "share", "sheet", "shell", "shift",
+        "short", "sidebar", "sleep", "slide", "small", "smart", "snippet", "sorry", "sound",
+        "south", "space", "speak", "speaker", "specify", "speed", "split", "sport", "stack",
+        "staff", "stage", "stand", "start", "state", "station", "steam", "steel", "steps",
+        "still", "stock", "stone", "storage", "store", "story", "stream", "strip", "style",
+        "subject", "suite", "summary", "super", "support", "surface", "table", "tasks", "teacher",
+        "terms", "thanks", "theater", "theme", "there", "thing", "think", "third", "thread",
+        "three", "tickets", "title", "today", "tonight", "toolbar", "tools", "topic", "total",
+        "touch", "track", "tracker", "trade", "traffic", "trailer", "train", "trash", "treat",
+        "trend", "trial", "trust", "truth", "turns", "types", "under", "union", "units",
+        "until", "upper", "usage", "users", "using", "usual", "valid", "value", "version",
+        "video", "views", "visit", "voice", "watch", "water", "weather", "website", "weeks",
+        "welcome", "where", "which", "while", "white", "whole", "whose", "width", "window",
+        "windows", "woman", "words", "working", "works", "world", "worry", "worse", "worst",
+        "worth", "would", "write", "writing", "wrong", "wrote", "years", "young", "yours",
+        "archivo", "carpeta", "comando", "correos", "cuentas", "documento", "enlaces", "escuela",
+        "fotos", "historia", "mensaje", "musica", "paginas", "pantalla", "proyecto", "sistema",
+        "trabajo", "ventana", "videos"
+    ]
+
+    private static func foldAlphanumeric(_ text: Substring) -> (lower: String, scalars: [UInt32]) {
+        var isASCII = true
+        for byte in text.utf8 where byte >= 0x80 {
+            isASCII = false
+            break
+        }
+        if isASCII {
+            var lowerBytes: [UInt8] = []
+            var scalars: [UInt32] = []
+            lowerBytes.reserveCapacity(text.utf8.count)
+            scalars.reserveCapacity(text.utf8.count)
+            for byte in text.utf8 {
+                if byte >= 65 && byte <= 90 {
+                    let lowered = byte | 0x20
+                    lowerBytes.append(lowered)
+                    scalars.append(UInt32(lowered))
+                } else if (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) {
+                    lowerBytes.append(byte)
+                    scalars.append(UInt32(byte))
+                }
+            }
+            return (String(decoding: lowerBytes, as: UTF8.self), scalars)
+        }
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        var scalars: [UInt32] = []
+        scalars.reserveCapacity(folded.unicodeScalars.count)
+        for scalar in folded.unicodeScalars where scalar.properties.isAlphabetic || scalar.properties.numericType != nil {
+            scalars.append(scalar.value)
+        }
+        return (folded, scalars)
+    }
+
+    private static func tokenizeTranscript(_ text: String) -> [TranscriptToken] {
+        var tokens: [TranscriptToken] = []
+        var idx = text.startIndex
+        var previousEnd: String.Index?
+        while idx < text.endIndex {
+            while idx < text.endIndex, !(text[idx].isLetter || text[idx].isNumber) {
+                idx = text.index(after: idx)
+            }
+            guard idx < text.endIndex else { break }
+            let tokenStart = idx
+            let joinedByWhitespaceOnly: Bool
+            if let prev = previousEnd {
+                var wsOnly = prev < tokenStart
+                var scan = prev
+                while scan < tokenStart {
+                    let ch = text[scan]
+                    if !ch.isWhitespace || ch.isNewline {
+                        wsOnly = false
+                        break
+                    }
+                    scan = text.index(after: scan)
+                }
+                joinedByWhitespaceOnly = wsOnly
+            } else {
+                joinedByWhitespaceOnly = false
+            }
+            while idx < text.endIndex, (text[idx].isLetter || text[idx].isNumber) {
+                idx = text.index(after: idx)
+            }
+            let slice = text[tokenStart..<idx]
+            let folded = foldAlphanumeric(slice)
+            tokens.append(TranscriptToken(
+                range: tokenStart..<idx,
+                lower: folded.lower,
+                scalars: folded.scalars,
+                joinedByWhitespaceOnly: joinedByWhitespaceOnly
+            ))
+            previousEnd = idx
+        }
+        return tokens
+    }
+
+    /// Banded early-exit Levenshtein distance capped at `maxDistance + 1`.
+    private static func boundedLevenshtein(_ a: [UInt32], _ b: [UInt32], maxDistance: Int) -> Int {
+        let n = a.count
+        let m = b.count
+        let inf = maxDistance + 1
+        if abs(n - m) > maxDistance { return inf }
+        if n == 0 { return m }
+        if m == 0 { return n }
+        if a == b { return 0 }
+        if maxDistance == 0 { return inf }
+        if n < m { return boundedLevenshtein(b, a, maxDistance: maxDistance) }
+
+        return withUnsafeTemporaryAllocation(of: Int.self, capacity: (m + 1) * 2) { buf in
+            var prev = buf.baseAddress!
+            var curr = buf.baseAddress! + (m + 1)
+            for j in 0...m {
+                prev[j] = j
+                curr[j] = inf
+            }
+            for i in 1...n {
+                let ai = a[i - 1]
+                let jStart = max(1, i - maxDistance)
+                let jEnd = min(m, i + maxDistance)
+                curr[0] = i
+                if jStart > 1 { curr[jStart - 1] = inf }
+                var rowMin = inf
+                for j in jStart...jEnd {
+                    let cost = ai == b[j - 1] ? 0 : 1
+                    let val = min(prev[j] + 1, min(curr[j - 1] + 1, prev[j - 1] + cost))
+                    curr[j] = val
+                    if val < rowMin { rowMin = val }
+                }
+                if jEnd < m { curr[jEnd + 1] = inf }
+                if rowMin > maxDistance { return inf }
+                swap(&prev, &curr)
+            }
+            return min(prev[m], inf)
+        }
+    }
+
+    private static func commandVerbTargetStart(in tokens: [TranscriptToken], at index: Int) -> Int? {
+        let word = tokens[index].lower
+        if index + 1 < tokens.count, tokens[index + 1].joinedByWhitespaceOnly {
+            let next = tokens[index + 1].lower
+            if (word == "switch" && next == "to")
+                || (word == "go" && next == "to")
+                || (word == "cambia" && next == "a")
+                || (word == "ve" && next == "a") {
+                return index + 2
+            }
+        }
+        if singleWordCommandVerbs.contains(word) {
+            return index + 1
+        }
+        return nil
+    }
+
+    /// Context-aware, ultra-conservative vocabulary correction for models without native
+    /// `TRANSCRIBE_FEATURE_VOCABULARY` support.
+    /// Only rewrites app/target phrases immediately following explicit launch/focus/close
+    /// command verbs, strictly rejects ambiguous matches (tied or within 1 edit), and never
+    /// mutates unrelated or common dictionary phrases.
+    public static func correctVocabularyTerms(_ text: String, vocabulary: [String]) -> String {
+        guard !text.isEmpty, !vocabulary.isEmpty else { return text }
+
+        let tokens = tokenizeTranscript(text)
+        guard tokens.count >= 2 else { return text }
+
+        // Fast-path exit when no launch/focus/close command verb is present (avoids normalizing vocabulary).
+        var hasCommandVerb = false
+        for i in 0..<(tokens.count - 1) {
+            if let targetStart = commandVerbTargetStart(in: tokens, at: i),
+               targetStart < tokens.count,
+               tokens[targetStart].joinedByWhitespaceOnly {
+                hasCommandVerb = true
+                break
+            }
+        }
+        guard hasCommandVerb else { return text }
+
+        let cleanedVocab = normalizeVocabularyTerms(vocabulary, maxTerms: vocabulary.count)
+        guard !cleanedVocab.isEmpty else { return text }
+
+        var entries: [NormalizedVocabularyEntry] = []
+        entries.reserveCapacity(cleanedVocab.count)
+        for term in cleanedVocab {
+            let folded = foldAlphanumeric(term[...])
+            guard folded.scalars.count >= 2 else { continue }
+            entries.append(NormalizedVocabularyEntry(original: term, collapsed: folded.scalars))
+        }
+        guard !entries.isEmpty else { return text }
+
+        var replacements: [(range: Range<String.Index>, replacement: String)] = []
+        var candScalars: [UInt32] = []
+        candScalars.reserveCapacity(48)
+
+        var i = 0
+        while i < tokens.count - 1 {
+            guard let targetStart = commandVerbTargetStart(in: tokens, at: i),
+                  targetStart < tokens.count,
+                  tokens[targetStart].joinedByWhitespaceOnly else {
+                i += 1
+                continue
+            }
+
+            let maxSpan = min(4, tokens.count - targetStart)
+            var chosen: (spanLen: Int, dist: Int, replacement: String)?
+            candScalars.removeAll(keepingCapacity: true)
+
+            for spanLen in 1...maxSpan {
+                let tokenIdx = targetStart + spanLen - 1
+                if spanLen > 1 && !tokens[tokenIdx].joinedByWhitespaceOnly {
+                    break
+                }
+                candScalars.append(contentsOf: tokens[tokenIdx].scalars)
+                guard candScalars.count >= 2 else { continue }
+
+                let firstWord = tokens[targetStart].lower
+                let lastWord = tokens[tokenIdx].lower
+                let fuzzyAllowed: Bool
+                if spanLen == 1 {
+                    fuzzyAllowed = !protectedCommonWords.contains(firstWord)
+                } else {
+                    fuzzyAllowed = !leadingGlueWords.contains(firstWord) && !trailingGlueWords.contains(lastWord)
+                }
+
+                var bestEntry: NormalizedVocabularyEntry?
+                var bestDist = Int.max
+                var bestMaxAllowed = 0
+                var secondBestDist = Int.max
+
+                for entry in entries {
+                    let vocabLen = entry.collapsed.count
+                    let candLen = candScalars.count
+                    let maxAllowed: Int
+                    if vocabLen >= 7 && candLen >= 6 {
+                        maxAllowed = 2
+                    } else if vocabLen >= 5 && candLen >= 5 {
+                        maxAllowed = 1
+                    } else {
+                        maxAllowed = 0
+                    }
+
+                    // Compute up to 3 edits so runner-up terms within +1 edit of a distance-2
+                    // match are always detected and rejected as ambiguous.
+                    let dist = boundedLevenshtein(candScalars, entry.collapsed, maxDistance: 3)
+                    if dist < bestDist {
+                        secondBestDist = bestDist
+                        bestDist = dist
+                        bestEntry = entry
+                        bestMaxAllowed = maxAllowed
+                    } else if dist < secondBestDist {
+                        secondBestDist = dist
+                    }
+                }
+
+                guard let matched = bestEntry, bestDist <= bestMaxAllowed else { continue }
+                if bestDist == 0 {
+                    guard secondBestDist > 0 else { continue }
+                } else {
+                    guard fuzzyAllowed, secondBestDist >= bestDist + 2 else { continue }
+                }
+
+                if let existing = chosen {
+                    // Prefer strictly lower edit distance; only extend span on tie for exact matches
+                    // so fuzzy matches never swallow trailing tokens like Spanish "y".
+                    if bestDist < existing.dist || (bestDist == 0 && existing.dist == 0 && spanLen > existing.spanLen) {
+                        chosen = (spanLen, bestDist, matched.original)
+                    }
+                } else {
+                    chosen = (spanLen, bestDist, matched.original)
+                }
+            }
+
+            if let match = chosen {
+                let replaceRange = tokens[targetStart].range.lowerBound..<tokens[targetStart + match.spanLen - 1].range.upperBound
+                if text[replaceRange] != match.replacement {
+                    replacements.append((replaceRange, match.replacement))
+                }
+                i = targetStart + match.spanLen
+            } else {
+                i = targetStart
+            }
+        }
+
+        guard !replacements.isEmpty else { return text }
+
+        var output = ""
+        output.reserveCapacity(text.count + 16)
+        var cursor = text.startIndex
+        for item in replacements {
+            output.append(contentsOf: text[cursor..<item.range.lowerBound])
+            output.append(item.replacement)
+            cursor = item.range.upperBound
+        }
+        output.append(contentsOf: text[cursor..<text.endIndex])
+        return output
     }
 }
 
