@@ -128,10 +128,45 @@ public enum DesktopRequest: Equatable, Sendable {
         "the window", "this window", "the screen", "this screen"
     ]
 
+    private static let politePrefixStarters: Set<String> = [
+        "hey", "ey", "oye", "eh", "mira", "hola", "buenas", "hi", "hello", "cloudglide",
+        "please", "por", "porfa", "disculpa", "perdona", "excuse", "sorry", "a",
+        "bueno", "vale", "ok", "okay", "alright"
+    ]
+    private static let politeModalStarters: Set<String> = [
+        "me", "puedes", "podrias", "podes", "quiero", "quisiera", "necesito",
+        "hazme", "te", "can", "could", "would", "i"
+    ]
+    private static let negatedOrDeferredStarters: Set<String> = [
+        "no", "don", "dont", "do", "never", "nunca", "jamas", "if", "when",
+        "later", "after", "before", "si", "cuando", "luego", "despues", "mas", "antes"
+    ]
+    private static let findInPageStarters: Set<String> = [
+        "busca", "buscar", "encuentra", "encontrar", "localiza", "localizar", "find", "search", "look"
+    ]
+    private static let typeTextStarters: Set<String> = [
+        "escribe", "escribeme", "escriba", "escribir", "dicta", "dictar",
+        "teclea", "teclear", "pon", "type", "write", "dictate", "enter"
+    ]
+    private static let pointStarters: Set<String> = [
+        "mueve", "mover", "pon", "poner", "lleva", "llevar", "coloca", "colocar",
+        "posiciona", "posicionar", "situa", "situar", "move", "put", "place", "position",
+        "senala", "senalame", "senalar", "senalarme", "muestra", "muestrame", "mostrar", "mostrarme",
+        "ensena", "ensename", "ensenar", "ensenarme", "indica", "indicame", "indicar", "indicarme",
+        "apunta", "apuntame", "apuntar", "apuntarme", "dime", "decir", "decirme", "donde",
+        "point", "show", "tell", "find", "where", "resalta", "resaltame", "resaltar", "resaltarme",
+        "hover", "highlight"
+    ]
+    private static let clickStarters: Set<String> = [
+        "haz", "hacer", "clic", "click", "clica", "clickea", "pulsa", "pulsar",
+        "presiona", "presionar", "toca", "dale", "selecciona", "cambia", "ve",
+        "marca", "desmarca", "press", "tap", "hit", "select", "switch", "go", "check", "uncheck"
+    ]
+
     // MARK: - Parsing
 
     public static func parse(_ input: String) -> Self? {
-        guard !input.isEmpty, input.count <= 280 else { return nil }
+        guard !input.isEmpty, input.utf8.count <= 1120, input.count <= 280 else { return nil }
         guard !input.contains(where: { $0.isNewline || ($0.isASCII && ($0.asciiValue ?? 32) < 32) }) else {
             return nil
         }
@@ -140,27 +175,29 @@ public enum DesktopRequest: Equatable, Sendable {
         guard !cleaned.isEmpty, cleaned.count <= 260 else { return nil }
 
         // Reject negated, conditional, or deferred commands immediately.
-        if IntentRegex.matches(negatedOrDeferredRegex, in: cleaned) {
+        if let firstCleaned = firstFoldedWord(in: cleaned),
+           negatedOrDeferredStarters.contains(firstCleaned),
+           IntentRegex.matches(negatedOrDeferredRegex, in: cleaned) {
             return nil
         }
 
-        // Reject multi-command separators (semicolons, shell chains) outside dictation?
-        // Reject them globally to avoid partial acceptance of compound instructions.
-        if IntentRegex.matches(compoundSeparatorRegex, in: cleaned) {
+        // Reject multi-command separators (semicolons, shell chains) globally to avoid partial acceptance.
+        if containsCompoundSeparator(cleaned) {
             return nil
         }
 
         // Reject compound commands before matching any single action.
-        if IntentRegex.matches(compoundConnectorRegex, in: cleaned) {
+        if mayContainCompoundConnector(cleaned) && IntentRegex.matches(compoundConnectorRegex, in: cleaned) {
             return nil
         }
 
         let unwrapped = stripPoliteModal(cleaned)
         guard !unwrapped.isEmpty else { return nil }
         let folded = fold(unwrapped)
+        let firstWord = firstSpaceDelimitedWord(in: folded)
 
         // 1. In-page find with literal query (Cmd+F + typeText verbatim, zero LLM latency).
-        if let query = parseFindInPage(unwrapped) {
+        if let firstWord, findInPageStarters.contains(firstWord), let query = parseFindInPage(unwrapped) {
             return .findInPage(query: query)
         }
 
@@ -169,23 +206,23 @@ public enum DesktopRequest: Equatable, Sendable {
             return .shortcut(shortcut)
         }
 
-        // 2. Scrolling commands (strictly excluding volume, brightness, file uploads, etc.).
+        // 3. Scrolling commands (strictly excluding volume, brightness, file uploads, etc.).
         if let scroll = parseScroll(folded) {
             return scroll
         }
 
-        // 3. Dictation into focused editable field without submitting.
-        if let text = parseTypeText(unwrapped) {
+        // 4. Dictation into focused editable field without submitting.
+        if let firstWord, typeTextStarters.contains(firstWord), let text = parseTypeText(unwrapped) {
             return .typeText(text)
         }
 
-        // 4. Point / hover commands.
-        if let point = parsePoint(unwrapped) {
+        // 5. Point / hover commands.
+        if let firstWord, pointStarters.contains(firstWord), let point = parsePoint(unwrapped) {
             return point
         }
 
-        // 5. Click / press commands.
-        if let click = parseClick(unwrapped) {
+        // 6. Click / press commands.
+        if let firstWord, clickStarters.contains(firstWord), let click = parseClick(unwrapped) {
             return click
         }
 
@@ -421,15 +458,69 @@ public enum DesktopRequest: Equatable, Sendable {
 
     private static let esLocale = Locale(identifier: "es_ES")
 
+    /// Maps a precomposed Latin-1 UTF-8 pair (`0xC2`/`0xC3` + `b2`) to its folded ASCII byte,
+    /// `0` when it is a separator (e.g. `¡`, `¿`, `«`, `»`, NBSP), or `nil` when full ICU folding is needed.
+    @inline(__always)
+    private static func foldLatin1Pair(_ b1: UInt8, _ b2: UInt8) -> UInt8? {
+        if b1 == 0xC2 {
+            switch b2 {
+            case 0xA0, 0xA1, 0xAB, 0xBB, 0xBF: return 0
+            default: return nil
+            }
+        }
+        // b1 == 0xC3
+        switch b2 {
+        case 0x80...0x85, 0xA0...0xA5: return UInt8(ascii: "a")
+        case 0x87, 0xA7:               return UInt8(ascii: "c")
+        case 0x88...0x8B, 0xA8...0xAB: return UInt8(ascii: "e")
+        case 0x8C...0x8F, 0xAC...0xAF: return UInt8(ascii: "i")
+        case 0x91, 0xB1:               return UInt8(ascii: "n")
+        case 0x92...0x96, 0xB2...0xB6: return UInt8(ascii: "o")
+        case 0x99...0x9C, 0xB9...0xBC: return UInt8(ascii: "u")
+        case 0x9D, 0xBD, 0xBF:         return UInt8(ascii: "y")
+        case 0x97, 0xB7:               return 0
+        default:                       return nil
+        }
+    }
+
+    /// Returns `true` when every UTF-8 sequence in `text` can be folded without calling ICU `String.folding`.
+    @inline(__always)
+    private static func canFastFold(_ utf8: String.UTF8View) -> Bool {
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end {
+            let b = utf8[idx]
+            utf8.formIndex(after: &idx)
+            if b < 0x80 { continue }
+            guard (b == 0xC2 || b == 0xC3), idx < end else { return false }
+            let b2 = utf8[idx]
+            utf8.formIndex(after: &idx)
+            if foldLatin1Pair(b, b2) == nil { return false }
+        }
+        return true
+    }
+
     /// Emit the UTF-8 bytes of letters and numbers, and nil for separators.
     @inline(__always)
     private static func scanFoldedBytes(_ text: String, emit: (UInt8?) -> Void) {
-        if text.utf8.allSatisfy({ $0 < 128 }) {
-            for byte in text.utf8 {
-                switch byte {
-                case 65...90: emit(byte + 32) // A-Z
-                case 97...122, 48...57: emit(byte) // a-z, 0-9
-                default: emit(nil)
+        let utf8 = text.utf8
+        if canFastFold(utf8) {
+            var idx = utf8.startIndex
+            let end = utf8.endIndex
+            while idx < end {
+                let b = utf8[idx]
+                utf8.formIndex(after: &idx)
+                if b < 0x80 {
+                    switch b {
+                    case 65...90: emit(b + 32)
+                    case 97...122, 48...57: emit(b)
+                    default: emit(nil)
+                    }
+                } else {
+                    let b2 = utf8[idx]
+                    utf8.formIndex(after: &idx)
+                    let mapped = foldLatin1Pair(b, b2) ?? 0
+                    emit(mapped == 0 ? nil : mapped)
                 }
             }
             return
@@ -449,8 +540,30 @@ public enum DesktopRequest: Equatable, Sendable {
 
     /// Normalizes text for case-insensitive, diacritic-insensitive comparison.
     public static func fold(_ text: String) -> String {
+        let cap = text.utf8.count
+        guard cap > 0 else { return "" }
+        if cap <= 256 && canFastFold(text.utf8) {
+            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: cap) { buf in
+                var length = 0
+                var pendingSpace = false
+                scanFoldedBytes(text) { byte in
+                    if let byte {
+                        if pendingSpace {
+                            buf[length] = 32
+                            length += 1
+                        }
+                        pendingSpace = false
+                        buf[length] = byte
+                        length += 1
+                    } else {
+                        pendingSpace = length > 0
+                    }
+                }
+                return String(decoding: UnsafeBufferPointer(start: buf.baseAddress, count: length), as: UTF8.self)
+            }
+        }
         var bytes: [UInt8] = []
-        bytes.reserveCapacity(text.utf8.count)
+        bytes.reserveCapacity(cap)
         var pendingSpace = false
         scanFoldedBytes(text) { byte in
             if let byte {
@@ -465,9 +578,30 @@ public enum DesktopRequest: Equatable, Sendable {
     }
 
     public static func tokens(_ text: String) -> [String] {
+        let byteCount = text.utf8.count
+        guard byteCount > 0 else { return [] }
         var result: [String] = []
+        result.reserveCapacity(min(16, max(4, byteCount / 5)))
+        if byteCount <= 256 && canFastFold(text.utf8) {
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: byteCount) { word in
+                var wordLen = 0
+                scanFoldedBytes(text) { byte in
+                    if let byte {
+                        word[wordLen] = byte
+                        wordLen += 1
+                    } else if wordLen > 0 {
+                        result.append(String(decoding: UnsafeBufferPointer(start: word.baseAddress, count: wordLen), as: UTF8.self))
+                        wordLen = 0
+                    }
+                }
+                if wordLen > 0 {
+                    result.append(String(decoding: UnsafeBufferPointer(start: word.baseAddress, count: wordLen), as: UTF8.self))
+                }
+            }
+            return result
+        }
         var word: [UInt8] = []
-        word.reserveCapacity(min(32, text.utf8.count))
+        word.reserveCapacity(min(32, byteCount))
         scanFoldedBytes(text) { byte in
             if let byte {
                 word.append(byte)
@@ -482,17 +616,159 @@ public enum DesktopRequest: Equatable, Sendable {
 
     // MARK: - Private Parsing Helpers
 
+    @inline(__always)
+    static func firstFoldedWord(in text: String) -> String? {
+        let utf8 = text.utf8
+        let byteCount = utf8.count
+        guard byteCount > 0 else { return nil }
+        if canFastFold(utf8) {
+            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: min(64, byteCount)) { buf in
+                var len = 0
+                var overflow: [UInt8]? = nil
+                var idx = utf8.startIndex
+                let end = utf8.endIndex
+                while idx < end {
+                    let b = utf8[idx]
+                    utf8.formIndex(after: &idx)
+                    let mapped: UInt8?
+                    if b < 0x80 {
+                        switch b {
+                        case 65...90: mapped = b + 32
+                        case 97...122, 48...57: mapped = b
+                        default: mapped = nil
+                        }
+                    } else {
+                        let b2 = utf8[idx]
+                        utf8.formIndex(after: &idx)
+                        let m = foldLatin1Pair(b, b2) ?? 0
+                        mapped = m == 0 ? nil : m
+                    }
+                    if let mapped {
+                        if overflow != nil {
+                            overflow!.append(mapped)
+                        } else if len < buf.count {
+                            buf[len] = mapped
+                            len += 1
+                        } else {
+                            var extra = Array(UnsafeBufferPointer(start: buf.baseAddress, count: len))
+                            extra.append(mapped)
+                            overflow = extra
+                        }
+                    } else if len > 0 || overflow != nil {
+                        break
+                    }
+                }
+                if let overflow {
+                    return String(decoding: overflow, as: UTF8.self)
+                }
+                return len == 0 ? nil : String(decoding: UnsafeBufferPointer(start: buf.baseAddress, count: len), as: UTF8.self)
+            }
+        }
+        return tokens(text).first
+    }
+
+    @inline(__always)
+    private static func firstSpaceDelimitedWord(in folded: String) -> String? {
+        guard !folded.isEmpty else { return nil }
+        if let space = folded.firstIndex(of: " ") {
+            return String(folded[..<space])
+        }
+        return folded
+    }
+
+    @inline(__always)
+    static func needsWhitespaceCollapse(_ text: String) -> Bool {
+        var prevSpace = false
+        for b in text.utf8 {
+            if b == 0x20 {
+                if prevSpace { return true }
+                prevSpace = true
+            } else if b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C || b >= 0xC2 {
+                // Non-ASCII might contain NBSP or other Unicode whitespace; defer to regex only if needed.
+                if b < 0x80 || b == 0xC2 || b == 0xE2 || b == 0xE3 {
+                    // Check exact NBSP / Unicode spaces only on rare non-space bytes.
+                    if b < 0x80 { return true }
+                }
+                prevSpace = false
+            } else {
+                prevSpace = false
+            }
+        }
+        // Only run regex for non-ASCII whitespace if string actually contains non-space whitespace.
+        if text.utf8.contains(where: { $0 >= 0xC2 }) {
+            return text.unicodeScalars.contains { $0.properties.isWhitespace && $0 != " " }
+        }
+        return false
+    }
+
+    @inline(__always)
+    static func hasASCIICaseInsensitiveSuffix(_ text: String, _ lowerSuffix: StaticString) -> Bool {
+        let utf8 = text.utf8
+        let suffixLen = lowerSuffix.utf8CodeUnitCount
+        guard utf8.count >= suffixLen else { return false }
+        var idx = utf8.index(utf8.endIndex, offsetBy: -suffixLen)
+        let ptr = lowerSuffix.utf8Start
+        for offset in 0..<suffixLen {
+            let b = utf8[idx]
+            let lower = (b >= 65 && b <= 90) ? (b + 32) : b
+            if lower != ptr[offset] { return false }
+            utf8.formIndex(after: &idx)
+        }
+        return true
+    }
+
+    @inline(__always)
+    static func hasTrailingPoliteWord(_ text: String) -> Bool {
+        hasASCIICaseInsensitiveSuffix(text, "please")
+            || hasASCIICaseInsensitiveSuffix(text, "porfa")
+            || hasASCIICaseInsensitiveSuffix(text, "favor")
+    }
+
+    @inline(__always)
+    private static func containsCompoundSeparator(_ text: String) -> Bool {
+        var prev: UInt8 = 0
+        for b in text.utf8 {
+            if b == UInt8(ascii: ";") { return true }
+            if (b == UInt8(ascii: "&") && prev == UInt8(ascii: "&")) ||
+               (b == UInt8(ascii: "|") && prev == UInt8(ascii: "|")) {
+                return true
+            }
+            prev = b
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func mayContainCompoundConnector(_ text: String) -> Bool {
+        if text.utf8.contains(UInt8(ascii: ",")) { return true }
+        let folded = fold(text)
+        return folded.contains(" y ") || folded.contains(" and ")
+            || folded.contains("antes de") || folded.contains("despues de")
+            || folded.contains("para luego") || folded.contains("before ") || folded.contains("after ")
+    }
+
     private static func normalizeUtterance(_ input: String) -> String {
         var text = input.trimmingCharacters(in: outerTrimSet)
-        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
-        text = IntentRegex.replacing(politePrefixRegex, in: text, with: "")
-        text = IntentRegex.replacing(trailingPoliteRegex, in: text, with: "")
+        if needsWhitespaceCollapse(text) {
+            text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        }
+        if let first = firstFoldedWord(in: text), politePrefixStarters.contains(first) {
+            text = IntentRegex.replacing(politePrefixRegex, in: text, with: "")
+        }
+        if hasTrailingPoliteWord(text) {
+            text = IntentRegex.replacing(trailingPoliteRegex, in: text, with: "")
+        }
         text = text.trimmingCharacters(in: outerTrimSet)
-        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        if needsWhitespaceCollapse(text) {
+            text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        }
         return text
     }
 
     private static func stripPoliteModal(_ text: String) -> String {
+        guard let first = firstFoldedWord(in: text), politeModalStarters.contains(first) else {
+            return text
+        }
         let stripped = IntentRegex.replacing(politeModalRegex, in: text, with: "")
         return stripped.trimmingCharacters(in: .whitespaces)
     }

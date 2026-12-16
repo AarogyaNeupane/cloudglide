@@ -626,6 +626,7 @@ public actor TurnEngine {
         var completedAppActivations: Set<String> = []
         var lastCompletedAppActivation: (appName: String, priorAppKey: String)?
         var lastRepeatableExecution: (fingerprint: ActionFingerprint, frame: FrameStateSnapshot, consecutiveCount: Int)?
+        var recentInteractiveSteps: [ExecutedInteractiveStep] = []
         var consecutiveEmptySteps = 0
         var consecutiveDuplicateSteps = 0
         var totalDuplicateSteps = 0
@@ -725,6 +726,7 @@ public actor TurnEngine {
             let activationsSnapshot = completedAppActivations
             let lastActivationSnapshot = lastCompletedAppActivation
             let lastRepeatableSnapshot = lastRepeatableExecution
+            let recentStepsSnapshot = recentInteractiveSteps
             let decideStartMs = MonotonicClock.nowMs()
             let decision: ModelDecision
             do {
@@ -743,7 +745,8 @@ public actor TurnEngine {
                         completedMutations: mutationsSnapshot,
                         completedAppActivations: activationsSnapshot,
                         lastCompletedAppActivation: lastActivationSnapshot,
-                        lastRepeatableExecution: lastRepeatableSnapshot
+                        lastRepeatableExecution: lastRepeatableSnapshot,
+                        recentInteractiveSteps: recentStepsSnapshot
                     )
                 }
             } catch {
@@ -907,6 +910,33 @@ public actor TurnEngine {
             var waitBudgetSpentInStep = false
             var stepInlineAnnotations: [ScreenAnnotation] = alreadyStreamedAnnotations.isEmpty ? decision.annotations : alreadyStreamedAnnotations
 
+            func recordExecutedAction(_ action: DesktopAction, fingerprint: ActionFingerprint) {
+                if Self.changesFocusOrUI(action.kind), action.kind != .wait {
+                    recentInteractiveSteps.append(ExecutedInteractiveStep(fingerprint: fingerprint, frame: currentFrameSnapshot))
+                    if recentInteractiveSteps.count > Self.maxOscillationHistory {
+                        recentInteractiveSteps.removeFirst(recentInteractiveSteps.count - Self.maxOscillationHistory)
+                    }
+                }
+                if action.kind == .openApp || action.kind == .focusApp {
+                    if let normalizedApp = fingerprint.appName, !normalizedApp.isEmpty {
+                        completedAppActivations.insert(normalizedApp)
+                        lastCompletedAppActivation = (appName: normalizedApp, priorAppKey: currentAppKey)
+                    }
+                    lastRepeatableExecution = nil
+                } else if action.kind == .wait {
+                    // Waiting leaves the repeat bookkeeping of the surrounding actions untouched.
+                } else if Self.isRepeatableAction(action) {
+                    if let prev = lastRepeatableExecution, prev.fingerprint == fingerprint {
+                        lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: prev.consecutiveCount + 1)
+                    } else {
+                        lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: 1)
+                    }
+                } else {
+                    completedMutations.insert(fingerprint)
+                    lastRepeatableExecution = nil
+                }
+            }
+
             for (actionIndex, action) in decision.actions.enumerated() {
                 if isCancelled(epoch: epoch) {
                     await desktop.releaseAllHeldInputs()
@@ -921,7 +951,7 @@ public actor TurnEngine {
                 // If this action was already dispatched & executed while tokens were streaming, reconcile its outcome cleanly
                 if let streamed = streamedExecution, streamed.index == actionIndex {
                     let outcome = streamed.outcome
-                    let fingerprint = ActionFingerprint(action: action, frame: frame)
+                    let fingerprint = ActionFingerprint(action: action, appKey: currentAppKey)
                     allOutcomes.append(outcome)
                     await emit(.actionCompleted(outcome))
                     if outcome.cancelled {
@@ -936,7 +966,7 @@ public actor TurnEngine {
                     }
                     if !outcome.succeeded {
                         await desktop.releaseAllHeldInputs()
-                        if [.openApp, .focusApp, .move, .scroll].contains(action.kind) || outcome.safeToReplan, budgetedSteps + 1 < config.maxStepsPerTurn {
+                        if Self.isReplannableFailureAction(action.kind) || outcome.safeToReplan, budgetedSteps + 1 < config.maxStepsPerTurn {
                             needsReplanAfterAction = true
                             break
                         }
@@ -949,22 +979,7 @@ public actor TurnEngine {
                     lastExecutedKindInStep = action.kind
                     latestLiveObservation = nil
                     liveObservationLastObservedFrame = nil
-                    if action.kind == .openApp || action.kind == .focusApp {
-                        if let normalizedApp = fingerprint.appName, !normalizedApp.isEmpty {
-                            completedAppActivations.insert(normalizedApp)
-                            lastCompletedAppActivation = (appName: normalizedApp, priorAppKey: currentAppKey)
-                        }
-                    } else if action.kind == .wait {
-                        // Waiting leaves the repeat bookkeeping of the surrounding actions untouched.
-                    } else if Self.isRepeatableAction(action) {
-                        if let prev = lastRepeatableExecution, prev.fingerprint == fingerprint {
-                            lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: prev.consecutiveCount + 1)
-                        } else {
-                            lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: 1)
-                        }
-                    } else {
-                        completedMutations.insert(fingerprint)
-                    }
+                    recordExecutedAction(action, fingerprint: fingerprint)
                     continue
                 }
 
@@ -984,8 +999,8 @@ public actor TurnEngine {
                     }
                 }
 
-                // Prevent replaying already-completed mutations or spinning on unchanged screens
-                let fingerprint = ActionFingerprint(action: action, frame: frame)
+                // Prevent replaying already-completed mutations, A->B->A oscillations, or spinning on unchanged screens
+                let fingerprint = ActionFingerprint(action: action, appKey: currentAppKey)
                 if let duplicateDetail = Self.duplicateSkipReason(
                     action: action,
                     fingerprint: fingerprint,
@@ -996,6 +1011,7 @@ public actor TurnEngine {
                     completedAppActivations: completedAppActivations,
                     lastCompletedAppActivation: lastCompletedAppActivation,
                     lastRepeatableExecution: lastRepeatableExecution,
+                    recentInteractiveSteps: recentInteractiveSteps,
                     maxPreActionHashDelta: config.maxPreActionHashDelta
                 ) {
                     allOutcomes.append(ActionOutcome(
@@ -1050,7 +1066,7 @@ public actor TurnEngine {
                 // Consecutive canvas strokes (`drawPath` -> `drawPath`) intentionally modify canvas pixels
                 // with our own ink, so we still verify app identity and cancellation while skipping the
                 // pixel-hash diff check between strokes in the same drawing sequence.
-                let isCoordinateAction: Bool = [.click, .doubleClick, .rightClick, .drag, .drawPath, .move, .scroll].contains(action.kind)
+                let isCoordinateAction = Self.isCoordinateAction(action.kind)
                 let isConsecutiveCanvasStroke = (action.kind == .drawPath && lastExecutedKindInStep == .drawPath)
                 if isConsecutiveCanvasStroke {
                     if let latest = try? await screen.latestFrame(),
@@ -1070,7 +1086,7 @@ public actor TurnEngine {
                         needsReobserveDueToStale = true
                         break
                     }
-                } else if isCoordinateAction || [.pressKey, .typeText].contains(action.kind) {
+                } else if isCoordinateAction || Self.isKeyboardInputAction(action.kind) {
                     let fence = await checkFrameStaleness(decisionFrame: frame)
                     if isCancelled(epoch: epoch) {
                         await desktop.releaseAllHeldInputs()
@@ -1169,7 +1185,7 @@ public actor TurnEngine {
                         imageHeight: frame.imageHeight,
                         display: frame.display
                     )
-                } else if [.openApp, .focusApp, .scroll, .typeText, .pressKey].contains(action.kind) {
+                } else if Self.usesDefaultCenterAnchor(action.kind) {
                     screenPoint = Point2D(
                         x: frame.display.cgBounds.x + frame.display.cgBounds.width * 0.5,
                         y: frame.display.cgBounds.y + frame.display.cgBounds.height * 0.45
@@ -1266,7 +1282,7 @@ public actor TurnEngine {
                     // For openApp/focusApp and safe non-mutating move/scroll failures, let the model see the exact error and recover
                     // instead of hard-aborting; clicks and mutating inputs still fail-stop immediately to prevent duplicate clicks.
                     // An executor marks other failures safeToReplan only when it knows nothing changed (for example a refused file drop).
-                    if [.openApp, .focusApp, .move, .scroll].contains(action.kind) || outcome.safeToReplan, budgetedSteps + 1 < config.maxStepsPerTurn {
+                    if Self.isReplannableFailureAction(action.kind) || outcome.safeToReplan, budgetedSteps + 1 < config.maxStepsPerTurn {
                         needsReplanAfterAction = true
                         break
                     }
@@ -1280,24 +1296,7 @@ public actor TurnEngine {
                 latestLiveObservation = nil
                 liveObservationLastObservedFrame = nil
 
-                if action.kind == .openApp || action.kind == .focusApp {
-                    if let normalizedApp = fingerprint.appName, !normalizedApp.isEmpty {
-                        completedAppActivations.insert(normalizedApp)
-                        lastCompletedAppActivation = (appName: normalizedApp, priorAppKey: currentAppKey)
-                    }
-                    lastRepeatableExecution = nil
-                } else if action.kind == .wait {
-                    // Waiting leaves the repeat bookkeeping of the surrounding actions untouched.
-                } else if Self.isRepeatableAction(action) {
-                    if let prev = lastRepeatableExecution, prev.fingerprint == fingerprint {
-                        lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: prev.consecutiveCount + 1)
-                    } else {
-                        lastRepeatableExecution = (fingerprint: fingerprint, frame: currentFrameSnapshot, consecutiveCount: 1)
-                    }
-                } else {
-                    completedMutations.insert(fingerprint)
-                    lastRepeatableExecution = nil
-                }
+                recordExecutedAction(action, fingerprint: fingerprint)
 
                 // Any action that can change focus or UI invalidates following dependent input and forces a fresh observation,
                 // except consecutive `drawPath` strokes on the same canvas so multi-stroke sketches finish fluidly in one turn.
@@ -1410,12 +1409,50 @@ public actor TurnEngine {
     private static let maxConsecutiveDuplicateSteps = 2
     private static let maxTotalDuplicateSteps = 2
     private static let maxConsecutiveRepeatableActions = 3
+    private static let maxOscillationHistory = 4
+    private static let oscillationPointTolerancePx = 6
 
     private static let repeatableNavigationKeys: Set<String> = [
         "up", "down", "left", "right",
         "uparrow", "downarrow", "leftarrow", "rightarrow",
         "tab", "pageup", "pagedown", "home", "end"
     ]
+
+    private static func isCoordinateAction(_ kind: DesktopActionKind) -> Bool {
+        switch kind {
+        case .click, .doubleClick, .rightClick, .drag, .drawPath, .move, .scroll:
+            return true
+        case .typeText, .pressKey, .openApp, .focusApp, .wait, .annotate, .clearAnnotations, .systemNotify, .finish:
+            return false
+        }
+    }
+
+    private static func isKeyboardInputAction(_ kind: DesktopActionKind) -> Bool {
+        switch kind {
+        case .pressKey, .typeText:
+            return true
+        case .click, .doubleClick, .rightClick, .move, .drag, .drawPath, .scroll, .openApp, .focusApp, .wait, .annotate, .clearAnnotations, .systemNotify, .finish:
+            return false
+        }
+    }
+
+    private static func isReplannableFailureAction(_ kind: DesktopActionKind) -> Bool {
+        switch kind {
+        case .openApp, .focusApp, .move, .scroll:
+            return true
+        case .click, .doubleClick, .rightClick, .drag, .drawPath, .typeText, .pressKey, .wait, .annotate, .clearAnnotations, .systemNotify, .finish:
+            return false
+        }
+    }
+
+    private static func usesDefaultCenterAnchor(_ kind: DesktopActionKind) -> Bool {
+        switch kind {
+        case .openApp, .focusApp, .scroll, .typeText, .pressKey:
+            return true
+        case .click, .doubleClick, .rightClick, .move, .drag, .drawPath, .wait, .annotate, .clearAnnotations, .systemNotify, .finish:
+            return false
+        }
+    }
 
     private static func changesFocusOrUI(_ kind: DesktopActionKind) -> Bool {
         switch kind {
@@ -1471,6 +1508,31 @@ public actor TurnEngine {
         return false
     }
 
+    private static func oscillationSkipReason(
+        action: DesktopAction,
+        fingerprint: ActionFingerprint,
+        currentFrameSnapshot: FrameStateSnapshot,
+        recentInteractiveSteps: [ExecutedInteractiveStep],
+        maxPreActionHashDelta: Int
+    ) -> String? {
+        guard changesFocusOrUI(action.kind), action.kind != .wait, recentInteractiveSteps.count >= 2 else {
+            return nil
+        }
+        let lastStep = recentInteractiveSteps[recentInteractiveSteps.count - 1]
+        for prior in recentInteractiveSteps.dropLast().reversed() {
+            guard !lastStep.fingerprint.matchesForOscillation(prior.fingerprint, pointTolerance: oscillationPointTolerancePx) else {
+                continue
+            }
+            guard fingerprint.matchesForOscillation(prior.fingerprint, pointTolerance: oscillationPointTolerancePx) else {
+                continue
+            }
+            if currentFrameSnapshot.isUnchanged(from: prior.frame, maxHashDelta: maxPreActionHashDelta) {
+                return "Skipped oscillating \(action.kind.rawValue) (repeated cycle on unchanged screen; try a different action)"
+            }
+        }
+        return nil
+    }
+
     private static func duplicateSkipReason(
         action: DesktopAction,
         fingerprint: ActionFingerprint,
@@ -1481,6 +1543,7 @@ public actor TurnEngine {
         completedAppActivations: Set<String>,
         lastCompletedAppActivation: (appName: String, priorAppKey: String)?,
         lastRepeatableExecution: (fingerprint: ActionFingerprint, frame: FrameStateSnapshot, consecutiveCount: Int)?,
+        recentInteractiveSteps: [ExecutedInteractiveStep],
         maxPreActionHashDelta: Int
     ) -> String? {
         if action.kind == .wait {
@@ -1498,20 +1561,41 @@ public actor TurnEngine {
                alreadyFrontmost || currentAppKey == lastApp.priorAppKey {
                 return "Skipped already-completed app switch: \(action.appName ?? normalizedApp)"
             }
-            return nil
+            return oscillationSkipReason(
+                action: action,
+                fingerprint: fingerprint,
+                currentFrameSnapshot: currentFrameSnapshot,
+                recentInteractiveSteps: recentInteractiveSteps,
+                maxPreActionHashDelta: maxPreActionHashDelta
+            )
         }
 
         if isRepeatableAction(action) {
-            guard let prev = lastRepeatableExecution, prev.fingerprint == fingerprint else {
-                return nil
+            if let prev = lastRepeatableExecution, prev.fingerprint == fingerprint {
+                if currentFrameSnapshot.isUnchanged(from: prev.frame, maxHashDelta: maxPreActionHashDelta) {
+                    return "Skipped repeated \(action.kind.rawValue) on unchanged screen"
+                }
+                if prev.consecutiveCount >= maxConsecutiveRepeatableActions {
+                    return "Skipped repeated \(action.kind.rawValue) after reaching repeat bound"
+                }
             }
-            if currentFrameSnapshot.isUnchanged(from: prev.frame, maxHashDelta: maxPreActionHashDelta) {
-                return "Skipped repeated \(action.kind.rawValue) on unchanged screen"
-            }
-            if prev.consecutiveCount >= maxConsecutiveRepeatableActions {
-                return "Skipped repeated \(action.kind.rawValue) after reaching repeat bound"
-            }
-            return nil
+            return oscillationSkipReason(
+                action: action,
+                fingerprint: fingerprint,
+                currentFrameSnapshot: currentFrameSnapshot,
+                recentInteractiveSteps: recentInteractiveSteps,
+                maxPreActionHashDelta: maxPreActionHashDelta
+            )
+        }
+
+        if let oscillation = oscillationSkipReason(
+            action: action,
+            fingerprint: fingerprint,
+            currentFrameSnapshot: currentFrameSnapshot,
+            recentInteractiveSteps: recentInteractiveSteps,
+            maxPreActionHashDelta: maxPreActionHashDelta
+        ) {
+            return oscillation
         }
 
         if completedMutations.contains(fingerprint) {
@@ -1520,7 +1604,12 @@ public actor TurnEngine {
         return nil
     }
 
-    private struct ActionFingerprint: Hashable {
+    private struct ExecutedInteractiveStep: Sendable {
+        let fingerprint: ActionFingerprint
+        let frame: FrameStateSnapshot
+    }
+
+    private struct ActionFingerprint: Hashable, Sendable {
         let kind: DesktopActionKind
         let targetAppKey: String
         let x: Int?
@@ -1536,8 +1625,35 @@ public actor TurnEngine {
         let durationMs: Int?
         let annotationSummary: String?
 
+        func matchesForOscillation(_ other: ActionFingerprint, pointTolerance: Int) -> Bool {
+            if self == other { return true }
+            guard kind == other.kind, targetAppKey == other.targetAppKey else { return false }
+            switch kind {
+            case .click, .doubleClick, .rightClick, .move:
+                guard let x, let y, let ox = other.x, let oy = other.y else { return false }
+                return abs(x - ox) <= pointTolerance && abs(y - oy) <= pointTolerance
+            case .scroll:
+                let dx1 = deltaX ?? 0
+                let dy1 = deltaY ?? 0
+                let dx2 = other.deltaX ?? 0
+                let dy2 = other.deltaY ?? 0
+                let sameDirX = (dx1 == 0 && dx2 == 0) || (dx1 > 0 && dx2 > 0) || (dx1 < 0 && dx2 < 0)
+                let sameDirY = (dy1 == 0 && dy2 == 0) || (dy1 > 0 && dy2 > 0) || (dy1 < 0 && dy2 < 0)
+                guard sameDirX && sameDirY else { return false }
+                if let x, let y, let ox = other.x, let oy = other.y {
+                    return abs(x - ox) <= pointTolerance * 4 && abs(y - oy) <= pointTolerance * 4
+                }
+                return true
+            default:
+                return false
+            }
+        }
+
         init(action: DesktopAction, frame: ScreenFrame) {
-            let appKey = TurnEngine.resolvedAppKey(for: frame)
+            self.init(action: action, appKey: TurnEngine.resolvedAppKey(for: frame))
+        }
+
+        init(action: DesktopAction, appKey: String) {
 
             switch action.kind {
             case .openApp, .focusApp:
@@ -1735,7 +1851,7 @@ public actor TurnEngine {
         }
     }
 
-    private struct FrameStateSnapshot: Equatable {
+    private struct FrameStateSnapshot: Equatable, Sendable {
         let display: DisplayDescriptor
         let imageWidth: Int
         let imageHeight: Int
@@ -2230,7 +2346,8 @@ public actor TurnEngine {
         completedMutations: Set<ActionFingerprint>,
         completedAppActivations: Set<String>,
         lastCompletedAppActivation: (appName: String, priorAppKey: String)?,
-        lastRepeatableExecution: (fingerprint: ActionFingerprint, frame: FrameStateSnapshot, consecutiveCount: Int)?
+        lastRepeatableExecution: (fingerprint: ActionFingerprint, frame: FrameStateSnapshot, consecutiveCount: Int)?,
+        recentInteractiveSteps: [ExecutedInteractiveStep]
     ) async {
         guard !isCancelled(epoch: epoch) else { return }
 
@@ -2255,7 +2372,7 @@ public actor TurnEngine {
                 return
             }
 
-            let fingerprint = ActionFingerprint(action: action, frame: frame)
+            let fingerprint = ActionFingerprint(action: action, appKey: currentAppKey)
             if Self.duplicateSkipReason(
                 action: action,
                 fingerprint: fingerprint,
@@ -2266,6 +2383,7 @@ public actor TurnEngine {
                 completedAppActivations: completedAppActivations,
                 lastCompletedAppActivation: lastCompletedAppActivation,
                 lastRepeatableExecution: lastRepeatableExecution,
+                recentInteractiveSteps: recentInteractiveSteps,
                 maxPreActionHashDelta: config.maxPreActionHashDelta
             ) != nil {
                 return
@@ -2297,7 +2415,7 @@ public actor TurnEngine {
                     imageHeight: frame.imageHeight,
                     display: frame.display
                 )
-            } else if [.openApp, .focusApp, .scroll, .typeText, .pressKey].contains(action.kind) {
+            } else if Self.usesDefaultCenterAnchor(action.kind) {
                 screenPoint = Point2D(
                     x: frame.display.cgBounds.x + frame.display.cgBounds.width * 0.5,
                     y: frame.display.cgBounds.y + frame.display.cgBounds.height * 0.45
@@ -2312,7 +2430,8 @@ public actor TurnEngine {
             await setState(.acting(label: label))
             await emit(.actionStarted(action, screenPoint: screenPoint))
 
-            let isCoordinateAction = [.click, .doubleClick, .rightClick, .drag, .drawPath, .move, .scroll].contains(action.kind)
+            let isCoordinateAction = Self.isCoordinateAction(action.kind)
+            let isKeyboardAction = Self.isKeyboardInputAction(action.kind)
             let hasExplicitPoint = isCoordinateAction && action.primaryPoint != nil && screenPoint != nil
             let desktopExec = self.desktop
             let task = Task<StreamedActionExecution, Never> { [weak self] in
@@ -2337,7 +2456,7 @@ public actor TurnEngine {
                         outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)
                     )
                 }
-                if isCoordinateAction || [.pressKey, .typeText].contains(action.kind) {
+                if isCoordinateAction || isKeyboardAction {
                     let fence = await self.checkFrameStaleness(decisionFrame: frame)
                     let cancelledAfterFence = await self.isCancelled(epoch: epoch)
                     if Task.isCancelled || cancelledAfterFence {

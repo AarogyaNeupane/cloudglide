@@ -60,6 +60,22 @@ public enum LocalIntent: Equatable, Sendable {
     // Allow decomposed letters, but not combining marks attached to separators.
     private static let appNameRegex: NSRegularExpression = IntentRegex.compile(#"^[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}]|[ +_\-.'’&](?!\p{M})){0,127}$"#)
 
+    private static let politePrefixStarters: Set<String> = [
+        "hey", "ey", "oye", "eh", "mira", "hola", "buenas", "cloudglide",
+        "por", "porfa", "please", "disculpa", "perdona", "a", "bueno", "vale", "ok", "okay"
+    ]
+    private static let negatedOrDeferredStarters: Set<String> = [
+        "no", "nunca", "jamas", "si", "cuando", "luego", "despues", "mas", "antes",
+        "don", "dont", "do", "never", "if", "when", "then", "later", "after", "before"
+    ]
+    private static let genericLaunchStarters: Set<String> = [
+        "me", "puedes", "podrias", "podes", "quiero", "quisiera", "necesito",
+        "hazme", "te", "can", "could", "would", "i",
+        "abreme", "abrame", "abra", "abre", "abras", "abrir", "abrirme",
+        "iniciame", "inicia", "iniciar", "lanzame", "lanza", "lanzar",
+        "open", "launch", "start"
+    ]
+
     public static func parse(_ input: String) -> Self? {
         guard let text = normalizedEligibleText(input) else { return nil }
 
@@ -71,18 +87,23 @@ public enum LocalIntent: Equatable, Sendable {
             return .inspectDesktop
         }
 
-        if let youtubeIntent = parseYouTube(text) {
-            return .youtube(youtubeIntent.query)
+        let mentionsYouTube = lower.contains("tub") || lower.contains("tob")
+        if mentionsYouTube {
+            if let youtubeIntent = parseYouTube(text) {
+                return .youtube(youtubeIntent.query)
+            }
+
+            // If the utterance mentions YouTube but did not match a safe YouTube open/search intent
+            // (for example "abre YouTube Studio", "abre YouTube en Safari", or a multi-step task),
+            // never fall through to generic app launch.
+            if IntentRegex.matches(youtubeTokenRegex, in: text) {
+                return nil
+            }
         }
 
-        // If the utterance mentions YouTube but did not match a safe YouTube open/search intent
-        // (for example "abre YouTube Studio", "abre YouTube en Safari", or a multi-step task),
-        // never fall through to generic app launch.
-        if IntentRegex.matches(youtubeTokenRegex, in: text) {
-            return nil
-        }
-
-        if let head = IntentRegex.firstRange(genericLaunchRegex, in: text) {
+        if let first = DesktopRequest.firstFoldedWord(in: text),
+           genericLaunchStarters.contains(first),
+           let head = IntentRegex.firstRange(genericLaunchRegex, in: text) {
             let name = String(text.dropFirst(text[head].count)).trimmingCharacters(in: .whitespaces)
             if IntentRegex.matches(appNameRegex, in: name),
                !name.contains(".."),
@@ -92,6 +113,9 @@ public enum LocalIntent: Equatable, Sendable {
                 case "spotify", "espotify", "spotifai", "espotifai": return .launch("Spotify")
                 case "youtube", "yutub", "yutube", "youtobe": return .youtube("")
                 case "chatgpt": return .launch("ChatGPT")
+                case "codex": return .launch("Codex")
+                case "ghosty", "ghostty": return .launch("Ghostty")
+                case "antigravity": return .launch("Antigravity")
                 default: return .launch(name)
                 }
             }
@@ -115,13 +139,15 @@ public enum LocalIntent: Equatable, Sendable {
     private static let trailingPoliteRegex: NSRegularExpression = IntentRegex.compile(#"(?i)[,\s]+(?:por\s+favor|porfa|please)$"#)
 
     private static func normalizedEligibleText(_ input: String) -> String? {
-        guard !input.isEmpty, input.count < 256, !input.contains(where: \.isNewline) else { return nil }
+        guard !input.isEmpty, input.utf8.count < 1024, input.count < 256, !input.contains(where: \.isNewline) else { return nil }
 
         let text = normalizeUtterance(input)
         guard !text.isEmpty, text.count < 256 else { return nil }
 
         // Never capture negated, conditional, or deferred instructions as immediate local intents.
-        if IntentRegex.matches(negatedOrDeferredRegex, in: text) {
+        if let first = DesktopRequest.firstFoldedWord(in: text),
+           negatedOrDeferredStarters.contains(first),
+           IntentRegex.matches(negatedOrDeferredRegex, in: text) {
             return nil
         }
         return text
@@ -129,12 +155,20 @@ public enum LocalIntent: Equatable, Sendable {
 
     private static func normalizeUtterance(_ input: String) -> String {
         var text = input.trimmingCharacters(in: outerTrimSet)
-        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        if DesktopRequest.needsWhitespaceCollapse(text) {
+            text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        }
         // Strip repeated spoken wake words, greetings, and polite wrappers.
-        text = IntentRegex.replacing(politePrefixRegex, in: text, with: "")
-        text = IntentRegex.replacing(trailingPoliteRegex, in: text, with: "")
+        if let first = DesktopRequest.firstFoldedWord(in: text), politePrefixStarters.contains(first) {
+            text = IntentRegex.replacing(politePrefixRegex, in: text, with: "")
+        }
+        if DesktopRequest.hasTrailingPoliteWord(text) {
+            text = IntentRegex.replacing(trailingPoliteRegex, in: text, with: "")
+        }
         text = text.trimmingCharacters(in: outerTrimSet)
-        text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        if DesktopRequest.needsWhitespaceCollapse(text) {
+            text = IntentRegex.replacing(whitespaceRegex, in: text, with: " ")
+        }
         return text
     }
 

@@ -73,13 +73,13 @@ public struct SpeculativeIntentPredictor: Sendable {
         Site(name: "Google Drive", host: "drive.google.com", aliases: ["google drive", "drive de google"]),
         Site(name: "Google Docs", host: "docs.google.com", aliases: ["google docs", "documentos de google"]),
         Site(name: "Google Calendar", host: "calendar.google.com", aliases: ["google calendar", "calendario de google"]),
-        Site(name: "GitHub", host: "github.com", aliases: ["github", "git hub"]),
+        Site(name: "GitHub", host: "github.com", aliases: ["github", "git hub", "git hab", "github com"]),
         Site(name: "WhatsApp Web", host: "web.whatsapp.com", aliases: ["whatsapp web"]),
         Site(name: "Netflix", host: "www.netflix.com", aliases: ["netflix"]),
         Site(name: "Instagram", host: "www.instagram.com", aliases: ["instagram"]),
         Site(name: "LinkedIn", host: "www.linkedin.com", aliases: ["linkedin", "linked in"]),
-        Site(name: "Linear", host: "linear.app", aliases: ["linear"]),
-        Site(name: "Notion", host: "www.notion.so", aliases: ["notion"]),
+        Site(name: "Linear", host: "linear.app", aliases: ["linear", "linear app"]),
+        Site(name: "Notion", host: "www.notion.so", aliases: ["notion", "notion app", "nocion"]),
         Site(name: "Google", host: "www.google.com", aliases: ["google"])
     ]
 
@@ -88,11 +88,11 @@ public struct SpeculativeIntentPredictor: Sendable {
         App(name: "Chess", aliases: ["ajedrez"]),
         App(name: "Notes", aliases: ["notas"]),
         App(name: "Safari", aliases: []),
-        App(name: "Spotify", aliases: ["espotify", "spotifai"]),
-        App(name: "Finder", aliases: []),
+        App(name: "Spotify", aliases: ["espotify", "spotifai", "espotifai"]),
+        App(name: "Finder", aliases: ["archivos", "explorador de archivos"]),
         App(name: "Mail", aliases: ["correo", "apple mail"]),
-        App(name: "Calendar", aliases: ["calendario"]),
-        App(name: "Messages", aliases: ["mensajes"]),
+        App(name: "Calendar", aliases: ["calendario", "apple calendar", "ical"]),
+        App(name: "Messages", aliases: ["mensajes", "imessage", "i message", "apple messages"]),
         App(name: "TextEdit", aliases: ["text edit", "editor de texto"]),
         App(name: "Preview", aliases: ["vista previa"]),
         App(name: "System Settings", aliases: ["ajustes", "ajustes del sistema", "configuracion", "settings"]),
@@ -101,18 +101,20 @@ public struct SpeculativeIntentPredictor: Sendable {
         App(name: "Slack", aliases: []),
         App(name: "Discord", aliases: []),
         App(name: "Zoom", aliases: []),
-        App(name: "Xcode", aliases: []),
+        App(name: "Xcode", aliases: ["x code"]),
         App(name: "Google Chrome", aliases: ["chrome"]),
-        App(name: "Ghostty", aliases: ["ghosty"]),
-        App(name: "Terminal", aliases: ["consola"]),
+        App(name: "Ghostty", aliases: ["ghosty", "ghost ti", "ghost tee", "gosty", "gostty"]),
+        App(name: "Terminal", aliases: ["consola", "linea de comandos", "command line", "apple terminal"]),
         App(name: "iTerm", aliases: ["iterm2", "iterm 2", "i term"]),
         App(name: "Cursor", aliases: []),
-        App(name: "Visual Studio Code", aliases: ["vs code", "vscode"]),
-        App(name: "Antigravity", aliases: ["anti gravity"]),
+        App(name: "Visual Studio Code", aliases: ["vs code", "vscode", "v s code"]),
+        App(name: "Antigravity", aliases: ["anti gravity", "antigravedad", "anti gravedad", "agy"]),
         App(name: "Arc", aliases: ["arc browser"]),
-        App(name: "ChatGPT", aliases: ["chat gpt"]),
-        App(name: "Claude", aliases: ["claude desktop"]),
-        App(name: "Figma", aliases: [])
+        App(name: "Codex", aliases: ["openai codex", "codex app", "code x"]),
+        App(name: "ChatGPT", aliases: ["chat gpt", "chat g p t", "chatgpt desktop", "chatgpt app"]),
+        App(name: "Claude", aliases: ["claude desktop", "claude app", "claud"]),
+        App(name: "Figma", aliases: ["figma desktop", "figma app"]),
+        App(name: "WhatsApp", aliases: ["whats app", "wasap"])
     ]
 
     private static let verbs: [String: SpeculativeVerb] = [
@@ -128,15 +130,34 @@ public struct SpeculativeIntentPredictor: Sendable {
         "write": .compose, "send": .compose, "compose": .compose, "reply": .compose
     ]
 
-    private static let politeLead: Set<String> = [
-        "hey", "ey", "oye", "eh", "hola", "cloudglide", "porfa", "please", "ok", "okay", "bueno", "vale", "mira",
-        "puedes", "podrias", "me", "quiero", "que", "necesito", "can", "could", "would", "you", "i", "want", "need", "to", "por", "favor"
+    private static let greetingLead: Set<String> = [
+        "hey", "ey", "oye", "eh", "hola", "cloudglide", "porfa", "please", "ok", "okay", "bueno", "vale", "mira"
     ]
     private static let questionLead: Set<String> = [
-        "que", "como", "cual", "cuanto", "cuantos", "quien", "donde", "por", "what", "how", "which", "why", "who", "where", "is", "are", "does", "do"
+        "que", "como", "cual", "cuales", "cuanto", "cuantos", "cuanta", "cuantas", "quien", "quienes", "donde", "por",
+        "esta", "estan", "estaba", "hay", "tiene", "tienes", "tengo", "sabes", "sabe",
+        "dime", "decirme", "explica", "explicame", "describe", "describeme", "funciona", "sirve",
+        "what", "whats", "how", "hows", "which", "why", "whys", "who", "whos", "where", "wheres",
+        "is", "are", "was", "were", "am", "does", "do", "did", "has", "have",
+        "should", "shall", "can", "could", "would", "will", "tell", "explain", "wonder"
+    ]
+    private static let statusCheckLead: Set<String> = [
+        "check", "verify", "confirm", "inspect", "see",
+        "comprueba", "comprobar", "verifica", "verificar", "revisa", "revisar",
+        "checa", "checar", "chequea", "chequear", "ver", "fijate"
+    ]
+    private static let statusCheckPredicates: Set<String> = [
+        "if", "whether", "si", "is", "are", "was", "were", "esta", "estan", "estaba", "hay",
+        "open", "opened", "abierto", "abierta", "abiertos", "abiertas",
+        "closed", "cerrado", "cerrada", "running", "corriendo",
+        "status", "estado", "installed", "instalado", "instalada",
+        "loading", "cargando", "working", "funciona", "what", "whats", "que"
+    ]
+    private static let adjectivalOpenPredecessors: Set<String> = [
+        "is", "are", "was", "were", "be", "been", "still", "already", "not", "esta", "estan", "estaba"
     ]
     private static let deferredLead: Set<String> = [
-        "no", "nunca", "jamas", "si", "cuando", "luego", "despues", "dont", "don", "never", "if", "when", "later", "after", "before"
+        "no", "nunca", "jamas", "si", "cuando", "luego", "despues", "dont", "don", "never", "if", "whether", "when", "later", "after", "before"
     ]
     private static let correctionMarkers = Dictionary(grouping: [
         ["no", "mejor"], ["mejor"], ["espera"], ["perdon"], ["en", "realidad"], ["actually"], ["instead"], ["wait"], ["sorry"], ["no", "no"]
@@ -197,17 +218,30 @@ public struct SpeculativeIntentPredictor: Sendable {
 
     public func predict(_ transcript: String) -> SpeculativePrediction? {
         guard transcript.utf8.count <= 280 || transcript.count <= 280 else { return nil }
-        var tokens = DesktopRequest.tokens(transcript)
+        let tokens = DesktopRequest.tokens(transcript)
         guard !tokens.isEmpty else { return nil }
         if Self.containsAbandonMarker(in: tokens) { return nil }
-        tokens = Self.lastClause(tokens)
-        tokens = Self.dropLead(tokens)
-        guard let first = tokens.first else { return nil }
+        let clauseRange = Self.lastClauseRange(in: tokens)
+        let range = Self.dropLeadRange(in: tokens, range: clauseRange)
+        guard range.lowerBound < range.upperBound else { return nil }
+        let first = tokens[range.lowerBound]
         if Self.deferredLead.contains(first) || Self.questionLead.contains(first) { return nil }
+        if Self.statusCheckLead.contains(first), Self.isStatusCheckClause(tokens, range: range) { return nil }
 
-        let verbIndex = tokens.firstIndex { Self.verbs[$0] != nil }
+        let verbIndex = Self.firstVerbIndex(in: tokens, range: range)
+        if let verbIndex,
+           tokens[verbIndex] == "open",
+           verbIndex > range.lowerBound,
+           Self.adjectivalOpenPredecessors.contains(tokens[verbIndex - 1]) {
+            return nil
+        }
         let verb = verbIndex.map { Self.verbs[tokens[$0]]! }
-        let positions = (verbIndex.map { $0 + 1 } ?? 0)..<tokens.count
+        if verb == nil {
+            if Self.hasQuestionMark(transcript) || Self.containsStatusPredicate(in: tokens, range: range) {
+                return nil
+            }
+        }
+        let positions = (verbIndex.map { $0 + 1 } ?? range.lowerBound)..<range.upperBound
 
         if let (alias, start) = match(siteAliases, in: tokens, at: positions) {
             // Preserve site priority for distinct targets, but let a longer open
@@ -216,31 +250,74 @@ public struct SpeculativeIntentPredictor: Sendable {
                let (app, _) = match(appAliases, in: tokens, at: start..<(start + 1)),
                app.tokens.count > alias.tokens.count {
                 return make(.application(name: app.target.name), verb: verb, endsAt: start + app.tokens.count,
-                            count: tokens.count, grows: app.hasLongerOtherTarget)
+                            count: range.upperBound, grows: app.hasLongerOtherTarget)
             }
             let site = alias.target
             let target: SpeculativeTarget = site.host == "www.google.com" && verb == .search
                 ? .webSearch : .website(name: site.name, host: site.host)
-            return make(target, verb: verb, endsAt: start + alias.tokens.count, count: tokens.count, grows: alias.hasLongerOtherTarget)
+            return make(target, verb: verb, endsAt: start + alias.tokens.count, count: range.upperBound, grows: alias.hasLongerOtherTarget)
         }
         if verb == .search {
             return SpeculativePrediction(target: .webSearch, verb: verb, confidence: 0.5, targetMayGrow: false)
         }
         if let (app, start) = match(appAliases, in: tokens, at: positions) {
             return make(.application(name: app.target.name), verb: verb, endsAt: start + app.tokens.count,
-                        count: tokens.count, grows: app.hasLongerOtherTarget)
+                        count: range.upperBound, grows: app.hasLongerOtherTarget)
         }
         guard let verbIndex, verb == .open else { return nil }
         var phrase: [String] = []
-        for token in tokens[(verbIndex + 1)...] {
+        phrase.reserveCapacity(3)
+        for index in (verbIndex + 1)..<range.upperBound {
+            let token = tokens[index]
             if Self.phraseStops.contains(token) && !phrase.isEmpty { break }
             if phrase.isEmpty && (Self.articles.contains(token) || Self.phraseStops.contains(token)) { continue }
             phrase.append(token)
             if phrase.count == 3 { break }
         }
         guard !phrase.isEmpty else { return nil }
-        let grows = verbIndex + 1 + phrase.count >= tokens.count
-        return make(.application(name: phrase.joined(separator: " ")), verb: verb, endsAt: tokens.count, count: tokens.count, grows: grows, base: 0.5)
+        let grows = verbIndex + 1 + phrase.count >= range.upperBound
+        return make(.application(name: phrase.joined(separator: " ")), verb: verb, endsAt: range.upperBound, count: range.upperBound, grows: grows, base: 0.5)
+    }
+
+    @inline(__always)
+    private static func firstVerbIndex(in tokens: [String], range: Range<Int>) -> Int? {
+        for index in range where verbs[tokens[index]] != nil {
+            return index
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private static func hasQuestionMark(_ text: String) -> Bool {
+        var prev: UInt8 = 0
+        for byte in text.utf8 {
+            if byte == UInt8(ascii: "?") { return true }
+            if prev == 0xC2 && byte == 0xBF { return true } // '¿'
+            prev = byte
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func containsStatusPredicate(in tokens: [String], range: Range<Int>) -> Bool {
+        for index in range where statusCheckPredicates.contains(tokens[index]) {
+            return true
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func isStatusCheckClause(_ tokens: [String], range: Range<Int>) -> Bool {
+        let next = range.lowerBound + 1
+        guard next < range.upperBound else { return true }
+        let after = tokens[next]
+        if questionLead.contains(after) || deferredLead.contains(after) || statusCheckPredicates.contains(after) {
+            return true
+        }
+        for index in next..<range.upperBound where statusCheckPredicates.contains(tokens[index]) {
+            return true
+        }
+        return false
     }
 
     private func make(_ target: SpeculativeTarget, verb: SpeculativeVerb?, endsAt: Int, count: Int, grows: Bool, base: Double = 0.62) -> SpeculativePrediction {
@@ -287,9 +364,9 @@ public struct SpeculativeIntentPredictor: Sendable {
         return false
     }
 
-    /// The words after the last self-correction ("abre YouTube, no, mejor Spotify"), ignoring
+    /// The slice after the last self-correction ("abre YouTube, no, mejor Spotify"), ignoring
     /// a trailing marker such as "instead" that leaves nothing after it.
-    private static func lastClause(_ tokens: [String]) -> [String] {
+    private static func lastClauseRange(in tokens: [String]) -> Range<Int> {
         var previous = 0..<0
         var start = 0
         var index = 0
@@ -308,20 +385,56 @@ public struct SpeculativeIntentPredictor: Sendable {
                 start = index
             }
         }
-        if start == 0 { return tokens }
-        return start < tokens.count ? Array(tokens[start...]) : Array(tokens[previous])
+        if start == 0 { return 0..<tokens.count }
+        return start < tokens.count ? start..<tokens.count : previous
     }
 
-    private static func dropLead(_ tokens: [String]) -> [String] {
-        var index = 0
-        while index < tokens.count, politeLead.contains(tokens[index]), verbs[tokens[index]] == nil {
-            if questionLead.contains(tokens[index]), index + 1 < tokens.count, verbs[tokens[index + 1]] == nil,
-               !politeLead.contains(tokens[index + 1]) {
-                break
+    private static func dropLeadRange(in tokens: [String], range: Range<Int>) -> Range<Int> {
+        var index = range.lowerBound
+        let end = range.upperBound
+        while index < end {
+            let word = tokens[index]
+            if verbs[word] != nil { break }
+            if greetingLead.contains(word) {
+                index += 1
+                continue
             }
-            index += 1
+            if word == "por", index + 1 < end, tokens[index + 1] == "favor" {
+                index += 2
+                continue
+            }
+            if word == "puedes" || word == "podrias" || word == "podes" {
+                index += 1
+                if index < end && tokens[index] == "me" { index += 1 }
+                continue
+            }
+            if word == "quiero" || word == "quisiera" || word == "necesito" {
+                index += 1
+                if index < end && tokens[index] == "que" { index += 1 }
+                if index < end && tokens[index] == "me" { index += 1 }
+                continue
+            }
+            if word == "me", index + 1 < end {
+                let next = tokens[index + 1]
+                if verbs[next] != nil || next == "puedes" || next == "podrias" || next == "podes" {
+                    index += 1
+                    continue
+                }
+            }
+            if (word == "can" || word == "could" || word == "would"),
+               index + 1 < end, tokens[index + 1] == "you" {
+                index += 2
+                if index < end && tokens[index] == "please" { index += 1 }
+                continue
+            }
+            if word == "i", index + 1 < end, (tokens[index + 1] == "want" || tokens[index + 1] == "need") {
+                index += 2
+                if index < end && tokens[index] == "to" { index += 1 }
+                continue
+            }
+            break
         }
-        return index == 0 ? tokens : Array(tokens[index...])
+        return index..<end
     }
 }
 
